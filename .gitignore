@@ -30,3 +30,4 @@ native/
 .ai-ops/data/
 .ai-ops/backups/
 .ai-ops/**/__pycache__/
+.commandcode/settings.json

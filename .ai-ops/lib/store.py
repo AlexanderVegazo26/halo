@@ -85,6 +85,15 @@ def live_files():
     return sorted(glob.glob(os.path.join(DATA, "events", "*", "*.jsonl")))
 
 
+def drop_session(sid):
+    """Forget a session's transcript-derived events (it no longer has any in this repo)."""
+    for p in (os.path.join(DATA, "ingested", safe_id(sid) + ".jsonl"), os.path.join(DATA, "usage", safe_id(sid) + ".json")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def ingested_files():
     return sorted(glob.glob(os.path.join(DATA, "ingested", "*.jsonl")))
 

@@ -12,6 +12,7 @@ import os
 import time
 
 from common import DATA, config, load_json, write_json, rel, repo_identity, _aliases
+import harnesses
 import store
 import transcript
 
@@ -85,6 +86,11 @@ def ingest_session(sid, main, subs, source="backfill"):
     for sp in subs:
         aid, at = _agent_meta(sp)
         parsed.append(transcript.parse(sp, session_hint=sid, agent_id=aid, agent_type=at))
+    return store_parsed(sid, parsed, len(subs), source)
+
+
+def store_parsed(sid, parsed, n_subagents=0, source="backfill", harness="claude"):
+    """Keep the events attributed to this repo (plus their prompts) and write them; 0 if none."""
     keep_all, usage_all = [], []
     sess = parsed[0]["session"]
     for p in parsed:
@@ -97,12 +103,14 @@ def ingest_session(sid, main, subs, source="backfill"):
         usage_all += [u for u in p["usage"] if u["msg_id"] in msgs]
         keep_all += keep
     if not any(e.get("tool") for e in keep_all):
+        store.drop_session(sid)   # a re-ingest may find that an earlier rule attributed it wrongly
         return 0
     keep_all = _finish(keep_all, source)
     store.write_session_events(sid, keep_all)
     summary = {k: sess.get(k) for k in ("first_ts", "last_ts", "compactions", "n_prompts", "model", "entrypoint")}
     summary["cwd_rel"] = rel(sess.get("cwd")) if sess.get("cwd") else None
-    summary["subagents"] = len(subs)
+    summary["subagents"] = n_subagents
+    summary["harness"] = harness
     write_json(os.path.join(DATA, "usage", store.safe_id(sid) + ".json"), {"session": summary, "usage": usage_all})
     return len(keep_all)
 
@@ -146,9 +154,42 @@ def run(session=None, backfill=False, days=None, force=False, quiet=False):
             n_sessions += 1
             n_events += n
         state[main] = {"sig": sig, "events": n, "at": int(time.time())}
+    by_harness = {}
+    if not session or ":" in session:
+        cutoff = time.time() - days * 86400 if days else 0
+        for h in harnesses.enabled():
+            if session and not session.startswith(h + ":"):
+                continue
+            reader, kind = harnesses.READERS[h]
+            for src in harnesses.sources(h):
+                if kind == "file" and cutoff and harnesses.mtime(src) < cutoff:
+                    continue
+                sig = harnesses.signature(src)
+                prev = state.get(src)
+                if prev and prev.get("sig") == sig and not force:
+                    skipped += 1
+                    continue
+                n_files += 1
+                n_h = 0
+                if kind == "db" or any(_mentions(p, needles) for p in harnesses.files_of(src)):
+                    try:
+                        for r in (reader(src) if kind == "file" else reader(src, since=cutoff)):
+                            if session and r["session"]["session_id"] != session:
+                                continue
+                            n = store_parsed(r["session"]["session_id"], [r], 0, source="backfill", harness=h)
+                            if n:
+                                n_sessions += 1
+                                n_events += n
+                                n_h += 1
+                    except Exception as e:  # one unreadable history must not stop the rest
+                        with open(os.path.join(DATA, "ingest-errors.log"), "a") as f:
+                            f.write("%s %s %s: %s\n" % (time.strftime("%FT%T"), h, src, e))
+                state[src] = {"sig": sig, "events": n_h, "at": int(time.time())}
+                by_harness[h] = by_harness.get(h, 0) + n_h
     write_json(STATE, state)
     res = {"status": "ok", "parsed_files": n_files, "unchanged": skipped, "sessions_with_repo_events": n_sessions,
-           "events": n_events, "seconds": round(time.time() - t0, 1)}
+           "events": n_events, "other_agents": {k: v for k, v in by_harness.items() if v},
+           "seconds": round(time.time() - t0, 1)}
     if not quiet:
         print(json.dumps(res))
     return res

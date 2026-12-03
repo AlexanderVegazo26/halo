@@ -4,7 +4,8 @@ A local-first layer that records what AI agents do in this repo, finds work they
 deterministically (and the errors they repeat), turns that into tested scripts and skills, and
 points the agent at them before it spends tokens re-deriving them.
 
-Targets **Claude Code 2.1.335**, Python 3 standard library only (no installs), no network, no
+Works with **Claude Code** (2.1.335), **Command Code**, **Codex**, **Pi**, **Kimi**, **OpenCode** and
+**Hermes**: see "Agents" below. Python 3 standard library only (no installs), no network, no
 model calls inside ai-ops. The model is used only to author drafts in `proposals/`.
 
 ## How it works
@@ -12,7 +13,7 @@ model calls inside ai-ops. The model is used only to author drafts in `proposals
 | Layer | Where | What |
 |---|---|---|
 | Observe | `hooks/log_event.py` (async) | one redacted event per tool call/prompt → `data/events/<day>/<session>.jsonl` |
-| Backfill | `ai-ops ingest` | parses `~/.claude/projects/**/*.jsonl` transcripts; keeps events whose path is in any checkout of this repo's `origin`; adds token usage |
+| Backfill | `ai-ops ingest` | reads every agent's session history (table below); keeps events whose path is in any checkout of this repo's `origin`; token usage from Claude Code transcripts |
 | Detect | `ai-ops analyze` | n-gram mining of tasks, hot commands, output bloat, repeated reads, conventions, errors + recoveries → `registry/` and `reports/` |
 | Codify | `ai-ops analyze` → `proposals/<id>/` | evidence + draft script/skill; `ai-ops promote <id>` moves it into place |
 | Close the loop | `hooks/on_failure.py`, `on_prompt.py`, `pre_tool.py`, `stop_nudge.py` (sync) | inject a short hint from `registry/index.json`: known fix, relevant script/skill, `/harvest` nudge |
@@ -94,18 +95,39 @@ applies to nearly every session.
   `claude_code.token.usage`, `claude_code.cost.usage`); ai-ops does not depend on it.
 - Retention: `ai-ops gc` keeps `retention_days` (30) and `max_data_mb` (200).
 
-## Other agents
+## Agents
 
-Agents without Claude Code hooks can run commands through `ai-ops exec [--compact] -- <cmd>`
-(same event schema, `source: "wrapper"`; `--compact` saves the full log and prints only status,
-failing lines with context, and the log path). Skills use the portable Agent Skills format; the
-managed block is mirrored into `AGENTS.md` unless `config.json` `mirror_agents_md` is false.
+| Agent | Live logging | History read by `ingest` | Instructions | Skills |
+|---|---|---|---|---|
+| Claude Code | hooks in `.claude/settings.json` (all events, hints) | `~/.claude/projects` | `CLAUDE.md` (or `AGENTS.md` via `@AGENTS.md`) | `.claude/skills/` |
+| Command Code | `PostToolUse` + `SessionStart` hooks in `.commandcode/settings.json` (gitignored: it also holds your permission grants; Command Code asks you to trust them once) | `~/.commandcode/projects` | `AGENTS.md` | `.commandcode/skills/` |
+| Codex | none; use `ai-ops exec` | `$CODEX_HOME/sessions` (`~/.codex/sessions`) | `AGENTS.md` | `.agents/skills/` |
+| Pi | none; use `ai-ops exec` | `~/.pi/agent/sessions` | `AGENTS.md` | `.agents/skills/` |
+| Kimi | none; use `ai-ops exec` | `~/.kimi-code/sessions` | `AGENTS.md` | `.kimi-code/skills/` |
+| OpenCode | none; use `ai-ops exec` | `~/.local/share/opencode/opencode.db` (read-only) | `AGENTS.md` | `.agents/skills/`, `.claude/skills/` |
+| Hermes | none | `$HERMES_HOME/state.db` (read-only) | its own config | — |
+
+- Every agent's tool names are mapped to one vocabulary (`shell_command`, `bash`, `exec_command`,
+  `terminal` → `Bash`; `read_file`/`edit_file`/`patch`/`apply_patch` → `Read`/`Edit`/`Write`), so a
+  habit shared by several agents is one pattern. Events carry `harness` (and `harness_tool` when renamed).
+- Hermes opens every chat in its configured folder, so for Hermes only a file path, an explicit
+  `workdir` or a `cd` into this repo counts; the folder it started in does not.
+- History is read hourly (detached) when Claude Code or Command Code starts a session, and by the
+  `harvest`/`ai-ops-report` skills, so agents without hooks are picked up too.
+- Token figures come from Claude Code transcripts only; the others' history is counted in calls.
+- `config.json`: `harnesses` (list, default all), `harness_dirs` (`{"pi": "/other/path"}`),
+  `live_hook_agents` (default `["claude", "commandcode"]`), `skill_dirs`.
+- `ai-ops exec [--compact] -- <cmd>` logs a command from any agent (`source: "wrapper"`; `--compact`
+  saves the full log and prints status, failing lines with context, and the log path).
+- `ai-ops promote` copies a skill into every folder in `skill_dirs`; `ai-ops install-skills` refreshes
+  the `harvest` and `ai-ops-report` copies (Claude Code gets `skills/*/SKILL.claude.md`, which
+  injects the digest; the others get the portable `SKILL.md`, which tells the agent what to run).
 
 ## Install elsewhere
 
 `.ai-ops/install.sh <target-repo>` copies the layer (no data, registry contents, proposals or
-reports), merges the hooks, adds the `.gitignore` lines, writes the CLAUDE.md block and runs
-`ai-ops doctor`. Then `ai-ops ingest --backfill && ai-ops analyze` in the target.
+reports), merges the Claude Code and Command Code hooks, adds the `.gitignore` lines, puts the
+skills in every agent's folder, writes the AGENTS.md/CLAUDE.md block and runs `ai-ops doctor`. Then `ai-ops ingest --backfill && ai-ops analyze` in the target.
 
 ## Doc assumptions (verified 2026-12-03 against code.claude.com/docs hooks + skills)
 

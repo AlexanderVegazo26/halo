@@ -10,8 +10,9 @@ Commands (all accept --json; none use the network):
   promote <id> [--allow-risky] [--force]   move a proposal into place
   reject <id> --reason TEXT
   errors list | errors find "<message>"
-  session-digest --session ID    deterministic digest of one session (for /harvest)
-  sync-claude-md                 regenerate the managed CLAUDE.md (+AGENTS.md) block
+  session-digest --session ID | --latest [--harness NAME]
+                                 deterministic digest of one session, any agent (for the harvest skill)
+  sync-claude-md                 regenerate the managed block in AGENTS.md and CLAUDE.md
   gc                             enforce retention_days and max_data_mb
   doctor                         health checks (hooks, registry, latency, errors, context cost)
   mode <observe|suggest|enforce>
@@ -19,7 +20,12 @@ Commands (all accept --json; none use the network):
   recon                          write .ai-ops/RECON.md (Phase 0 facts)
   scan-llm                       inventory LLM API calls in the app (Phase 7)
   scrub                          re-apply redaction to committed registry/reports/proposal evidence
-  install-hooks                  merge ai-ops hooks into .claude/settings.json (with backup)
+  install-hooks                  merge ai-ops hooks into .claude/settings.json and the gitignored
+                                 .commandcode/settings.json (with backup)
+  install-skills                 copy the harvest/report skills to every agent's skill folder
+
+Agents: Claude Code and Command Code log live through hooks. Codex, Pi, Kimi, OpenCode and Hermes are
+read from their session history on `ingest` (run hourly by any hooked agent, and by the skills).
   uninstall [--purge]
 Exit codes: 0 ok, 1 check failed / refused, 2 usage error, 3 precondition missing.
 """
@@ -85,6 +91,73 @@ def _settings_path():
     return os.path.join(REPO, ".claude", "settings.json")
 
 
+# Command Code: project hooks in .commandcode/settings.json (the same file holds the user's own
+# permission grants, so it must stay out of git). Four events, no async, no $CLAUDE_PROJECT_DIR.
+CC_SETTINGS = os.path.join(".commandcode", "settings.json")
+
+
+def cc_hook_spec():
+    cmd = 'python3 "$(git rev-parse --show-toplevel)/.ai-ops/hooks/log_event.py" --harness commandcode'
+    h = {"type": "command", "command": cmd, "timeout": 5}
+    return {"SessionStart": [{"hooks": [h]}], "PostToolUse": [{"hooks": [h]}]}
+
+
+SKILL_DIRS = (".claude/skills", ".agents/skills", ".commandcode/skills", ".kimi-code/skills")
+AI_OPS_SKILLS = ("harvest", "ai-ops-report")
+
+
+def skill_dirs():
+    return config().get("skill_dirs") or list(SKILL_DIRS)
+
+
+def _git(*args):
+    try:
+        return subprocess.run(["git", "-C", REPO] + list(args), capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+
+
+def _tracked(rel_path):
+    r = _git("ls-files", "--error-unmatch", rel_path)
+    return bool(r and r.returncode == 0)
+
+
+def _ensure_ignored(rel_path):
+    r = _git("check-ignore", "-q", rel_path)
+    if r and r.returncode == 0:
+        return False
+    gi = os.path.join(REPO, ".gitignore")
+    txt = open(gi, encoding="utf-8").read() if os.path.exists(gi) else ""
+    with open(gi, "a", encoding="utf-8") as f:
+        f.write(("" if not txt or txt.endswith("\n") else "\n") + rel_path + "\n")
+    return True
+
+
+def _merge_hooks(path, spec, dry_run):
+    cur = load_json(path, {}) if os.path.exists(path) else {}
+    if cur is None:
+        return "invalid"
+    before = json.dumps(cur, indent=2)
+    new = strip_ours(json.loads(json.dumps(cur)))
+    hooks = new.setdefault("hooks", {})
+    for ev, groups in spec.items():
+        hooks.setdefault(ev, []).extend(groups)
+    after = json.dumps(new, indent=2)
+    if before == after:
+        return "same"
+    if dry_run:
+        import difflib
+        name = os.path.relpath(path, REPO)
+        print("".join(difflib.unified_diff(before.splitlines(1), after.splitlines(1), name, name + " (merged)")))
+        return "diff"
+    backup([path])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(new, f, indent=2)
+        f.write("\n")
+    return "changed"
+
+
 def backup(paths):
     d = os.path.join(ROOT, "backups", time.strftime("%Y%m%dT%H%M%S"))
     for p in paths:
@@ -115,30 +188,48 @@ def strip_ours(settings):
 
 
 def cmd_install_hooks(a):
+    res = {}
     p = _settings_path()
-    cur = load_json(p, {}) if os.path.exists(p) else {}
-    if cur is None:
-        print("settings.json is not valid JSON; not touching it", file=sys.stderr)
+    r = _merge_hooks(p, hook_spec(), a.dry_run)
+    if r == "invalid":
+        print(".claude/settings.json is not valid JSON; not touching it", file=sys.stderr)
         return 3
-    before = json.dumps(cur, indent=2)
-    new = strip_ours(json.loads(json.dumps(cur)))
-    hooks = new.setdefault("hooks", {})
-    for ev, groups in hook_spec().items():
-        hooks.setdefault(ev, []).extend(groups)
-    after = json.dumps(new, indent=2)
-    if before == after:
-        out({"changed": False}, a.json, "settings.json already up to date")
-        return 0
-    if a.dry_run:
-        import difflib
-        print("".join(difflib.unified_diff(before.splitlines(1), after.splitlines(1), "settings.json", "settings.json (merged)")))
-        return 0
-    backup([p, os.path.join(REPO, "CLAUDE.md"), os.path.join(REPO, "AGENTS.md")])
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w") as f:
-        json.dump(new, f, indent=2)
-        f.write("\n")
-    out({"changed": True, "path": p}, a.json, "merged ai-ops hooks into .claude/settings.json")
+    res["claude"] = r
+    if "commandcode" in (config().get("live_hook_agents") or ["claude", "commandcode"]):
+        if _tracked(CC_SETTINGS):
+            res["commandcode"] = "skipped: %s is tracked by git (it holds personal permission grants)" % CC_SETTINGS
+        else:
+            if not a.dry_run:
+                _ensure_ignored(CC_SETTINGS)
+            res["commandcode"] = _merge_hooks(os.path.join(REPO, CC_SETTINGS), cc_hook_spec(), a.dry_run)
+    if not a.dry_run:
+        backup([os.path.join(REPO, "CLAUDE.md"), os.path.join(REPO, "AGENTS.md")])
+    out(res, a.json, "hooks: " + ", ".join("%s %s" % kv for kv in res.items()))
+    return 0
+
+
+def _skill_source(name, portable):
+    """The Claude Code copy uses `!cmd` context injection; the portable copy tells the agent to run it."""
+    base = os.path.join(ROOT, "skills", name, "SKILL.md")
+    return base if portable else os.path.join(ROOT, "skills", name, "SKILL.claude.md")
+
+
+def cmd_install_skills(a):
+    done = []
+    for d in skill_dirs():
+        for name in AI_OPS_SKILLS:
+            src = _skill_source(name, portable=not d.startswith(".claude"))
+            if not os.path.exists(src):
+                continue
+            dst = os.path.join(REPO, d, name, "SKILL.md")
+            new = open(src, encoding="utf-8").read()
+            if os.path.exists(dst) and open(dst, encoding="utf-8").read() == new:
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new)
+            done.append(os.path.relpath(dst, REPO))
+    out({"written": done}, getattr(a, "json", False), "skills: %d written%s" % (len(done), (" (" + ", ".join(done) + ")") if done else ""))
     return 0
 
 
@@ -155,12 +246,13 @@ def render_block():
         if s.get("kind") == "knowledge":
             items.append("- Where things live → skill `%s`" % s["name"])
         else:
-            items.append("- %s → `/%s`" % (s.get("purpose") or s["kind"], s["name"]))
+            items.append("- %s → skill `%s`" % (s.get("purpose") or s["kind"], s["name"]))
     if items:
         L.append("Use these instead of doing the steps by hand (cheaper, and they avoid known errors):")
         L += items[:16]
     L += ["Hit an error? `.ai-ops/bin/ai-ops errors find \"<message>\"` before debugging.",
-          "After a hard task: `/harvest` saves what was learned. Activity log + reports: `.ai-ops/README.md`.",
+          "After a hard task: the `harvest` skill saves what was learned (`/harvest` in Claude Code).",
+          "No hooks in your agent? Run commands as `.ai-ops/bin/ai-ops exec --compact -- <cmd>`. Docs: `.ai-ops/README.md`.",
           MARK_END]
     return L[:25]
 
@@ -186,25 +278,27 @@ def _imports_agents_md(path):
 
 
 def cmd_sync_claude_md(a):
-    """CLAUDE.md gets the block. If CLAUDE.md is missing (or only imports AGENTS.md) and AGENTS.md exists,
-    the block goes into AGENTS.md alone and CLAUDE.md imports it, so every agent sees it exactly once."""
+    """AGENTS.md is what Codex, Pi, Command Code, OpenCode and Kimi read, so it always gets the block
+    (created if missing). CLAUDE.md gets it too, unless it imports AGENTS.md (then it would show twice).
+    mirror_agents_md=false (AGENTS.md is generated by something else): CLAUDE.md only."""
     block = render_block()
     cl = os.path.join(REPO, "CLAUDE.md")
     ag = os.path.join(REPO, "AGENTS.md")
     done = []
-    if os.path.exists(ag) and (not os.path.exists(cl) or _imports_agents_md(cl)):
+    to_agents = config().get("mirror_agents_md", True)
+    if to_agents:
+        _put_block(ag, block, create_prefix="# AGENTS.md\n\n")
+        done.append("AGENTS.md")
         if not os.path.exists(cl):
             with open(cl, "w", encoding="utf-8", newline="\n") as f:
                 f.write("@AGENTS.md\n")
             done.append("CLAUDE.md (imports AGENTS.md)")
-        _put_block(ag, block)
-        done.append("AGENTS.md")
+        elif not _imports_agents_md(cl):
+            _put_block(cl, block)
+            done.append("CLAUDE.md")
     else:
         _put_block(cl, block, create_prefix="")
         done.append("CLAUDE.md")
-        if os.path.exists(ag) and config().get("mirror_agents_md", True):
-            _put_block(ag, block)
-            done.append("AGENTS.md")
     out({"updated": done, "lines": len(block)}, getattr(a, "json", False), "updated %s (%d lines)" % (", ".join(done), len(block)))
     return 0
 
@@ -288,10 +382,14 @@ def cmd_promote(a):
     created = []
     for t in m.get("targets") or []:
         src = os.path.join(d, "files", t)
-        dst = os.path.join(REPO, t)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copy2(src, dst)
-        created.append(t)
+        dests = [t]
+        if t.startswith(".claude/skills/"):   # a skill goes to every agent's skill folder
+            dests += [os.path.join(sd, t[len(".claude/skills/"):]) for sd in skill_dirs() if sd != ".claude/skills"]
+        for dt in dests:
+            dst = os.path.join(REPO, dt)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            created.append(dt)
     for t in m.get("tests") or []:
         r = subprocess.run(["bash", os.path.join(REPO, t)], cwd=REPO, capture_output=True, text=True, timeout=300)
         if r.returncode != 0:
@@ -396,15 +494,32 @@ def cmd_session_digest(a):
     import collections
     import transcript
     from signatures import error_signature  # noqa: F401
+    import ingest
+    import store
     sid = a.session
-    if not sid:
-        print("usage: ai-ops session-digest --session ID", file=sys.stderr)
+    if not sid and not a.latest:
+        print("usage: ai-ops session-digest --session ID | --latest [--harness NAME]", file=sys.stderr)
         return 2
-    path = _find_transcript(sid)
-    if not path:
-        out({"session": sid, "error": "transcript not found"}, a.json, "session %s: transcript not found" % sid)
-        return 3
-    p = transcript.parse(path, session_hint=sid)
+    path = _find_transcript(sid) if sid else None
+    if path:
+        p = transcript.parse(path, session_hint=sid)
+    else:
+        ingest.run(days=1, quiet=True)          # other agents: read their history first
+        cands = []
+        for f in store.ingested_files():
+            evs0 = store.read_jsonl(f)
+            if not evs0:
+                continue
+            s0 = evs0[0].get("session_id")
+            h0 = evs0[0].get("harness") or "claude"
+            if (sid and s0 != sid) or (a.harness and h0 != a.harness):
+                continue
+            cands.append((max((e.get("ts") or 0) for e in evs0), s0, evs0))
+        if not cands:
+            out({"session": sid, "error": "session not found"}, a.json, "session %s: not found" % (sid or "latest"))
+            return 3
+        _, sid, evs0 = max(cands, key=lambda x: x[0])
+        p = {"events": evs0, "usage": []}
     evs = [e for e in p["events"] if e.get("tool")]
     tok = collections.Counter()
     for u in p["usage"]:
@@ -512,8 +627,14 @@ def cmd_doctor(a):
     chk("hook-errors.log empty", n_err == 0, "%d lines" % n_err)
     n, c = report.skill_desc_chars()
     chk("ai-ops skills <= 15", n <= 15, "%d skills, %d description chars" % (n, c))
+    if "commandcode" in (config().get("live_hook_agents") or ["claude", "commandcode"]) and not _tracked(CC_SETTINGS):
+        cs = load_json(os.path.join(REPO, CC_SETTINGS), {}) or {}
+        cc_have = {ev for ev, gs in (cs.get("hooks") or {}).items() for g in gs for h in g.get("hooks") or [] if HOOK_TAG in str(h.get("command", ""))}
+        chk("Command Code hooks registered", set(cc_hook_spec()) <= cc_have, "%d events" % len(cc_have))
+    miss = [os.path.join(sd, n) for sd in skill_dirs() for n in AI_OPS_SKILLS if not os.path.exists(os.path.join(REPO, sd, n, "SKILL.md"))]
+    chk("harvest/report skills in every agent's folder", not miss, "missing: " + ", ".join(miss) if miss else "%d folders" % len(skill_dirs()))
     cl = os.path.join(REPO, "CLAUDE.md")
-    host = os.path.join(REPO, "AGENTS.md") if _imports_agents_md(cl) else cl
+    host = os.path.join(REPO, "AGENTS.md") if config().get("mirror_agents_md", True) else cl
     blk = 0
     if os.path.exists(host):
         t = open(host, encoding="utf-8").read()
@@ -661,19 +782,28 @@ def cmd_uninstall(a):
             t = open(f, encoding="utf-8").read()
             t = re.sub(r"\n*" + re.escape(MARK_BEGIN) + r"[\s\S]*?" + re.escape(MARK_END) + r"\n?", "\n", t)
             open(f, "w", encoding="utf-8").write(t)
-    removed = ["hooks", "CLAUDE.md block"]
+    cc = os.path.join(REPO, CC_SETTINGS)
+    if os.path.exists(cc) and not _tracked(CC_SETTINGS):
+        backup([cc])
+        s = strip_ours(load_json(cc, {}) or {})
+        with open(cc, "w") as f:
+            json.dump(s, f, indent=2)
+            f.write("\n")
+    removed = ["hooks (Claude Code, Command Code)", "CLAUDE.md/AGENTS.md block"]
     if a.purge:
         for s in load_json(os.path.join(REGISTRY, "skills.json"), []) or []:
-            d = os.path.join(REPO, ".claude", "skills", s["name"])
-            if os.path.isdir(d):
-                shutil.rmtree(d)
+            for sd in skill_dirs():
+                d = os.path.join(REPO, sd, s["name"])
+                if os.path.isdir(d):
+                    shutil.rmtree(d)
         for s in load_json(os.path.join(REGISTRY, "scripts.json"), []) or []:
             f = os.path.join(REPO, s["path"])
             if os.path.exists(f):
                 os.remove(f)
-        for d in ("harvest", "ai-ops-report"):
-            if os.path.isdir(os.path.join(REPO, ".claude", "skills", d)):
-                shutil.rmtree(os.path.join(REPO, ".claude", "skills", d))
+        for sd in skill_dirs():
+            for d in AI_OPS_SKILLS:
+                if os.path.isdir(os.path.join(REPO, sd, d)):
+                    shutil.rmtree(os.path.join(REPO, sd, d))
         removed.append("promoted scripts/skills (registry and .ai-ops/ kept; delete .ai-ops/ by hand)")
     out({"removed": removed}, a.json, "uninstalled: " + ", ".join(removed))
     return 0
@@ -700,6 +830,7 @@ def main(argv=None):
     p = add("reject", cmd_reject); p.add_argument("id"); p.add_argument("--reason", required=True)
     p = add("errors", cmd_errors); p.add_argument("action", choices=["list", "find"]); p.add_argument("text", nargs="?")
     p = add("session-digest", cmd_session_digest); p.add_argument("--session")
+    p.add_argument("--latest", action="store_true"); p.add_argument("--harness")
     add("sync-claude-md", cmd_sync_claude_md)
     add("gc", cmd_gc)
     add("doctor", cmd_doctor)
@@ -709,6 +840,7 @@ def main(argv=None):
     add("scan-llm", cmd_scan_llm)
     add("scrub", cmd_scrub)
     p = add("install-hooks", cmd_install_hooks); p.add_argument("--dry-run", action="store_true")
+    add("install-skills", cmd_install_skills)
     p = add("uninstall", cmd_uninstall); p.add_argument("--purge", action="store_true")
     a = ap.parse_args(argv)
     if not getattr(a, "cmd", None):

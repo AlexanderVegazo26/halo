@@ -87,6 +87,11 @@ def render(res, since_days=7):
          "| %d | %d | %d | %d | %d | %d | %s | %s | %s |" % (
              t.get("sessions", 0), t.get("tasks", 0), t.get("prompts", 0), t.get("tool_calls", 0), t.get("failures", 0),
              t.get("compactions", 0), _fmt(t.get("tok_fresh_in")), _fmt(t.get("tok_cached_in")), _fmt(t.get("tok_out"))), ""]
+    by_agent = collections.Counter()
+    for sid, evs in ds.sessions.items():
+        by_agent[(ds.meta.get(sid) or {}).get("harness") or (evs[0].get("harness") if evs else None) or "claude"] += 1
+    L += ["Sessions by agent: " + ", ".join("%s %d" % kv for kv in by_agent.most_common()) +
+          ". Token figures cover Claude Code only (other agents' history has no usage fields here).", ""]
     # token sinks by intent / signature
     by_int, by_sig = collections.Counter(), collections.Counter()
     for sid, e in ds.tool_events():

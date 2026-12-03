@@ -4,7 +4,9 @@
 #   --no-agents-md   don't mirror the managed block into AGENTS.md (use when AGENTS.md is generated)
 # Copies code only: data/, registry contents, proposals, reports and backups stay behind.
 # Keeps the target's config.json values and adds keys it lacks. Then merges hooks into
-# .claude/settings.json (backup in .ai-ops/backups/), writes the CLAUDE.md block, runs doctor.
+# .claude/settings.json and the gitignored .commandcode/settings.json (backups in .ai-ops/backups/),
+# puts the harvest/report skills in every agent's skill folder (.claude, .agents, .commandcode,
+# .kimi-code), writes the AGENTS.md/CLAUDE.md block, runs doctor.
 # Exit codes: 0 ok, 2 usage error, 3 precondition missing.
 set -euo pipefail
 
@@ -20,7 +22,7 @@ T="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || { echo "not a git re
 D="$T/.ai-ops"
 if [ "$(cd "$SRC/.." && pwd)" = "$T" ]; then echo "source and target are the same repo" >&2; exit 2; fi
 
-mkdir -p "$D"/{bin,lib,hooks,analysis,tests/fixtures,registry,proposals,reports}
+mkdir -p "$D"/{bin,lib,hooks,analysis,tests/fixtures,registry,proposals,reports} "$D"/skills/{harvest,ai-ops-report}
 cp "$SRC"/bin/ai-ops "$D/bin/"
 cp "$SRC"/lib/*.py "$D/lib/"
 cp "$SRC"/hooks/*.py "$D/hooks/"
@@ -28,6 +30,7 @@ cp "$SRC"/analysis/*.py "$D/analysis/"
 cp "$SRC"/tests/*.py "$D/tests/"
 cp "$SRC"/tests/fixtures/*.json "$D/tests/fixtures/"
 cp "$SRC"/README.md "$SRC"/install.sh "$D/"
+for s in harvest ai-ops-report; do cp "$SRC"/skills/$s/SKILL.md "$SRC"/skills/$s/SKILL.claude.md "$D/skills/$s/"; done
 chmod +x "$D/bin/ai-ops" "$D"/hooks/*.py "$D/install.sh"
 touch "$D/proposals/.gitkeep" "$D/reports/.gitkeep" "$D/registry/.gitkeep"
 
@@ -47,11 +50,6 @@ with open(dst, "w") as f:
     f.write("\n")
 PY
 
-for s in harvest ai-ops-report; do
-  mkdir -p "$T/.claude/skills/$s"
-  cp "$SRC/../.claude/skills/$s/SKILL.md" "$T/.claude/skills/$s/SKILL.md"
-done
-
 GI="$T/.gitignore"
 touch "$GI"
 for line in ".ai-ops/data/" ".ai-ops/backups/" ".ai-ops/**/__pycache__/"; do
@@ -59,6 +57,7 @@ for line in ".ai-ops/data/" ".ai-ops/backups/" ".ai-ops/**/__pycache__/"; do
 done
 
 python3 "$D/bin/ai-ops" install-hooks
+python3 "$D/bin/ai-ops" install-skills
 python3 "$D/bin/ai-ops" sync-claude-md
 python3 "$D/bin/ai-ops" doctor || true
 echo "installed ai-ops into $T. Next: python3 .ai-ops/bin/ai-ops ingest --backfill && python3 .ai-ops/bin/ai-ops analyze"

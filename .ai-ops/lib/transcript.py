@@ -77,6 +77,71 @@ def _abs(p, cwd):
     return p
 
 
+def new_tool_event(sid, tool_id, name, ti, cwd, ts, prompt_id, seq, cwd_attributes=True, **extra):
+    """One tool call as an ai-ops event (result fields filled by close_tool_event). `name` and `ti`
+    must already be canonical (Bash/Read/Edit/Write/Grep/Glob or the harness's own name).
+    cwd_attributes=False: the working directory alone does not put the call in this repo (an agent
+    whose sessions all start in one folder); only a file path or a `cd` target does."""
+    ti = ti if isinstance(ti, dict) else {}
+    fp = _abs(ti.get("file_path") or ti.get("notebook_path") or ti.get("path"), cwd)
+    # attribution: file path > bash cd target > cwd
+    sig0 = tool_signature(name, ti, None)
+    anchor = fp
+    if not anchor and sig0.get("cwd"):
+        anchor = _abs(sig0["cwd"], cwd)
+    if not anchor and cwd_attributes:
+        anchor = cwd
+    inr = belongs(anchor) if anchor else False
+    base = base_for(anchor) if inr else None
+    s = tool_signature(name, dict(ti, file_path=fp) if fp and "file_path" in ti else ti, base)
+    digest = {}
+    if name == "Bash":
+        digest["command"] = s["sig_exact"][5:305]
+    if fp:
+        digest["file_path"] = s["sig_exact"].split(":", 1)[1][:200] if name != "Bash" else fp
+    ev = dict(uid="%s:%s" % (sid, tool_id), event="PostToolUse", ts=ts, session_id=sid, prompt_id=prompt_id,
+              tool_use_id=tool_id, seq=seq, tool=name, sig=s["sig"], sig_exact=s["sig_exact"],
+              subs=s.get("subs") or [], slots=s.get("slots") or [], intent=s.get("intent") or "other",
+              input_digest=digest, ok=None, cwd=cwd, in_repo=inr, _head=(s.get("head") or name),
+              _sensitive=sensitive_path(fp))
+    ev.update(extra)
+    return ev
+
+
+def close_tool_event(ev, text, is_err, ts=None, out_bytes=None):
+    """Fill result fields: ok, exit code, redacted preview (none for file tools/sensitive paths)."""
+    text = text or ""
+    ev["output_bytes"] = len(text.encode()) if out_bytes is None else out_bytes
+    ev["output_sha256"] = hashlib.sha256(text.encode()).hexdigest()[:16] if text else None
+    if ev.get("_sensitive") or ev["tool"] in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        ev["output_preview"] = None
+    else:
+        ev["output_preview"] = preview(text, 150, 150)
+    if ts and ev.get("ts"):
+        ev["duration_ms"] = int(max(0, ts - ev["ts"]) * 1000)
+    if is_err:
+        ev["ok"] = 0
+        if _DENIED.search(text[:400]):
+            ev["error_sig"], ev["error_sig_text"] = "denied", "<denied>"
+        else:
+            h, et, code = error_signature(text)
+            if et.startswith("exit code") and ev.get("_head"):
+                h, et, code = error_signature(text, ev["_head"])
+            ev["error_sig"], ev["error_sig_text"], ev["exit_code"] = h, et, code
+    else:
+        ev["ok"] = 1
+        if ev["tool"] == "Bash":
+            ev["exit_code"] = 0
+    return ev
+
+
+def strip_private(events):
+    for e in events:
+        e.pop("_head", None)
+        e.pop("_sensitive", None)
+    return events
+
+
 def parse(path, session_hint=None, agent_id=None, agent_type=None):
     """Return dict(events=[...], usage=[...], session={...})."""
     events, usage = [], {}
@@ -163,27 +228,7 @@ def parse(path, session_hint=None, agent_id=None, agent_type=None):
                     is_err = bool(b.get("is_error"))
                     if isinstance(tur, dict) and tur.get("interrupted"):
                         is_err = True
-                    ev["output_bytes"] = _out_bytes(text, tur)
-                    ev["output_sha256"] = hashlib.sha256(text.encode()).hexdigest()[:16] if text else None
-                    if ev.get("_sensitive") or ev["tool"] in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
-                        ev["output_preview"] = None
-                    else:
-                        ev["output_preview"] = preview(text, 150, 150)
-                    if ts and ev.get("ts"):
-                        ev["duration_ms"] = int(max(0, ts - ev["ts"]) * 1000)
-                    if is_err:
-                        ev["ok"] = 0
-                        if _DENIED.search(text[:400]):
-                            ev["error_sig"], ev["error_sig_text"] = "denied", "<denied>"
-                        else:
-                            h, et, code = error_signature(text)
-                            if et.startswith("exit code") and ev.get("_head"):
-                                h, et, code = error_signature(text, ev["_head"])
-                            ev["error_sig"], ev["error_sig_text"], ev["exit_code"] = h, et, code
-                    else:
-                        ev["ok"] = 1
-                        if ev["tool"] == "Bash":
-                            ev["exit_code"] = 0
+                    close_tool_event(ev, text, is_err, ts, _out_bytes(text, tur))
                 continue
             # assistant
             mid = msg.get("id")
@@ -201,31 +246,10 @@ def parse(path, session_hint=None, agent_id=None, agent_type=None):
             for b in content:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
-                name = b.get("name") or "?"
-                ti = b.get("input") if isinstance(b.get("input"), dict) else {}
-                fp = _abs(ti.get("file_path") or ti.get("notebook_path") or ti.get("path"), cwd)
-                # attribution: file path > bash cd target > cwd
-                sig0 = tool_signature(name, ti, None)
-                anchor = fp
-                if not anchor and sig0.get("cwd"):
-                    anchor = _abs(sig0["cwd"], cwd)
-                anchor = anchor or cwd
-                inr = belongs(anchor)
-                base = base_for(anchor) if inr else None
-                s = tool_signature(name, dict(ti, file_path=fp) if fp and "file_path" in ti else ti, base)
-                sens = sensitive_path(fp)
-                digest = {}
-                if name == "Bash":
-                    digest["command"] = s["sig_exact"][5:305]
-                if fp:
-                    digest["file_path"] = s["sig_exact"].split(":", 1)[1][:200] if name != "Bash" else fp
                 seq += 1
-                ev = dict(uid="%s:%s" % (sid, b.get("id")), event="PostToolUse", ts=ts, session_id=sid,
-                          prompt_id=prompt_id, tool_use_id=b.get("id"), seq=seq, tool=name, sig=s["sig"],
-                          sig_exact=s["sig_exact"], subs=s.get("subs") or [], slots=s.get("slots") or [],
-                          intent=s.get("intent") or "other", input_digest=digest, ok=None, cwd=cwd, in_repo=inr,
-                          branch=o.get("gitBranch"), msg_id=mid, model=model, agent_id=agent_id,
-                          agent_type=agent_type, _head=(s.get("head") or name), _sensitive=sens)
+                ev = new_tool_event(sid, b.get("id"), b.get("name") or "?", b.get("input"), cwd, ts, prompt_id, seq,
+                                    branch=o.get("gitBranch"), msg_id=mid, model=model, agent_id=agent_id,
+                                    agent_type=agent_type)
                 events.append(ev)
                 if b.get("id"):
                     pending[b["id"]] = ev

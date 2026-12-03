@@ -20,7 +20,7 @@ From the digest and the conversation, decide what is worth keeping. Most session
    `.ai-ops/README.md#script-standard`: `--help`, `--dry-run`, `--json`, exit codes 0/1/2/3,
    preconditions first, compact output, a smoke test.
 2. **Skill** for judgment work: a checklist, conventions, gotchas. Extend an existing skill in
-   `.claude/skills/` when one covers the same area (bump `metadata.version`) instead of adding one.
+   `.claude/skills/` (mirrored to the other agents by `ai-ops install-skills`) when one covers the same area (bump `metadata.version`) instead of adding one.
 3. **Known error**: for each failure the digest shows was recovered, run
    `python3 "${CLAUDE_PROJECT_DIR}/.ai-ops/bin/ai-ops" errors find "<error text>"`. If it matches, add `cause`, `fix_steps`,
    `prevention` to that entry in `.ai-ops/registry/known_errors.json` and set `status: documented`.

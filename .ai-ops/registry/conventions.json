@@ -9,12 +9,12 @@
    "tool_output_tokens_est": 55335
   },
   {
-   "bytes": 145333,
-   "calls": 8,
-   "median_bytes": 15574,
-   "sessions": 8,
+   "bytes": 148199,
+   "calls": 9,
+   "median_bytes": 13890,
+   "sessions": 9,
    "sig": "bash:git diff HEAD",
-   "tool_output_tokens_est": 36333
+   "tool_output_tokens_est": 37049
   },
   {
    "bytes": 89353,
@@ -37,11 +37,11 @@
  "exploration": {
   "hot_files": [],
   "hot_greps": [],
-  "sessions": 204,
+  "sessions": 211,
   "top_files": [
    [
     "read:next.md",
-    6
+    8
    ],
    [
     "read:tests/unit/speculative/test_vulkan_speculative.cpp",
@@ -56,12 +56,20 @@
  "known_bad_candidates": [],
  "output_bloat": [
   {
-   "bytes": 231614,
-   "calls": 27,
-   "median_bytes": 4752,
-   "sessions": 24,
+   "bytes": 278054,
+   "calls": 8,
+   "median_bytes": 35657,
+   "sessions": 8,
+   "sig": "read:./*.md",
+   "tool_output_tokens_est": 69513
+  },
+  {
+   "bytes": 233046,
+   "calls": 29,
+   "median_bytes": 4558,
+   "sessions": 26,
    "sig": "read:tests/unit/*.cpp",
-   "tool_output_tokens_est": 57903
+   "tool_output_tokens_est": 58261
   },
   {
    "bytes": 221343,
@@ -72,28 +80,20 @@
    "tool_output_tokens_est": 55335
   },
   {
-   "bytes": 185474,
-   "calls": 6,
-   "median_bytes": 30396,
-   "sessions": 6,
-   "sig": "read:./*.md",
-   "tool_output_tokens_est": 46368
-  },
-  {
-   "bytes": 145333,
-   "calls": 8,
-   "median_bytes": 15574,
-   "sessions": 8,
+   "bytes": 148199,
+   "calls": 9,
+   "median_bytes": 13890,
+   "sessions": 9,
    "sig": "bash:git diff HEAD",
-   "tool_output_tokens_est": 36333
+   "tool_output_tokens_est": 37049
   },
   {
-   "bytes": 90814,
-   "calls": 18,
-   "median_bytes": 5012,
-   "sessions": 18,
+   "bytes": 108467,
+   "calls": 22,
+   "median_bytes": 4977,
+   "sessions": 22,
    "sig": "skill:code-review",
-   "tool_output_tokens_est": 22703
+   "tool_output_tokens_est": 27116
   },
   {
    "bytes": 89353,
