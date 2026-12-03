@@ -55,6 +55,9 @@ float IQ4NL_PASTE(iq4nl_apply_, IQ4NL_FN)(const QI4NLBlock b, const uint xb, con
     return part;
 }
 
+// Tree-reduction entry (shared-memory halving tree); the HALO_SUBGROUP_REDUCE build uses
+// iq4nl_sg_<IQ4NL_FN> from matvec_iq4_nl_sg_main.glsl instead and never compiles this one.
+#ifndef HALO_SUBGROUP_REDUCE
 void IQ4NL_PASTE(iq4nl_, IQ4NL_FN)(const uint row, const uint row_off) {
     const uint tid = gl_LocalInvocationID.x;
     const uint ib32 = tid & 7u;   // 8 threads per 256-value superblock, one block each
@@ -90,6 +93,13 @@ void IQ4NL_PASTE(iq4nl_, IQ4NL_FN)(const uint row, const uint row_off) {
         if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
     tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
 }
+#endif  // !HALO_SUBGROUP_REDUCE
 
 #undef IQ4NL_PASTE
 #undef IQ4NL_PASTE2
+
+// HALO_SUBGROUP_REDUCE build (the matvec_iq4_nl_sg variant): the subgroupAdd body for this
+// same instantiation (FN / LD32), after the dequant/apply helpers above that it calls.
+#ifdef HALO_SUBGROUP_REDUCE
+#include "matvec_iq4_nl_sg_main.glsl"
+#endif

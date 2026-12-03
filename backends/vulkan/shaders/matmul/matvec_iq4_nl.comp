@@ -1,4 +1,5 @@
 #version 450
+#include "matvec_variant_prologue.glsl"
 // QUANT_GEMV / MATMUL, ggml IQ4_NL weights: y[t][r] = sum_c W[r,c] * x[t][c]. Per-type
 // main: common/matvec_iq4_nl_main.glsl (follows the iq4_xs port: 8 threads per 256-value
 // superblock, SWAR nibble extract, d hoisted per 32-element block; shared with neither
@@ -7,6 +8,11 @@
 // (18-byte blocks are 2-mod-4 on odd blocks); SLOW handles arbitrary byte offsets (VkViews
 // arena gate) via HALO_DEFINE_BYTE_READERS with identical integer content, so both
 // produce bitwise-identical results.
+// SUBGROUP variant matvec_iq4_nl_sg (opt-in HALO_SUBGROUP_REDUCE=1; the host then runs it for EVERY chunk,
+// n_vec == 1 included, see ops.cpp): this file compiled with -DHALO_SUBGROUP_REDUCE. No BATCHED, MAX_VEC or
+// tree reduction in that build (keep them inside the #ifndef guards); the subgroupAdd body is
+// common/matvec_iq4_nl_sg_main.glsl, included at the end of matvec_iq4_nl_main.glsl, with
+// common/matvec_sg_reduce.glsl's tail. Not bitwise equal to the plain build (reduction order).
 #include "halo_common.glsl"
 
 layout(constant_id = 0) const uint WG = 256;
@@ -15,15 +21,23 @@ layout(local_size_x_id = 0) in;
 #include "matvec_io.glsl"  // Wq/X/Y bindings + push block
 
 // Specialization constant 1 (host: 0 when n_vec == 1): see matvec_quant_main.glsl.
+#ifndef HALO_SUBGROUP_REDUCE
 layout(constant_id = 1) const uint BATCHED = 1;
 const uint MAX_VEC = 8u;
+#endif
 
+#ifndef HALO_SUBGROUP_REDUCE
 #include "matvec_tree_reduce.glsl"  // tree_finish1() / tree_finish()
+#endif
 
 // kvalues_iq4nl staged in shared memory (see matvec_iq4_xs.comp).
 shared int sh_kv[16];
 
 HALO_DEFINE_BYTE_READERS(wq)
+
+#ifdef HALO_SUBGROUP_REDUCE
+#include "matvec_sg_reduce.glsl"
+#endif
 
 // ggml kvalues_iq4nl (ggml-common.h, MIT)
 const int KVALUES[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
@@ -64,7 +78,7 @@ void main() {
     // Uniform branch: 18-byte blocks keep every field u16-aligned when the row starts
     // even; odd row starts (VkViews arena gate) take the byte-reader path.
     if ((row_off & 1u) == 0u)
-        iq4nl_fast(row, row_off);
+        HALO_MV_ENTRY(iq4nl, fast)(row, row_off);
     else
-        iq4nl_slow(row, row_off);
+        HALO_MV_ENTRY(iq4nl, slow)(row, row_off);
 }

@@ -95,6 +95,9 @@ float Q3K_PASTE(q3k_apply_, Q3K_FN)(const Q3KBlock b, const uint xb, const float
     return part;
 }
 
+// Tree-reduction entry (shared-memory halving tree); the HALO_SUBGROUP_REDUCE build uses
+// q3k_sg_<Q3K_FN> from matvec_q3_k_sg_main.glsl instead and never compiles this one.
+#ifndef HALO_SUBGROUP_REDUCE
 void Q3K_PASTE(q3k_, Q3K_FN)(const uint row, const uint row_off) {
     const uint tid = gl_LocalInvocationID.x;
     const uint itid = tid & 15u;
@@ -128,6 +131,13 @@ void Q3K_PASTE(q3k_, Q3K_FN)(const uint row, const uint row_off) {
         if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
     tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
 }
+#endif  // !HALO_SUBGROUP_REDUCE
 
 #undef Q3K_PASTE
 #undef Q3K_PASTE2
+
+// HALO_SUBGROUP_REDUCE build (the matvec_q3_k_sg variant): the subgroupAdd body for this
+// same instantiation (FN / LD32), after the dequant/apply helpers above that it calls.
+#ifdef HALO_SUBGROUP_REDUCE
+#include "matvec_q3_k_sg_main.glsl"
+#endif

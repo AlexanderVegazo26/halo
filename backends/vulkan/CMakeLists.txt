@@ -39,6 +39,9 @@ set(HALO_VK_SHADERS
   matmul/matvec_q5_k_sg=matmul/matvec_q5_k:HALO_SUBGROUP_REDUCE
   matmul/matvec_q6_k_sg=matmul/matvec_q6_k:HALO_SUBGROUP_REDUCE
   matmul/matvec_iq4_xs_sg=matmul/matvec_iq4_xs:HALO_SUBGROUP_REDUCE
+  matmul/matvec_iq4_nl_sg=matmul/matvec_iq4_nl:HALO_SUBGROUP_REDUCE
+  matmul/matvec_q3_k_sg=matmul/matvec_q3_k:HALO_SUBGROUP_REDUCE
+  matmul/matvec_iq3_s_sg=matmul/matvec_iq3_s:HALO_SUBGROUP_REDUCE
   matmul/matvec_q4_k_normed=matmul/matvec_q4_k:HALO_FUSE_NORM  # rms_norm fused into the decode matvec prologue (opt-in HALO_FUSE_NORM=1)
   matmul/matvec_q5_k_normed=matmul/matvec_q5_k:HALO_FUSE_NORM
   matmul/matvec_q6_k_normed=matmul/matvec_q6_k:HALO_FUSE_NORM

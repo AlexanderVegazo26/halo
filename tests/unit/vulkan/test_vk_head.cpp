@@ -170,6 +170,54 @@ TEST(VkHead, GemvBatchedMatchesCpuMatmulAndEqualsPerVectorMatvecBitwise) {
     }
 }
 
+TEST(VkHead, GemvSubgroupReduceRunsTheSgShaderForEverySwarType) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    // next.md step 1: with subgroup_reduce on, every type on a SWAR main (the 27B's Q4_K / Q5_K / Q6_K /
+    // IQ4_XS trunk AND its IQ4_NL / Q3_K / IQ3_S tensors) runs the matvec_<type>_sg shader. The test above
+    // checks the CPU bound and batch == single, which the tree shader passes too; this one proves the _sg
+    // shader ran: its subgroupAdd order differs from the halving tree, so some output's bits differ (on RADV
+    // ~2/3 of the outputs do). A driver whose subgroupAdd adds in exactly the tree's order would fail this
+    // without a routing bug; check the "outputs differ" lines of the other types before blaming ops.cpp.
+    hv::Ops tree(ctx, hv::OpsOptions{.subgroup_reduce = false});
+    hv::Ops sg(ctx, hv::OpsOptions{.subgroup_reduce = true});
+    if (!sg.subgroup_reduce()) GTEST_SKIP() << "subgroupAdd matvec unsupported on this device";
+    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K, ref::WType::IQ4_XS,
+                               ref::WType::IQ4_NL, ref::WType::Q3_K, ref::WType::IQ3_S}) {
+        for (const std::uint32_t n_vec : {1u, 8u}) {
+            SCOPED_TRACE(std::string(tname(t)) + " n_vec " + std::to_string(n_vec));
+            const std::uint32_t rows = 37, cols = 2048;
+            std::mt19937 rng(static_cast<unsigned>(t) * 7 + n_vec);
+            const ref::Weights w = ref::random_weights(t, rows, cols, rng, 14);
+            std::vector<float> xs;
+            for (std::uint32_t v = 0; v < n_vec; ++v) {
+                const auto xv = ref::random_vec(cols, rng);
+                xs.insert(xs.end(), xv.begin(), xv.end());
+            }
+            hv::Buffer bw = upload(ctx, std::span<const std::uint8_t>(w.bytes));
+            hv::Buffer bx = upload(ctx, std::span<const float>(xs));
+            const std::size_t n_out = std::size_t{n_vec} * rows;
+            hv::Buffer by_tree = hv::Buffer::create(ctx, n_out * 4, hv::MemoryUsage::HostCached);
+            hv::Buffer by_sg = hv::Buffer::create(ctx, n_out * 4, hv::MemoryUsage::HostCached);
+            hv::Stream s(ctx);
+            hv::GemvArgs g{ref::dtype(t), bw, hv::BufferView(bx, 0, 0, cols * 4),
+                           hv::BufferView(by_tree, 0, 0, rows * 4), rows, cols, n_vec};
+            tree.gemv(s, g);
+            g.y = hv::BufferView(by_sg, 0, 0, rows * 4);
+            sg.gemv(s, g);
+            s.submit_and_wait();
+            const auto yt = download<float>(by_tree, n_out);
+            const auto ys = download<float>(by_sg, n_out);
+            std::size_t differ = 0;
+            for (std::size_t i = 0; i < n_out; ++i) differ += same_bits(yt[i], ys[i]) ? 0 : 1;
+            EXPECT_GT(differ, 0u) << tname(t) << ": all " << n_out
+                                  << " outputs with subgroup_reduce on are bitwise the tree shader's, so the "
+                                     "matvec_<type>_sg shader did not run for this type (ops.cpp sg_reduce)";
+            std::cout << "[vk-head] gemv(sg) " << tname(t) << " n_vec " << n_vec << ": " << differ << " of "
+                      << n_out << " outputs differ from the tree in the last bits\n";
+        }
+    }
+}
+
 TEST(VkHead, GemvValidation) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     hv::Ops ops(ctx);

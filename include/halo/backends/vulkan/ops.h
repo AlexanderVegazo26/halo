@@ -92,11 +92,12 @@ struct OpsOptions {
     /// 248320-row embedding or LM head) is processed in row slabs that each fit. 0 = the
     /// device's maxStorageBufferRange. (A smaller value only splits more; for tests.)
     std::uint64_t max_binding_bytes = 0;
-    /// subgroupAdd reduction for the Q4_K / Q5_K / Q6_K / IQ4_XS matvecs (next.md step 1): every chunk of
-    /// those types, n_vec == 1 included, runs the matvec_<type>_sg shader, so a batch row stays bitwise
-    /// its own n_vec == 1 matvec (MTP verify == plain decode); results differ from the tree shaders in
-    /// reduction order only. nullopt = the HALO_SUBGROUP_REDUCE env var (default off). Needs arithmetic
-    /// subgroup ops in compute with subgroupSize >= 32; otherwise ignored (see Ops::subgroup_reduce()).
+    /// subgroupAdd reduction for the Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S matvecs (next.md
+    /// step 1): every chunk of those types, n_vec == 1 included, runs the matvec_<type>_sg shader, so a
+    /// batch row stays bitwise its own n_vec == 1 matvec (MTP verify == plain decode); results differ from
+    /// the tree shaders in reduction order only. nullopt = the HALO_SUBGROUP_REDUCE env var (default off).
+    /// Needs arithmetic subgroup ops in compute with subgroupSize >= 32; otherwise ignored (see
+    /// Ops::subgroup_reduce()).
     std::optional<bool> subgroup_reduce = std::nullopt;
     /// gated_delta_rule_decode register-resident state shader (next.md step 3): one thread per d_v column
     /// keeps its d_k state rows in registers for all T rows. Used only when d_k <= 128; otherwise the

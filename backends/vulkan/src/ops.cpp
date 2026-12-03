@@ -38,10 +38,10 @@ constexpr std::uint32_t k_argmax_per_thread = 16;
 constexpr std::uint32_t k_argmax_words = 3;
 // Vectors per gemv dispatch (matvec_quant_main.glsl MAX_VEC).
 constexpr std::uint32_t k_gemv_max_vec = 8;
-// OpsOptions::subgroup_reduce (default: HALO_SUBGROUP_REDUCE=1, off): matvecs of Q4_K / Q5_K / Q6_K / IQ4_XS
-// use the matvec_<type>_sg shaders (subgroupAdd reduction, NV specialized to the dispatch's vector count) when
-// the device offers arithmetic subgroup ops in compute shaders with subgroupSize >= 32 (the shaders stay
-// correct for any workgroup / subgroup ratio above that). Results differ from the tree shaders in reduction
+// OpsOptions::subgroup_reduce (default: HALO_SUBGROUP_REDUCE=1, off): matvecs of the SWAR-main types (Q4_K /
+// Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S) use the matvec_<type>_sg shaders (subgroupAdd reduction, NV
+// specialized to the dispatch's vector count) when the device offers arithmetic subgroup ops in compute
+// shaders with subgroupSize >= 32 (the shaders stay correct for any workgroup / subgroup ratio above that). Results differ from the tree shaders in reduction
 // order, so the n_vec == 1 chunks take the _sg shader too: a batch row must stay bitwise its own matvec.
 bool subgroup_reduce_supported(const DeviceInfo& info) {
     return info.subgroup_size >= 32 && (info.subgroup_ops & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0 &&
@@ -351,25 +351,24 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
         push.sa_off = osa.off;
     }
     const std::span<const BufferBinding> bound(bindings.data(), gates ? 5 : 3);
-    // Specialization constant 1 (BATCHED): decode dispatches get a pipeline compiled without
-    // the batched accumulator body (matvec_quant_main.glsl).
-    const Kernel& k = kernel(gates ? shader + "_gates" : shader, static_cast<std::uint32_t>(bound.size()), push_bytes,
-                             {{0, wg}, {1, a.n_vec == 1 ? 0u : 1u}}, {wg, 1, 1});
     const DeviceInfo& info = ctx_->info();
     const GroupCount groups = grid_1d(a.rows, info.max_workgroup_count[0], info.max_workgroup_count[1]);
-    // subgroup_reduce_: EVERY chunk (n_vec == 1 and a lone trailing vector too) of the four hot K-quant types
+    // subgroup_reduce_: EVERY chunk (n_vec == 1 and a lone trailing vector too) of every SWAR-main type
     // runs the *_sg shader (subgroupAdd reduction, spec constant 2 = the chunk's vector count so the vector
     // loops unroll). A vector's arithmetic there doesn't depend on NV, so a batch row is bitwise its own
     // n_vec == 1 matvec, as on the tree path; mixing the two shaders would break that (MTP verify vs decode).
-    const bool sg_reduce = !repacked &&
-                           (a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K ||
-                            a.wtype == DType::IQ4_XS) &&
-                           subgroup_reduce_;
+    const bool sg_reduce = !repacked && swar_main && subgroup_reduce_;
+    // The tree pipeline is only built when it runs (Ops::kernel compiles on first request). Specialization
+    // constant 1 (BATCHED): decode dispatches get a pipeline compiled without the batched accumulator body
+    // (matvec_quant_main.glsl).
+    const Kernel* k = sg_reduce ? nullptr
+                                : &kernel(gates ? shader + "_gates" : shader, static_cast<std::uint32_t>(bound.size()),
+                                          push_bytes, {{0, wg}, {1, a.n_vec == 1 ? 0u : 1u}}, {wg, 1, 1});
     // Up to k_gemv_max_vec vectors per dispatch (matvec_quant_main.glsl MAX_VEC). Offsets of
     // later chunks stay inside the index range operand() checked for the whole extent.
     for (std::uint32_t t0 = 0; t0 < a.n_vec; t0 += k_gemv_max_vec) {
         const std::uint32_t n = std::min(k_gemv_max_vec, a.n_vec - t0);
-        const Kernel& kc = sg_reduce ? kernel(shader + "_sg", 3, plain_push, {{0, wg}, {2, n}}, {wg, 1, 1}) : k;
+        const Kernel& kc = sg_reduce ? kernel(shader + "_sg", 3, plain_push, {{0, wg}, {2, n}}, {wg, 1, 1}) : *k;
         push.core.n_vec = n;
         push.core.x_off = ox.off + t0 * ox.stride;
         push.core.y_off = oy.off + t0 * oy.stride;

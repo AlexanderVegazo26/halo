@@ -69,6 +69,9 @@ float IQ3S_PASTE(iq3s_apply_, IQ3S_FN)(const QI3SBlock b, const uint xb, float a
     return acc;
 }
 
+// Tree-reduction entry (shared-memory halving tree); the HALO_SUBGROUP_REDUCE build uses
+// iq3s_sg_<IQ3S_FN> from matvec_iq3_s_sg_main.glsl instead and never compiles this one.
+#ifndef HALO_SUBGROUP_REDUCE
 void IQ3S_PASTE(iq3s_, IQ3S_FN)(const uint row, const uint row_off) {
     const uint tid = gl_LocalInvocationID.x;
     const uint ib32 = tid & 7u;   // 8 threads per block, one 32-element group each
@@ -97,6 +100,13 @@ void IQ3S_PASTE(iq3s_, IQ3S_FN)(const uint row, const uint row_off) {
         if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
     tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
 }
+#endif  // !HALO_SUBGROUP_REDUCE
 
 #undef IQ3S_PASTE
 #undef IQ3S_PASTE2
+
+// HALO_SUBGROUP_REDUCE build (the matvec_iq3_s_sg variant): the subgroupAdd body for this
+// same instantiation (FN / LD32), after the dequant/apply helpers above that it calls.
+#ifdef HALO_SUBGROUP_REDUCE
+#include "matvec_iq3_s_sg_main.glsl"
+#endif
