@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""ai-ops: activity ledger, determinism harvester and skill capture for this repo.
+
+Commands (all accept --json; none use the network):
+  status                         what is installed, data size, mode
+  ingest [--backfill|--session ID] [--days N] [--force]
+  analyze [--days N] [--no-propose]   mine -> registry, proposals, index, report
+  report [--since 7d]            print the latest report (re-render with --since)
+  proposals                      list pending proposals
+  promote <id> [--allow-risky] [--force]   move a proposal into place
+  reject <id> --reason TEXT
+  errors list | errors find "<message>"
+  session-digest --session ID    deterministic digest of one session (for /harvest)
+  sync-claude-md                 regenerate the managed CLAUDE.md (+AGENTS.md) block
+  gc                             enforce retention_days and max_data_mb
+  doctor                         health checks (hooks, registry, latency, errors, context cost)
+  mode <observe|suggest|enforce>
+  exec [--compact] -- CMD...     run a command and log it (for agents without hooks)
+  recon                          write .ai-ops/RECON.md (Phase 0 facts)
+  scan-llm                       inventory LLM API calls in the app (Phase 7)
+  install-hooks                  merge ai-ops hooks into .claude/settings.json (with backup)
+  uninstall [--purge]
+Exit codes: 0 ok, 1 check failed / refused, 2 usage error, 3 precondition missing.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(HERE, "lib"), os.path.join(HERE, "analysis")]
+
+from common import ROOT, REPO, DATA, REGISTRY, PROPOSALS, REPORTS, config, save_config, load_json, write_json, now_iso, read_branch  # noqa: E402
+
+MARK_BEGIN, MARK_END = "<!-- ai-ops:begin -->", "<!-- ai-ops:end -->"
+HOOK_TAG = "/.ai-ops/hooks/"
+
+
+def out(obj, as_json, text=None):
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False, default=str))
+    else:
+        print(text if text is not None else json.dumps(obj, indent=1, ensure_ascii=False, default=str))
+
+
+def _days(s, default=7):
+    if not s:
+        return default
+    m = re.match(r"^(\d+)d?$", str(s))
+    return int(m.group(1)) if m else default
+
+
+# ---------------- hooks / settings ----------------
+
+def hook_spec():
+    def h(script, sync, timeout=None):
+        d = {"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/.ai-ops/hooks/%s"' % script}
+        if not sync:
+            d["async"] = True
+        else:
+            d["timeout"] = timeout or 5
+        return d
+    return {
+        "SessionStart": [{"hooks": [h("log_event.py", False)]}],
+        "UserPromptSubmit": [{"hooks": [h("log_event.py", False), h("on_prompt.py", True)]}],
+        "PreToolUse": [{"matcher": "Bash", "hooks": [h("pre_tool.py", True)]}],
+        "PostToolUse": [{"hooks": [h("log_event.py", False)]}],
+        "PostToolUseFailure": [{"hooks": [h("log_event.py", False), h("on_failure.py", True)]}],
+        "SubagentStart": [{"hooks": [h("log_event.py", False)]}],
+        "SubagentStop": [{"hooks": [h("log_event.py", False)]}],
+        "PreCompact": [{"hooks": [h("log_event.py", False)]}],
+        "PostCompact": [{"hooks": [h("log_event.py", False)]}],
+        "Stop": [{"hooks": [h("stop_nudge.py", True, 3)]}],
+        "SessionEnd": [{"hooks": [h("session_end.py", True, 2)]}],
+    }
+
+
+def _settings_path():
+    return os.path.join(REPO, ".claude", "settings.json")
+
+
+def backup(paths):
+    d = os.path.join(ROOT, "backups", time.strftime("%Y%m%dT%H%M%S"))
+    for p in paths:
+        if os.path.exists(p):
+            os.makedirs(d, exist_ok=True)
+            shutil.copy2(p, os.path.join(d, os.path.basename(p)))
+    return d
+
+
+def strip_ours(settings):
+    hooks = settings.get("hooks") or {}
+    for ev in list(hooks):
+        groups = []
+        for g in hooks[ev] or []:
+            hs = [x for x in g.get("hooks") or [] if HOOK_TAG not in str(x.get("command", ""))]
+            if hs:
+                g = dict(g, hooks=hs)
+                groups.append(g)
+        if groups:
+            hooks[ev] = groups
+        else:
+            del hooks[ev]
+    if hooks:
+        settings["hooks"] = hooks
+    else:
+        settings.pop("hooks", None)
+    return settings
+
+
+def cmd_install_hooks(a):
+    p = _settings_path()
+    cur = load_json(p, {}) if os.path.exists(p) else {}
+    if cur is None:
+        print("settings.json is not valid JSON; not touching it", file=sys.stderr)
+        return 3
+    before = json.dumps(cur, indent=2)
+    new = strip_ours(json.loads(json.dumps(cur)))
+    hooks = new.setdefault("hooks", {})
+    for ev, groups in hook_spec().items():
+        hooks.setdefault(ev, []).extend(groups)
+    after = json.dumps(new, indent=2)
+    if before == after:
+        out({"changed": False}, a.json, "settings.json already up to date")
+        return 0
+    if a.dry_run:
+        import difflib
+        print("".join(difflib.unified_diff(before.splitlines(1), after.splitlines(1), "settings.json", "settings.json (merged)")))
+        return 0
+    backup([p, os.path.join(REPO, "CLAUDE.md"), os.path.join(REPO, "AGENTS.md")])
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w") as f:
+        json.dump(new, f, indent=2)
+        f.write("\n")
+    out({"changed": True, "path": p}, a.json, "merged ai-ops hooks into .claude/settings.json")
+    return 0
+
+
+# ---------------- CLAUDE.md block ----------------
+
+def render_block():
+    scripts = load_json(os.path.join(REGISTRY, "scripts.json"), []) or []
+    skills = load_json(os.path.join(REGISTRY, "skills.json"), []) or []
+    L = [MARK_BEGIN, "## Deterministic toolbox (generated by ai-ops; do not edit by hand)"]
+    items = []
+    for s in scripts[:10]:
+        items.append("- %s → `%s --json`" % (s.get("purpose", s["name"])[:70], s["path"]))
+    for s in skills[:8]:
+        if s.get("kind") == "knowledge":
+            items.append("- Where things live → skill `%s`" % s["name"])
+        else:
+            items.append("- %s → `/%s`" % (s.get("purpose") or s["kind"], s["name"]))
+    if items:
+        L.append("Use these instead of doing the steps by hand (cheaper, and they avoid known errors):")
+        L += items[:16]
+    L += ["Hit an error? `.ai-ops/bin/ai-ops errors find \"<message>\"` before debugging.",
+          "After a hard task: `/harvest` saves what was learned. Activity log + reports: `.ai-ops/README.md`.",
+          MARK_END]
+    return L[:25]
+
+
+def _put_block(path, block, create_prefix=None):
+    txt = open(path, encoding="utf-8").read() if os.path.exists(path) else None
+    blk = "\n".join(block)
+    if txt is None:
+        if create_prefix is None:
+            return False
+        txt = create_prefix + blk + "\n"
+    elif MARK_BEGIN in txt and MARK_END in txt:
+        txt = re.sub(re.escape(MARK_BEGIN) + r"[\s\S]*?" + re.escape(MARK_END), lambda m: blk, txt, count=1)
+    else:
+        txt = txt.rstrip("\n") + "\n\n" + blk + "\n"
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(txt)
+    return True
+
+
+def _imports_agents_md(path):
+    return os.path.exists(path) and re.search(r"(?m)^@AGENTS\.md\s*$", open(path, encoding="utf-8").read()) is not None
+
+
+def cmd_sync_claude_md(a):
+    """CLAUDE.md gets the block. If CLAUDE.md is missing (or only imports AGENTS.md) and AGENTS.md exists,
+    the block goes into AGENTS.md alone and CLAUDE.md imports it, so every agent sees it exactly once."""
+    block = render_block()
+    cl = os.path.join(REPO, "CLAUDE.md")
+    ag = os.path.join(REPO, "AGENTS.md")
+    done = []
+    if os.path.exists(ag) and (not os.path.exists(cl) or _imports_agents_md(cl)):
+        if not os.path.exists(cl):
+            with open(cl, "w", encoding="utf-8", newline="\n") as f:
+                f.write("@AGENTS.md\n")
+            done.append("CLAUDE.md (imports AGENTS.md)")
+        _put_block(ag, block)
+        done.append("AGENTS.md")
+    else:
+        _put_block(cl, block, create_prefix="")
+        done.append("CLAUDE.md")
+        if os.path.exists(ag) and config().get("mirror_agents_md", True):
+            _put_block(ag, block)
+            done.append("AGENTS.md")
+    out({"updated": done, "lines": len(block)}, getattr(a, "json", False), "updated %s (%d lines)" % (", ".join(done), len(block)))
+    return 0
+
+
+# ---------------- ingest / analyze / report ----------------
+
+def cmd_ingest(a):
+    import ingest
+    r = ingest.run(session=a.session, backfill=a.backfill, days=a.days, force=a.force, quiet=True)
+    if not a.quiet:
+        out(r, a.json, "ingest: %s" % json.dumps(r))
+    return 0
+
+
+def cmd_analyze(a):
+    import report
+    import index
+    res = report.analyze(a.days)
+    made = []
+    if not a.no_propose:
+        import propose
+        made = propose.generate(res)
+    index.build()
+    path = report.write_report(res)
+    r = {"patterns": len(res["patterns"]), "known_errors": len(res["errors"]), "new_proposals": made, "report": os.path.relpath(path, REPO)}
+    out(r, a.json, "analyze: %d patterns, %d known errors, new proposals: %s\nreport: %s" % (
+        r["patterns"], r["known_errors"], ", ".join(made) or "none", r["report"]))
+    return 0
+
+
+def cmd_report(a):
+    import report
+    if a.since:
+        res = report.analyze(_days(a.since))
+        txt = report.render(res)
+    else:
+        files = sorted(glob.glob(os.path.join(REPORTS, "*.md")))
+        if not files:
+            print("no report yet: run `ai-ops analyze`", file=sys.stderr)
+            return 3
+        txt = open(files[-1], encoding="utf-8").read()
+    out({"report": txt}, a.json, txt)
+    return 0
+
+
+# ---------------- proposals ----------------
+
+def cmd_proposals(a):
+    import propose
+    ps = propose.list_proposals()
+    lines = []
+    for m in ps:
+        md = os.path.join(PROPOSALS, m["id"], "PROPOSAL.md")
+        title = open(md, encoding="utf-8").readline().strip("# \n") if os.path.exists(md) else m["id"]
+        lines.append("%-12s %-7s risk=%-4s %s%s" % (m["id"], m["kind"], m.get("risk"), title, "" if m.get("authored") else "  [needs authoring]"))
+    out(ps, a.json, "\n".join(lines) or "no pending proposals")
+    return 0
+
+
+def _has_author_markers(d):
+    for p in glob.glob(os.path.join(d, "files", "**", "*"), recursive=True):
+        if os.path.isfile(p) and "AUTHOR:" in open(p, encoding="utf-8", errors="replace").read():
+            return os.path.relpath(p, d)
+    return None
+
+
+def cmd_promote(a):
+    import index
+    d = os.path.join(PROPOSALS, a.id)
+    m = load_json(os.path.join(d, "manifest.json"))
+    if not m:
+        print("no such proposal: %s" % a.id, file=sys.stderr)
+        return 2
+    if m.get("risk") == "high" and not a.allow_risky:
+        print("refused: %s has side effects (risk=high). Review it, then promote with --allow-risky; its skill keeps disable-model-invocation." % a.id, file=sys.stderr)
+        return 1
+    left = _has_author_markers(d)
+    if left and not a.force:
+        print("refused: %s still has AUTHOR: markers (%s). Author the draft, then promote." % (a.id, left), file=sys.stderr)
+        return 1
+    created = []
+    for t in m.get("targets") or []:
+        src = os.path.join(d, "files", t)
+        dst = os.path.join(REPO, t)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+        created.append(t)
+    for t in m.get("tests") or []:
+        r = subprocess.run(["bash", os.path.join(REPO, t)], cwd=REPO, capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            for c in created:
+                os.remove(os.path.join(REPO, c))
+            print("refused: test %s failed:\n%s" % (t, (r.stdout + r.stderr)[-2000:]), file=sys.stderr)
+            return 1
+    today = time.strftime("%Y-%m-%d")
+    if m.get("script"):
+        reg = load_json(os.path.join(REGISTRY, "scripts.json"), []) or []
+        reg = [s for s in reg if s["name"] != m["script"]["name"]] + [dict(m["script"], promoted=today)]
+        write_json(os.path.join(REGISTRY, "scripts.json"), reg)
+    if m.get("skill"):
+        reg = load_json(os.path.join(REGISTRY, "skills.json"), []) or []
+        reg = [s for s in reg if s["name"] != m["skill"]["name"]] + [dict(m["skill"], promoted=today, provenance=a.id)]
+        write_json(os.path.join(REGISTRY, "skills.json"), reg)
+    pats = load_json(os.path.join(REGISTRY, "patterns.json"), []) or []
+    for p in pats:
+        if p["id"] == a.id:
+            p.update(status="promoted", promoted_at=today, occurrences_at_promotion=p.get("occurrences"))
+    write_json(os.path.join(REGISTRY, "patterns.json"), pats)
+    if m.get("documents_errors"):
+        errs = load_json(os.path.join(REGISTRY, "known_errors.json"), []) or []
+        for e in errs:
+            if e["id"] in m["documents_errors"]:
+                e.update(status="documented", count_at_status=e.get("count"), skill=(m.get("skill") or {}).get("name"))
+        write_json(os.path.join(REGISTRY, "known_errors.json"), errs)
+    shutil.rmtree(d)
+    index.build()
+    cmd_sync_claude_md(argparse.Namespace(json=False))
+    out({"promoted": a.id, "created": created}, a.json, "promoted %s: %s" % (a.id, ", ".join(created)))
+    return 0
+
+
+def cmd_reject(a):
+    pats = load_json(os.path.join(REGISTRY, "patterns.json"), []) or []
+    hit = False
+    for p in pats:
+        if p["id"] == a.id:
+            p.update(status="rejected", reject_reason=a.reason, rejected_at_occurrences=p.get("occurrences"))
+            hit = True
+    write_json(os.path.join(REGISTRY, "patterns.json"), pats)
+    rej = load_json(os.path.join(REGISTRY, "rejected.json"), []) or []
+    rej.append({"id": a.id, "reason": a.reason, "at": time.strftime("%Y-%m-%d")})
+    write_json(os.path.join(REGISTRY, "rejected.json"), rej)
+    d = os.path.join(PROPOSALS, a.id)
+    if os.path.isdir(d):
+        shutil.rmtree(d)
+        hit = True
+    if not hit:
+        print("no such proposal/pattern: %s" % a.id, file=sys.stderr)
+        return 2
+    out({"rejected": a.id}, a.json, "rejected %s" % a.id)
+    return 0
+
+
+# ---------------- errors ----------------
+
+def cmd_errors(a):
+    errs = load_json(os.path.join(REGISTRY, "known_errors.json"), []) or []
+    if a.action == "list":
+        rows = ["%s %-10s %3d× %2d sess  %s" % (e["id"], e.get("status"), e.get("count", 0), e.get("n_sessions", 0), (e.get("error_sig_text") or "")[:90]) for e in errs]
+        out(errs, a.json, "\n".join(rows) or "no known errors")
+        return 0
+    if not a.text:
+        print('usage: ai-ops errors find "<message>"', file=sys.stderr)
+        return 2
+    from signatures import error_signature, sig_tokens, jaccard
+    h, txt, _ = error_signature(a.text)
+    best = [e for e in errs if e.get("error_sig_hash") == h]
+    if not best:
+        toks = sig_tokens(txt)
+        scored = sorted(((jaccard(toks, sig_tokens(e.get("error_sig_text"))), e) for e in errs), key=lambda x: -x[0])
+        best = [e for s, e in scored[:3] if s >= 0.4]
+    if not best:
+        out({"match": None, "signature": txt}, a.json, "no known error matches `%s`" % txt)
+        return 1
+    lines = []
+    for e in best:
+        lines.append("%s (%s, seen %d× in %d sessions): %s" % (e["id"], e.get("status"), e.get("count", 0), e.get("n_sessions", 0), e.get("error_sig_text")))
+        if e.get("cause"):
+            lines.append("  cause: " + e["cause"])
+        for s in e.get("fix_steps") or []:
+            lines.append("  fix: " + s)
+        for t in (e.get("fix_trajectories") or [])[:2]:
+            lines.append("  past recovery (%d×): %s" % (t["count"], " → ".join(x.split(":", 1)[-1][:60] for x in t["steps"])))
+        if e.get("skill"):
+            lines.append("  skill: /" + e["skill"])
+    out(best, a.json, "\n".join(lines))
+    return 0
+
+
+# ---------------- session digest ----------------
+
+def _find_transcript(sid):
+    root = os.path.expanduser(config().get("transcripts_dir") or "~/.claude/projects")
+    hits = glob.glob(os.path.join(root, "*", sid + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def cmd_session_digest(a):
+    import collections
+    import transcript
+    from signatures import error_signature  # noqa: F401
+    sid = a.session
+    if not sid:
+        print("usage: ai-ops session-digest --session ID", file=sys.stderr)
+        return 2
+    path = _find_transcript(sid)
+    if not path:
+        out({"session": sid, "error": "transcript not found"}, a.json, "session %s: transcript not found" % sid)
+        return 3
+    p = transcript.parse(path, session_hint=sid)
+    evs = [e for e in p["events"] if e.get("tool")]
+    tok = collections.Counter()
+    for u in p["usage"]:
+        tok["out"] += u["output"]; tok["fresh_in"] += u["input"] + u["cache_create"]; tok["cached_in"] += u["cache_read"]
+    fails, recov = [], []
+    for i, e in enumerate(evs):
+        if e.get("ok") == 0 and e.get("error_sig") not in (None, "denied"):
+            nxt = next((f for f in evs[i + 1:i + 16] if f.get("ok") == 1 and f.get("intent") == e.get("intent")), None)
+            fails.append({"step": i + 1, "sig": e["sig"][:120], "error": e.get("error_sig_text"), "error_sig": e.get("error_sig"),
+                          "recovered_by": nxt["sig"][:120] if nxt else None})
+    files = sorted({(e.get("input_digest") or {}).get("file_path") for e in evs if e.get("intent") in ("edit", "write")} - {None})
+    final = [(e.get("input_digest") or {}).get("command") for e in evs if e.get("tool") == "Bash" and e.get("ok") == 1
+             and e.get("intent") in ("test", "build", "lint", "typecheck", "run", "db", "deploy", "install")][-8:]
+    steps = []
+    for e in evs:
+        s = "%s%s" % ("✗ " if e.get("ok") == 0 else "", e["sig"][:100])
+        if steps and steps[-1][0] == s:
+            steps[-1][1] += 1
+        else:
+            steps.append([s, 1])
+    d = {"session": sid, "tool_calls": len(evs), "tokens_est": dict(tok), "failures": fails, "files_touched": files[:40],
+         "final_successful_commands": final, "steps": ["%s%s" % (s, " ×%d" % n if n > 1 else "") for s, n in steps][-80:]}
+    if a.json:
+        out(d, True)
+        return 0
+    L = ["# Session digest %s" % sid[:8], "",
+         "tool calls: %d; tokens (est.): fresh in %d, cached in %d, out %d" % (len(evs), tok["fresh_in"], tok["cached_in"], tok["out"]), "",
+         "## Failures and recoveries"] + ["- step %d `%s`: %s → %s" % (f["step"], f["sig"], f["error"], ("recovered by `%s`" % f["recovered_by"]) if f["recovered_by"] else "no recovery seen") for f in fails] + \
+        ["", "## Files edited"] + ["- " + f for f in files[:40]] + ["", "## Final successful commands"] + ["- `%s`" % c for c in final] + \
+        ["", "## Steps (last 80, ✗ = failed)"] + ["%s" % s for s in d["steps"]]
+    print("\n".join(L))
+    return 0
+
+
+# ---------------- gc / mode / status / doctor ----------------
+
+def cmd_gc(a):
+    import store
+    c = config()
+    r = store.gc(c.get("retention_days", 30), c.get("max_data_mb", 200))
+    out(r, a.json, "gc: removed %d files, %.1f MB left" % (r["removed"], r["bytes"] / 1e6))
+    return 0
+
+
+def cmd_mode(a):
+    c = config()
+    c["mode"] = a.value
+    save_config(c)
+    out({"mode": a.value}, a.json, "mode = %s" % a.value)
+    return 0
+
+
+def _du(path):
+    t = 0
+    for dp, dn, fn in os.walk(path):
+        for f in fn:
+            try:
+                t += os.path.getsize(os.path.join(dp, f))
+            except OSError:
+                pass
+    return t
+
+
+def cmd_status(a):
+    import store
+    c = config()
+    from common import repo_identity
+    st = {"repo": REPO, "identity": repo_identity(), "mode": c.get("mode"), "branch": read_branch(REPO),
+          "disabled": os.environ.get("AI_OPS_DISABLE") == "1",
+          "live_event_files": len(store.live_files()), "ingested_sessions": len(store.ingested_files()),
+          "data_mb": round(_du(DATA) / 1e6, 1),
+          "patterns": len(load_json(os.path.join(REGISTRY, "patterns.json"), []) or []),
+          "known_errors": len(load_json(os.path.join(REGISTRY, "known_errors.json"), []) or []),
+          "proposals": len([d for d in os.listdir(PROPOSALS) if os.path.isdir(os.path.join(PROPOSALS, d))]) if os.path.isdir(PROPOSALS) else 0,
+          "scripts": len(load_json(os.path.join(REGISTRY, "scripts.json"), []) or []),
+          "skills": len(load_json(os.path.join(REGISTRY, "skills.json"), []) or [])}
+    out(st, a.json, "\n".join("%-18s %s" % kv for kv in st.items()))
+    return 0
+
+
+def cmd_doctor(a):
+    import report
+    checks = []
+
+    def chk(name, ok, detail=""):
+        checks.append({"check": name, "ok": bool(ok), "detail": detail})
+
+    s = load_json(_settings_path(), {}) or {}
+    have = {ev for ev, gs in (s.get("hooks") or {}).items() for g in gs for h in g.get("hooks") or [] if HOOK_TAG in str(h.get("command", ""))}
+    want = set(hook_spec())
+    chk("hooks registered", want <= have, "missing: " + ", ".join(sorted(want - have)) if want - have else "%d events" % len(have))
+    hs = glob.glob(os.path.join(ROOT, "hooks", "*.py"))
+    chk("hooks executable", all(os.access(h, os.X_OK) for h in hs), "%d hook scripts" % len(hs))
+    bad = []
+    for f in glob.glob(os.path.join(REGISTRY, "*.json")):
+        if load_json(f) is None:
+            bad.append(os.path.basename(f))
+    chk("registry JSON valid", not bad, ", ".join(bad))
+    ov = report._overhead()
+    budget = config().get("max_hook_ms", 150)
+    slow = {h: v for h, v in ov.items() if v["p95"] > budget}
+    chk("hook p95 < %dms" % budget, not slow, "; ".join("%s p50 %s p95 %s (n=%d)" % (h, v["p50"], v["p95"], v["n"]) for h, v in sorted(ov.items())) or "no samples yet")
+    el = os.path.join(DATA, "hook-errors.log")
+    n_err = sum(1 for _ in open(el)) if os.path.exists(el) else 0
+    chk("hook-errors.log empty", n_err == 0, "%d lines" % n_err)
+    n, c = report.skill_desc_chars()
+    chk("ai-ops skills <= 15", n <= 15, "%d skills, %d description chars" % (n, c))
+    cl = os.path.join(REPO, "CLAUDE.md")
+    host = os.path.join(REPO, "AGENTS.md") if _imports_agents_md(cl) else cl
+    blk = 0
+    if os.path.exists(host):
+        t = open(host, encoding="utf-8").read()
+        if MARK_BEGIN in t:
+            blk = t.split(MARK_BEGIN, 1)[1].split(MARK_END, 1)[0].count("\n") + 1
+    chk("managed block present and <= 25 lines", 0 < blk <= 25, "%d lines in %s" % (blk, os.path.basename(host)))
+    states = glob.glob(os.path.join(DATA, "session-state", "*.json"))
+    inj = [(load_json(p, {}) or {}).get("chars", 0) for p in states]
+    chk("injected chars/session <= cap", all(x <= config().get("max_injected_chars_per_session", 4000) for x in inj),
+        "max %d over %d sessions" % (max(inj or [0]), len(inj)))
+    scripts = load_json(os.path.join(REGISTRY, "scripts.json"), []) or []
+    missing = [x["path"] for x in scripts if not os.path.exists(os.path.join(REPO, x["path"]))]
+    chk("promoted scripts exist", not missing, ", ".join(missing))
+    ok = all(c["ok"] for c in checks)
+    out({"ok": ok, "checks": checks}, a.json, "\n".join("%s %s%s" % ("✓" if c["ok"] else "✗", c["check"], (": " + c["detail"]) if c["detail"] else "") for c in checks))
+    return 0 if ok else 1
+
+
+# ---------------- exec (wrapper for agents without hooks) ----------------
+
+_FAIL_LINE = re.compile(r"(FAIL|FAILED|Error|ERROR|error[:\[]|✗|✕|Traceback|panic:|fatal:|ERR!)")
+
+
+def cmd_exec(a):
+    import hashlib
+    import store
+    from signatures import tool_signature, error_signature
+    from redact import preview
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == "--" else a.cmd
+    if not cmd:
+        print("usage: ai-ops exec [--compact] -- CMD ...", file=sys.stderr)
+        return 2
+    line = " ".join(cmd) if len(cmd) > 1 else cmd[0]
+    t0 = time.time()
+    r = subprocess.run(line, shell=True, capture_output=True, text=True, errors="replace")
+    dur = int((time.time() - t0) * 1000)
+    text = (r.stdout or "") + (r.stderr or "")
+    s = tool_signature("Bash", {"command": line}, REPO)
+    ev = {"v": 1, "ts": t0, "event": "PostToolUse" if r.returncode == 0 else "PostToolUseFailure", "source": "wrapper",
+          "session_id": os.environ.get("AI_OPS_SESSION") or "wrapper-" + time.strftime("%Y%m%d"), "tool": "Bash",
+          "sig": s["sig"], "sig_exact": s["sig_exact"], "intent": s["intent"], "slots": s.get("slots"),
+          "input_digest": {"command": s["sig_exact"][5:305]}, "ok": 1 if r.returncode == 0 else 0, "exit_code": r.returncode,
+          "duration_ms": dur, "output_bytes": len(text.encode()), "output_sha256": hashlib.sha256(text.encode()).hexdigest()[:16],
+          "output_preview": preview(text), "cwd_rel": os.path.relpath(os.getcwd(), REPO), "branch": read_branch(REPO)}
+    if r.returncode:
+        ev["error_sig"], ev["error_sig_text"], _ = error_signature("Exit code %d\n%s" % (r.returncode, text), s.get("head"))
+    store.append_event(ev)
+    if not a.compact:
+        sys.stdout.write(r.stdout or "")
+        sys.stderr.write(r.stderr or "")
+        return r.returncode
+    logd = os.path.join(DATA, "logs")
+    os.makedirs(logd, exist_ok=True)
+    logp = os.path.join(logd, "%s-%s.log" % (re.sub(r"\W+", "-", s.get("head") or "cmd")[:30], time.strftime("%Y%m%dT%H%M%S")))
+    with open(logp, "w") as f:
+        f.write(text)
+    lines = text.splitlines()
+    if r.returncode == 0:
+        tail = [l for l in lines[-5:] if l.strip()]
+        print("ok (exit 0, %d lines, %.1fs)" % (len(lines), dur / 1000.0))
+        for l in tail:
+            print("  " + l[:200])
+    else:
+        print("FAILED (exit %d, %d lines, %.1fs)" % (r.returncode, len(lines), dur / 1000.0))
+        hits = [i for i, l in enumerate(lines) if _FAIL_LINE.search(l)][:10]
+        shown, budget = set(), 200
+        for i in hits or [max(0, len(lines) - 20)]:
+            for j in range(max(0, i - 3), min(len(lines), i + 17)):
+                if j not in shown and budget > 0:
+                    print("  " + lines[j][:200]); shown.add(j); budget -= 1
+            print("  …")
+    print("full log: " + os.path.relpath(logp, os.getcwd()))
+    return r.returncode
+
+
+# ---------------- recon / llm scan ----------------
+
+def cmd_recon(a):
+    import recon
+    p = recon.write()
+    out({"path": p}, a.json, "wrote %s" % os.path.relpath(p, REPO))
+    return 0
+
+
+def cmd_scan_llm(a):
+    import scan_llm
+    r = scan_llm.run()
+    out(r, a.json, "LLM call sites: %d (%s)" % (r["count"], ", ".join(sorted(r["providers"])) or "none"))
+    return 0
+
+
+# ---------------- uninstall ----------------
+
+def cmd_uninstall(a):
+    p = _settings_path()
+    backup([p, os.path.join(REPO, "CLAUDE.md"), os.path.join(REPO, "AGENTS.md")])
+    if os.path.exists(p):
+        s = strip_ours(load_json(p, {}) or {})
+        with open(p, "w") as f:
+            json.dump(s, f, indent=2)
+            f.write("\n")
+    for name in ("CLAUDE.md", "AGENTS.md"):
+        f = os.path.join(REPO, name)
+        if os.path.exists(f):
+            t = open(f, encoding="utf-8").read()
+            t = re.sub(r"\n*" + re.escape(MARK_BEGIN) + r"[\s\S]*?" + re.escape(MARK_END) + r"\n?", "\n", t)
+            open(f, "w", encoding="utf-8").write(t)
+    removed = ["hooks", "CLAUDE.md block"]
+    if a.purge:
+        for s in load_json(os.path.join(REGISTRY, "skills.json"), []) or []:
+            d = os.path.join(REPO, ".claude", "skills", s["name"])
+            if os.path.isdir(d):
+                shutil.rmtree(d)
+        for s in load_json(os.path.join(REGISTRY, "scripts.json"), []) or []:
+            f = os.path.join(REPO, s["path"])
+            if os.path.exists(f):
+                os.remove(f)
+        for d in ("harvest", "ai-ops-report"):
+            if os.path.isdir(os.path.join(REPO, ".claude", "skills", d)):
+                shutil.rmtree(os.path.join(REPO, ".claude", "skills", d))
+        removed.append("promoted scripts/skills (registry and .ai-ops/ kept; delete .ai-ops/ by hand)")
+    out({"removed": removed}, a.json, "uninstalled: " + ", ".join(removed))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ai-ops", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--json", action="store_true")
+    sp = ap.add_subparsers(dest="cmd")
+
+    def add(name, fn, **kw):
+        p = sp.add_parser(name, **kw)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        p.set_defaults(fn=fn)
+        return p
+    add("status", cmd_status)
+    p = add("ingest", cmd_ingest)
+    p.add_argument("--backfill", action="store_true"); p.add_argument("--session"); p.add_argument("--days", type=int)
+    p.add_argument("--force", action="store_true"); p.add_argument("--quiet", action="store_true")
+    p = add("analyze", cmd_analyze); p.add_argument("--days", type=int, default=30); p.add_argument("--no-propose", action="store_true")
+    p = add("report", cmd_report); p.add_argument("--since")
+    add("proposals", cmd_proposals)
+    p = add("promote", cmd_promote); p.add_argument("id"); p.add_argument("--allow-risky", action="store_true"); p.add_argument("--force", action="store_true")
+    p = add("reject", cmd_reject); p.add_argument("id"); p.add_argument("--reason", required=True)
+    p = add("errors", cmd_errors); p.add_argument("action", choices=["list", "find"]); p.add_argument("text", nargs="?")
+    p = add("session-digest", cmd_session_digest); p.add_argument("--session")
+    add("sync-claude-md", cmd_sync_claude_md)
+    add("gc", cmd_gc)
+    add("doctor", cmd_doctor)
+    p = add("mode", cmd_mode); p.add_argument("value", choices=["observe", "suggest", "enforce"])
+    p = add("exec", cmd_exec); p.add_argument("--compact", action="store_true"); p.add_argument("cmd", nargs=argparse.REMAINDER)
+    add("recon", cmd_recon)
+    add("scan-llm", cmd_scan_llm)
+    p = add("install-hooks", cmd_install_hooks); p.add_argument("--dry-run", action="store_true")
+    p = add("uninstall", cmd_uninstall); p.add_argument("--purge", action="store_true")
+    a = ap.parse_args(argv)
+    if not getattr(a, "cmd", None):
+        ap.print_help()
+        return 2
+    if not hasattr(a, "json"):
+        a.json = False
+    return a.fn(a) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
