@@ -10,7 +10,8 @@
 // cross-thread reduction, and each thread only re-reads state it wrote itself.
 // Row 0 reads the input state region; later rows read the output region (already holding
 // the previous row's state). Slot s (s < min(T, n_slots)) receives the state after row
-// T-1-s. q and k are the RAW per-head rows (DECISIONS D-016): when qk_l2norm is set
+// T-1-s (in ring mode slot 0 is the final state's own address, so it is written once).
+// q and k are the RAW per-head rows (DECISIONS D-016): when qk_l2norm is set
 // both are L2-normalized here, x * 1/sqrt(sum(x^2) + 1e-6) (sum of squares: strided
 // partials + a fixed-order tree, so deterministic), then q *= q_scale. Nothing else is
 // applied; k is never scaled. g is the log-decay (exp applied here); beta is already
@@ -123,7 +124,10 @@ void main() {
         const uint orow = pc.o_off + t * pc.o_stride + j * pc.d_v;
         const bool first = t == 0u;
         const uint slot = pc.n_tokens - 1u - t;  // slot this row's state belongs to
-        const bool to_slot = slot < pc.n_slots;
+        // Ring slot 0 is the final state's own address (slab[(ring_live+1) mod p]), which the
+        // state_out store below already writes with the same value: skip the duplicate store
+        // (next.md step 3, "write only the rollback slots that are needed").
+        const bool to_slot = slot < pc.n_slots && !(ring && slot == 0u);
         const uint slot_base = (ring ? pc.in_off + ((pc.ring_live + 1u + slot) % pc.ring_p) * state_elems
                                      : pc.slots_off + slot * state_elems) + head;
 

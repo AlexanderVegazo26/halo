@@ -12,7 +12,8 @@
 //   4. v_new_a = nv_a - kcd_a @ S.
 //   5. out_a = (q_a exp(gc_a)) @ S + sum_{b<=a} attn[a][b] v_new_b.
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
-//      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order.
+//      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
+//      mode slot 0 is the final state's own address, so it is written once).
 // Steps 4-6 touch only state column c per thread, so in place is safe: each element is read
 // before the same invocation writes it. The first chunk reads the input state region and
 // later chunks read the output region. Every arithmetic step follows the CPU op's order;
@@ -293,7 +294,9 @@ void main() {
                             const uint e = head + (i0 + l) * dv + c;
                             precise float sd = state_at(first, e) * decay;
                             precise float r = sd + upd[l];
-                            if (slot < pc.n_slots) slots[slot_at(slot, e)] = r;
+                            // Ring slot 0 is out_at(e) (slot 0 = row T-1, the last row of the
+                            // last chunk, so `last` holds): one store, not two.
+                            if (slot < pc.n_slots && !(pc.ring_p != 0u && slot == 0u)) slots[slot_at(slot, e)] = r;
                             if (last) state_out[out_at(e)] = r;
                         }
                     }

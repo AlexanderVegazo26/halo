@@ -6,7 +6,8 @@
 //   out[t][c] = silu(acc)
 // — the CPU op's order, uncontracted (precise), so acc is bit-identical to halo::cpu.
 // out may alias x exactly (x[t][c] is read before out[t][c] is written by the same
-// invocation). Slot s (s < min(T, n_slots)) receives the conv state after row T-1-s.
+// invocation). Slot s (s < min(T, n_slots)) receives the conv state after row T-1-s
+// (in ring mode slot 0 is the final state's own address, so it is written once).
 #include "halo_common.glsl"
 #include "halo_math.glsl"
 
@@ -60,7 +61,8 @@ void main() {
         }
         o[pc.o_off + t * pc.o_stride + c] = halo_silu(acc);
         const uint slot = pc.n_tokens - 1u - t;
-        if (slot < pc.n_slots) {
+        // Ring slot 0 is st_out (st_stride == channels in ring mode), written after the loop.
+        if (slot < pc.n_slots && !(ring && slot == 0u)) {
             const uint dst = ring ? pc.st_off + ((pc.ring_live + 1u + slot) % pc.ring_p) * slot_n
                                   : pc.sl_off + slot * slot_n;
             for (uint j = 0u; j < hist; ++j) slots[dst + j * pc.channels + c] = h[j];

@@ -46,7 +46,14 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
 - The kernel takes ~167 µs per layer to move ~3 MiB in plus 3 MiB out (plus slot writes), when ~40 µs would be bandwidth-bound.
 - **Fix:**
   - check the occupancy and memory-access pattern in `backends/vulkan/shaders/linear_attn/gated_delta_rule_decode.comp`: coalesced state rows, one workgroup per (head, d_v tile), state held in registers across the R tokens;
-  - write only the rollback slots that are actually needed;
+  - write only the rollback slots that are actually needed; **Done 2026-12-03 (as far as it goes):** every slot
+    1..T-1 can be the rollback target (accepted count is unknown when the verify runs), so the only waste was
+    ring slot 0, which is the final state's own address: `gated_delta_rule_decode.comp`, `gated_delta_rule_chunked.comp`
+    and `conv1d_silu.comp` (Vulkan; the unused HIP kernels still do) stored it twice (the `_reg` variant already skipped it). They now store it once, which
+    saves one 3 MiB state write per GDN layer per slot-writing (verify) forward (48 GDN calls per forward on the 27B), bitwise
+    neutral (VkGdn.RingFormMatchesSlotFormBitwise, VkGdn.DecodeVariants*, VkLayer.Conv1dRingMatchesCpuBitwise;
+    hand mutants skipping ring slot 1 instead fail them). VkLayer.Conv1dRing* used to upload the CPU's finished
+    slab to the device, which hid any skipped store; it now starts from the untouched slab. tok/s not measured.
   - make sure R=3 reads and writes the state once rather than 3 times.
 - **Gate:** the existing differential tests against the CPU `backends/cpu/gated_delta_rule.cpp`.
 
@@ -209,6 +216,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   baseline of the 11-17 sweep and the fence / `# transfer` counts from `scripts/op_profile.py summary`.
 - Step 4, chained draft + verify in one fence and fewer GET_ROWS per chained tick (2026-11-18): `--variants mtp-chain`.
 - Step 6, GDN gates folded into the fused beta|alpha gemv (2026-11-17): `--variants fuse-gemv` (all three forms; `HALO_FUSE_GEMV=ba` alone has no bench variant).
+- Step 3, ring slot 0 stored once in the default GDN decode / chunked / conv shaders (2026-12-03): default path,
+  so the baseline moves; MTP k=2 verify forwards are where it shows.
 - Step 10, fused norm without the staged row (2026-11-17, after the sweep's -7.1%): `--variants fuse-norm`.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg, repack and their
   combination; `--workload long-context --variants kv-fp16,kv-q8,ngram`; `--workload code-edit --variants ngram,draft-vocab-32k+ngram`.

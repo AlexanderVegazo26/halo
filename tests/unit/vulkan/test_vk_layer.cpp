@@ -185,13 +185,17 @@ void conv_ring_case(const std::shared_ptr<hv::Context>& ctx, std::uint32_t T, st
     // pure copies; the conv accumulation order is shared).
     std::vector<float> slab_cpu(std::size_t{P} * sn, sentinel);
     std::copy(s0.begin(), s0.end(), slab_cpu.begin() + static_cast<std::ptrdiff_t>(live * sn));
+    // The device starts from this untouched slab (sentinel + live state), not from the CPU's
+    // result: uploading slab_cpu after the CPU call would pre-fill every expected value and hide
+    // a slot or final-state store the kernel skipped.
+    const std::vector<float> slab_in = slab_cpu;
     std::vector<float> out_cpu(x.size());
     hc::causal_conv1d_silu(crows(x, T, C), crows(w, C, K),
                            hc::StateRingView{std::span<float>(slab_cpu), P, live, n_slots}, mrows(out_cpu, T, C));
     // Vulkan.
     hv::Buffer bx = upload(ctx, std::span<const float>(x), hv::MemoryUsage::HostCached);
     hv::Buffer bw = upload(ctx, std::span<const float>(w));
-    hv::Buffer bs = upload(ctx, std::span<const float>(slab_cpu), hv::MemoryUsage::HostCached);
+    hv::Buffer bs = upload(ctx, std::span<const float>(slab_in), hv::MemoryUsage::HostCached);
     hv::Buffer bo = hv::Buffer::create(ctx, x.size() * 4, hv::MemoryUsage::HostCached);
     hv::Conv1dArgs a;
     a.x = bx;
