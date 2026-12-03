@@ -46,7 +46,7 @@ jobs:
         run: scripts/test-agent
 
       - name: Upload test report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: test-report
@@ -85,7 +85,7 @@ jobs:
         run: scripts/test-agent --build-dir=build-asan --report-dir=.test-report-asan
 
       - name: Upload sanitizer test report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: test-report-asan
@@ -122,7 +122,7 @@ jobs:
         run: scripts/test-agent --build-dir=build-tsan --report-dir=.test-report-tsan
 
       - name: Upload TSan test report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: test-report-tsan
@@ -134,8 +134,11 @@ jobs:
   # limits) against an optimized halo_load_server. ~5 min, so weekly (and on manual dispatch) only;
   # pushes and PRs get the 20 s smoke inside the jobs above. Its budgets come from the admission
   # limits, not host speed (load/README.md), so a red run means a queueing or shedding regression.
+  # Not under act: the loop's local gate (bin/ci-local.sh) dispatches the workflow on this host, beside four
+  # builds, so the latency budgets would measure the contention; the smoke above still runs there. (A job-level
+  # `if` can't read env.ACT; act's default actor is "nektos/act".)
   load:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.actor != 'nektos/act'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -185,7 +188,7 @@ jobs:
           exit "$rc"
 
       - name: Upload load report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: test-report-load
@@ -221,7 +224,7 @@ jobs:
         run: scripts/test-agent --build-dir=build-fuzz --report-dir=.test-report-fuzz --no-build -- -L fuzz
 
       - name: Upload fuzz report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: test-report-fuzz
@@ -256,7 +259,7 @@ jobs:
         run: scripts/clang-tidy --build-dir=build --report-dir=.test-report-tidy
 
       - name: Upload clang-tidy report
-        if: always()
+        if: always() && !env.ACT  # act (bin/ci-local.sh) has no artifact service
         uses: actions/upload-artifact@v7
         with:
           name: clang-tidy-report

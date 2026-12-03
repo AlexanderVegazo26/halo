@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 #include "halo/profiling/subprocess.h"
 #include "test_util.h"
@@ -25,7 +26,16 @@ ProcessOptions mode(const std::string& m, std::map<std::string, std::string> ext
     return o;
 }
 
-bool alive(pid_t p) { return ::kill(p, 0) == 0; }
+// A zombie has exited: it only waits for its parent to reap it. In a container whose PID 1 never reaps
+// orphans (act's job container), a killed grandchild stays a zombie forever, and kill(p, 0) still succeeds.
+bool alive(pid_t p) {
+    if (::kill(p, 0) != 0) return false;
+    std::ifstream stat("/proc/" + std::to_string(p) + "/stat");
+    std::string line;
+    if (!std::getline(stat, line)) return false;  // gone between the two checks
+    const auto close = line.rfind(')');          // comm may hold spaces and ')'
+    return close == std::string::npos || close + 2 >= line.size() || line[close + 2] != 'Z';
+}
 
 }  // namespace
 
