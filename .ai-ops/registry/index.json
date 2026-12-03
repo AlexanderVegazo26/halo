@@ -1,0 +1,37 @@
+{
+ "error_tokens": [
+  [
+   "4d64839c19ba",
+   [
+    "branch",
+    "does",
+    "fatal",
+    "head",
+    "not",
+    "point",
+    "to"
+   ]
+  ]
+ ],
+ "errors": {
+  "4d64839c19ba": {
+   "id": "KE-003",
+   "msg": "Known error KE-003 (seen 8× in 8 sessions). Past recovery in this repo: git diff HEAD"
+  }
+ },
+ "families": {},
+ "first_sig": {},
+ "known_bad": [],
+ "known_hashes": [
+  "4d64839c19ba",
+  "7f9042219593",
+  "9eba135dbc32",
+  "a2b2750aa531",
+  "c834ee5ad368",
+  "dee484c3ac1f",
+  "e29662fd3b28"
+ ],
+ "refs": {},
+ "terms": {},
+ "v": 1
+}
