@@ -1,0 +1,310 @@
+[
+ {
+  "cause": "",
+  "command_example": "set -u; f=tests/unit/vulkan/test_vk_rows.cpp; for n in 138 152 182 267; do sed -n \"${n}p\" $f | grep -q 'std::mt19937 rng([0-9]*);$' || { echo \"anchor $n bad\"; exit 1; }; done; sed -i -E '138s|;$|;  //",
+  "count": 22,
+  "error_sig_hash": "9eba135dbc32",
+  "error_sig_text": "no such file or directory",
+  "example": "Exit code 2\ndiff --git a/tests/unit/tensor/test_dequant.cpp b/tests/unit/tensor/test_dequant.cpp\nindex def4b9c..774bdfc 100644\n--- a/tests/unit/tensor …  121\ntests/unit/vulkan/test_vk_rows.cpp: 305: 121\ntests/unit/tensor/test_dequant.cpp: 55: 129\nugrep: warning: .clang-format: No such file or direct",
+  "first_seen": "2026-10-29T10:39:29.315Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:git checkout <PATH.cpp> && cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff && ls <PATH.sh> && cat <PATH.sh>"
+    ]
+   },
+   {
+    "count": 1,
+    "steps": [
+     "bash:for l in asan tsan && do grep -q <STR> <PATH.txt> && echo <STR> && (cmake --build <PATH> -j$(nproc) --target test_decode_budget > <PATH.log> 2>&1 && echo <STR> && done",
+     "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && echo old=<V> && git log --oneline <N>"
+    ]
+   },
+   {
+    "count": 1,
+    "steps": [
+     "bash:T=<V> rm -rf build && (cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DHALO_BUILD_VULKAN=OFF -DHALO_BUILD && cmake --build build -j$(nproc) > <PATH.log> 2>&1 && echo build exit $?) && tail -n <N> <PATH.log> && grep -E <STR> <PATH.log> && head && tail -n <N> <PATH.log>"
+    ]
+   }
+  ],
+  "id": "KE-001",
+  "intent": "git",
+  "last_seen": "2026-11-18T00:39:50.461Z",
+  "n_sessions": 21,
+  "prevention": "",
+  "recovery_rate": 0.45,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "1f7776d6-19da-4144-bbf2-0dba0a6160a6",
+   "32303e52-821f-4643-a7ee-c9a635bd956e",
+   "3a820786-0807-4b8a-aa22-7b429b369246",
+   "42f2cb11-3947-4e01-8f83-931fa886ccd2",
+   "44c7902a-00f7-40e5-b85c-a358cbbdaeba",
+   "57bbc840-62db-4eef-9281-1aaa4a6e4049",
+   "62580c77-a979-4049-aba2-dc89b930f467",
+   "7021f2ad-19c5-47b8-aaf4-e46535d588bd",
+   "78bf21a8-5095-4493-bafc-1368b5067085",
+   "8df8fd3f-fc6c-46b0-a1df-eac351937e89",
+   "b087d9ab-cca0-465a-8363-52bf8a117047",
+   "b66cf9ce-0646-4db2-9f90-698bed61062c",
+   "b98ca0ce-3f4d-4839-8426-566149923dd3",
+   "bd99e836-2ba7-43ca-82ae-21825676aa31",
+   "c9681816-0ad0-4264-a983-f51b3ef03716",
+   "d87aae6c-9b77-4387-898f-6f0ce8081573",
+   "d8cba3f4-0fbd-40de-928b-74208e81823e",
+   "dfc65451-053e-4f34-80cd-82f174d446fd",
+   "e7a261d5-1853-4b73-9a77-bd911aef732a"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "git status --short | head -30; git log --oneline -3; git rev-parse --abbrev-ref @{upstream} 2>&1; git diff --stat HEAD; git diff --stat @{upstream}...HEAD 2>/dev/null",
+  "count": 8,
+  "error_sig_hash": "4d64839c19ba",
+  "error_sig_text": "fatal: head does not point to a branch",
+  "example": "Exit code 128\n M backends/vulkan/shaders/common/matvec_iq4_xs_main.glsl\n M backends/vulkan/shaders/common/matvec_q4_k_main.glsl\n M backends/vulkan/sha … p        | 11 ++++++-----\n backends/vulkan/shaders/matmul/matvec_q6_k.comp        | 11 ++++++-----\n 8 files changed, 60 insertions(+), 32 deletions",
+  "first_seen": "2026-11-14T17:20:04.887Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 2,
+    "steps": [
+     "bash:git diff HEAD"
+    ]
+   },
+   {
+    "count": 1,
+    "steps": [
+     "bash:git diff HEAD --stat && git diff HEAD -- <PATH>… > <PATH.txt> && wc -l <PATH.txt>"
+    ]
+   },
+   {
+    "count": 1,
+    "steps": [
+     "bash:git diff HEAD --stat && git diff HEAD && echo ======= && cat <PATH.h>"
+    ]
+   }
+  ],
+  "id": "KE-003",
+  "intent": "git",
+  "last_seen": "2026-11-18T07:48:07.457Z",
+  "n_sessions": 8,
+  "prevention": "",
+  "recovery_rate": 1.0,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "395c5ed7-006d-4930-bcde-13370ff94110",
+   "41da4d98-269e-4c99-adfb-5640f084cff8",
+   "55a1c7f6-b345-4563-ab6f-9fd74cc5facd",
+   "6703648e-e6d0-41df-ae84-4c70b78d3e5b",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "c9681816-0ad0-4264-a983-f51b3ef03716",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "cd ~/Documents/repos/personal/.repo-loop/wt/halo/backends/vulkan/shaders/matmul; for f in q4_k q5_k q6_k; do echo \"=== $f\"; diff matvec_iq4_xs_normed.comp matvec_${f}_normed.comp; done",
+  "count": 3,
+  "error_sig_hash": "c834ee5ad368",
+  "error_sig_text": "for: exit code 1: === q4_k",
+  "example": "Exit code 1\n=== q4_k\n2,8c2,8\n< // QUANT_GEMV / MATMUL, ggml IQ4_XS weights: y[t][r] = sum_c W[r,c] * x[t][c]. Per-type\n< // main: common/matvec_iq4_xs … lts.\n>     if ((row_off & 1u) == 0u)\n>         q6k_fast(row, row_off);\n114c118\n<         iq4_slow(row, row_off);\n---\n>         q6k_slow(row, row_of",
+  "first_seen": "2026-11-17T20:10:40.426Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:mkdir -p <PATH> && cp <PATH.sh>… && bash <PATH.sh> $PWD <REDACTED:secret> 2>&1 && tail <N> && sed -n <N> <PATH.md> && grep -o <STR> && head -c <N>",
+     "bash:python3 <PATH.py> $PWD && bash <PATH.sh> $PWD <REDACTED:secret> 2>&1 && tail <N> && cd <PATH> && ls base && wc -l && ls new && wc -l && for f in <PATH> && do cmp -s $f <PATH> $f) && echo <STR> && done && echo cmp-done",
+     "bash:python3 - <<<HEREDOC> && grep -rln <STR> tests && head && git status --short && git diff --stat",
+     "bash:test-agent > <PATH> 2>&1 && echo <STR> >> <PATH> && cp <PATH.md>… && bash <PATH.sh> $PWD > <PATH.log> 2>&1 && echo <STR> >> <PATH>",
+     "skill:code-review"
+    ]
+   }
+  ],
+  "id": "KE-002",
+  "intent": "other",
+  "last_seen": "2026-11-18T02:09:09.522Z",
+  "n_sessions": 3,
+  "prevention": "",
+  "recovery_rate": 0.33,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "143bda51-7fa7-46b6-a28c-f76fd88f5454",
+   "6703648e-e6d0-41df-ae84-4c70b78d3e5b",
+   "bd99e836-2ba7-43ca-82ae-21825676aa31"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "C=~/.cache/halo-loop; until [ -f $C/s72-vdone.rc ]; do sleep 5; done; for x in gpu ta cpuref tidy; do echo \"$x=$(cat $C/s72-$x.rc)\"; done; grep -iE \"VkRows|failed|error\" $C/s72-gpu.log | head -8; tail",
+  "count": 3,
+  "error_sig_hash": "dee484c3ac1f",
+  "error_sig_text": "error: unexpected argument <str> found",
+  "example": "Exit code 1\ngpu=2\nta=0\ncpuref=0\ntidy=0\n[halo-gpu-check] GPU TESTS FAILED: 99% tests passed, 2 tests failed out of 191 (log kept: /home/alexander-vegaz … r: unexpected argument '-2' found\n\n  tip: to pass '-2' as a value, use '-- -2'\n\nUsage: tail [OPTION]... [FILE]...\n\nFor more information, try '--hel",
+  "first_seen": "2026-10-29T10:39:20.703Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:ls <PATH.h> && rm -rf build && (cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DHALO_BUILD_VULKAN=OFF -DHALO_BUILD && cmake --build build -j$(nproc) > <PATH.log> 2>&1 && echo build exit $?) && tail -n <N> <PATH.log> && tail -n <N> <PATH.log>",
+     "bash:T=<V> rm -rf build && (cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang-21 -DCMAKE_CXX_COMPILER=clang++-21 -DHALO_BUILD_VULKAN=OFF -DHALO_BUILD && cmake --build build -j$(nproc) > <PATH.log> 2>&1 && echo build exit $?) && tail -n <N> <PATH.log> && grep -E <STR> <PATH.log> && head && tail -n <N> <PATH.log>"
+    ]
+   }
+  ],
+  "id": "KE-004",
+  "intent": "read",
+  "last_seen": "2026-11-17T08:40:31.078Z",
+  "n_sessions": 3,
+  "prevention": "",
+  "recovery_rate": 0.33,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "42f2cb11-3947-4e01-8f83-931fa886ccd2",
+   "e7a261d5-1853-4b73-9a77-bd911aef732a"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "mkdir -p /tmp/halo-ci-art && cd /tmp/halo-ci-art && rm -rf ./* ; id=$(gh run list -R AlexanderVegazo26/halo -b main -L 1 --json databaseId -q '.[0].databaseId'); echo $id; gh run download $id -R Alexa",
+  "count": 3,
+  "error_sig_hash": "a2b2750aa531",
+  "error_sig_text": "cannot resolve, such as a shell variable that, if unset or empty, turns this into <str> or <str>. only a person may approve such a removal, and no person did (t",
+  "example": "Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals that can delete far more than … he removal, so the relative glob target cannot be statically resolved. This requires explicit approval and cannot be auto-allowed by permission rul",
+  "first_seen": "2026-11-06T20:40:16.881Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:d=<V> id=<V> -d <PATH> && echo $d && run list -R <PATH> -b main -L <N> --json databaseId -q <STR> && echo $id && gh run download $id -R <PATH> -D $d 2>&1 && tail <N> && find $d -name <STR>"
+    ]
+   }
+  ],
+  "id": "KE-005",
+  "intent": "git",
+  "last_seen": "2026-11-18T04:13:37.301Z",
+  "n_sessions": 3,
+  "prevention": "",
+  "recovery_rate": 0.33,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd",
+   "fd9a6f85-975f-40f3-acb7-8482cbec893a"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "G=$(command -v glslc); echo $G; S=backends/vulkan/shaders; for f in matmul/matvec_q6_k_rp matmul/matvec_q5_k_rp matmul/matvec_iq4_xs_rp matmul/matmul_cm_q4_k matmul/matvec_f32 matmul/matvec_q4_k; do $",
+  "count": 2,
+  "error_sig_hash": "e29662fd3b28",
+  "error_sig_text": "command not found",
+  "example": "Exit code 127\n\n/bin/bash: line 1: --target-env=vulkan1.2: command not found\n/bin/bash: line 1: --target-env=vulkan1.2: command not found\n/bin/bash: li … vulkan1.2: command not found\n/bin/bash: line 1: --target-env=vulkan1.2: command not found\n/bin/bash: line 1: --target-env=vulkan1.2: command not fo",
+  "first_seen": "2026-11-18T02:11:19.967Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:G=<V> S=<V> T=<V> for f in <PATH>… && do $G --target-env=vulkan1.2 -O -Werror -I <PATH> -o <PATH>… && echo ok $f && done && $G --target-env=vulkan1.2 -O -Werror -I <PATH> -DHALO_FUSE_NORM -o <PATH>… && echo ok normed && $G --target-env=vulkan1.2 -O -Werror -I <PATH> -DHALO_GDN_GATES -o <PATH>… && echo ok gates"
+    ]
+   }
+  ],
+  "id": "KE-006",
+  "intent": "other",
+  "last_seen": "2026-11-18T03:10:59.976Z",
+  "n_sessions": 2,
+  "prevention": "",
+  "recovery_rate": 0.5,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "6703648e-e6d0-41df-ae84-4c70b78d3e5b",
+   "ce86f0a8-71d4-464e-bf79-82ae57d6cd47"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ },
+ {
+  "cause": "",
+  "command_example": "git fetch -q origin && git rev-parse --short origin/main && T=\"$HOME/AI/research/halo-toolchain/usr\" && export PATH=\"$T/bin:$PATH\" && command -v clang-tidy && git log -1 --format=%B > ~/.cache/halo-lo",
+  "count": 2,
+  "error_sig_hash": "7f9042219593",
+  "error_sig_text": "git: exit code 1: <id>",
+  "example": "Exit code 1\nf39d0ea",
+  "first_seen": "2026-11-16T19:39:06.572Z",
+  "fix_steps": [],
+  "fix_trajectories": [
+   {
+    "count": 1,
+    "steps": [
+     "bash:git diff"
+    ]
+   },
+   {
+    "count": 1,
+    "steps": [
+     "bash:cat > <PATH.txt> <<<HEREDOC> && git add <PATH.md>… && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q --amend -F <PATH.txt> && git log --oneline <N> && git status --short && wc -l"
+    ]
+   }
+  ],
+  "id": "KE-007",
+  "intent": "git",
+  "last_seen": "2026-11-18T12:44:28.190Z",
+  "n_sessions": 2,
+  "prevention": "",
+  "recovery_rate": 1.0,
+  "repeated": true,
+  "script": null,
+  "sessions": [
+   "7211401a-5c73-46af-b82c-1fe15e074e8f",
+   "e1a25167-060a-4231-90cf-e57085430068"
+  ],
+  "skill": null,
+  "status": "new",
+  "tools": [
+   "Bash"
+  ]
+ }
+]
