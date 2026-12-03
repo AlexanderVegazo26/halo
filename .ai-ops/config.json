@@ -1,0 +1,105 @@
+{
+  "mode": "suggest",
+  "autonomy": "auto",
+  "runtime": "python3",
+  "min_occurrences": 3,
+  "min_sessions": 2,
+  "proposals_per_run": 5,
+  "max_hook_ms": 150,
+  "max_injected_chars_per_session": 4000,
+  "retention_days": 30,
+  "max_data_mb": 200,
+  "store_prompt_text": false,
+  "redact_emails": false,
+  "scan_app_llm_calls": "auto",
+  "nudge_harvest": true,
+  "branch": "ai-ops/setup",
+  "recovery_window": 15,
+  "explore_collapse": true,
+  "repo_identity": null,
+  "path_aliases": [],
+  "transcripts_dir": "~/.claude/projects",
+  "ingest_days": 60,
+  "hint_jaccard": 0.8,
+  "prompt_match_min_terms": 2,
+  "risk_patterns": "\\b(git push|gh pr merge|gh release|rm -rf|deploy|wrangler|flyctl|kubectl|terraform apply|supabase db push|psql|DROP |DELETE FROM|docker push|npm publish|pnpm publish|curl -X (POST|PUT|DELETE)|systemctl (restart|stop)|sudo)\\b",
+  "known_bad": [],
+  "shadow_agreement": 0.99,
+  "shadow_min_samples": 200,
+  "intents": [
+    [
+      "test",
+      "^(jest|vitest|pytest|go test|cargo test|npm (run )?test|pnpm (run )?test|yarn test|bun test|flutter test|dart test|playwright test|node --test|uv run pytest|python3? -m (pytest|unittest))\\b"
+    ],
+    [
+      "lint",
+      "^(eslint|ruff( check)?|biome (lint|check)|pnpm (run )?lint|npm run lint|flake8|pylint|shellcheck|golangci-lint|flutter analyze|dart analyze)\\b"
+    ],
+    [
+      "format",
+      "^(prettier|black|ruff format|biome format|gofmt|dart format|pnpm (run )?format|npm run format)\\b"
+    ],
+    [
+      "typecheck",
+      "^(tsc|mypy|pyright|pnpm (run )?(typecheck|tsc)|npm run typecheck|vue-tsc)\\b"
+    ],
+    [
+      "build",
+      "^(pnpm (run )?build|npm run build|yarn build|cargo build|go build|make|cmake|vite build|next build|flutter build|docker (compose )?build|uv build)\\b"
+    ],
+    [
+      "install",
+      "^(pnpm (i|install|add)|npm (i|install|ci)|yarn (add|install)|pip install|uv (add|sync|pip)|cargo add|go get|flutter pub|apt|brew install)\\b"
+    ],
+    [
+      "git",
+      "^(git|gh)\\b"
+    ],
+    [
+      "db",
+      "^(psql|supabase|sqlite3|prisma|drizzle-kit|alembic)\\b"
+    ],
+    [
+      "deploy",
+      "^(wrangler deploy|flyctl|fly deploy|vercel|netlify|kubectl apply|docker push|.*deploy)\\b"
+    ],
+    [
+      "http",
+      "^(curl|wget|http|xh)\\b"
+    ],
+    [
+      "search",
+      "^(grep|rg|find|fd|ag|ls|tree|which|locate)\\b"
+    ],
+    [
+      "read",
+      "^(cat|head|tail|sed -n|less|wc|jq|file|stat|du)\\b"
+    ],
+    [
+      "run",
+      "^(python3?|node|bun|deno|bash|sh|uv run|pnpm (run|exec|dlx)|npx|go run|cargo run|docker|systemctl|journalctl)\\b"
+    ]
+  ],
+  "redaction_extra": [],
+  "prices_per_mtok": {
+    "claude-opus": {
+      "in": 5.0,
+      "out": 25.0,
+      "cache_write": 6.25,
+      "cache_read": 0.5
+    },
+    "claude-sonnet": {
+      "in": 3.0,
+      "out": 15.0,
+      "cache_write": 3.75,
+      "cache_read": 0.3
+    },
+    "claude-haiku": {
+      "in": 1.0,
+      "out": 5.0,
+      "cache_write": 1.25,
+      "cache_read": 0.1
+    }
+  },
+  "mirror_agents_md": true
+}

@@ -27,3 +27,6 @@ dist/
 *.key
 native/
 /cpp-bp.md
+.ai-ops/data/
+.ai-ops/backups/
+.ai-ops/**/__pycache__/
