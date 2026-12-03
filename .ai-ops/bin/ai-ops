@@ -18,6 +18,7 @@ Commands (all accept --json; none use the network):
   exec [--compact] -- CMD...     run a command and log it (for agents without hooks)
   recon                          write .ai-ops/RECON.md (Phase 0 facts)
   scan-llm                       inventory LLM API calls in the app (Phase 7)
+  scrub                          re-apply redaction to committed registry/reports/proposal evidence
   install-hooks                  merge ai-ops hooks into .claude/settings.json (with backup)
   uninstall [--purge]
 Exit codes: 0 ok, 1 check failed / refused, 2 usage error, 3 precondition missing.
@@ -604,6 +605,46 @@ def cmd_scan_llm(a):
     return 0
 
 
+# ---------------- scrub ----------------
+
+def _scrub_obj(o):
+    from redact import redact
+    if isinstance(o, str):
+        return redact(o)
+    if isinstance(o, list):
+        return [_scrub_obj(x) for x in o]
+    if isinstance(o, dict):
+        return {k: _scrub_obj(v) for k, v in o.items()}
+    return o
+
+
+def cmd_scrub(a):
+    """Re-apply redaction to committed outputs (registry, reports, proposal evidence), e.g. after
+    extending the rules. Draft code under proposals/*/files/ is left alone."""
+    from redact import redact
+    targets = glob.glob(os.path.join(REGISTRY, "*.json")) + glob.glob(os.path.join(REPORTS, "*.md")) + \
+        glob.glob(os.path.join(PROPOSALS, "*", "PROPOSAL.md")) + glob.glob(os.path.join(PROPOSALS, "*", "manifest.json")) + \
+        [os.path.join(ROOT, "RECON.md"), os.path.join(ROOT, "AI_CALLS.md")]
+    changed = []
+    for p in targets:
+        if not os.path.exists(p):
+            continue
+        txt = open(p, encoding="utf-8").read()
+        if p.endswith(".json"):
+            new = json.dumps(_scrub_obj(json.loads(txt)), indent=1, sort_keys=True, ensure_ascii=False, default=str) + "\n"
+            if json.loads(new) == json.loads(txt):
+                continue
+        else:
+            new = redact(txt)
+            if new == txt:
+                continue
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(new)
+        changed.append(os.path.relpath(p, REPO))
+    out({"changed": changed}, a.json, "scrubbed %d file(s)%s" % (len(changed), (": " + ", ".join(changed)) if changed else ""))
+    return 0
+
+
 # ---------------- uninstall ----------------
 
 def cmd_uninstall(a):
@@ -666,6 +707,7 @@ def main(argv=None):
     p = add("exec", cmd_exec); p.add_argument("--compact", action="store_true"); p.add_argument("cmd", nargs=argparse.REMAINDER)
     add("recon", cmd_recon)
     add("scan-llm", cmd_scan_llm)
+    add("scrub", cmd_scrub)
     p = add("install-hooks", cmd_install_hooks); p.add_argument("--dry-run", action="store_true")
     p = add("uninstall", cmd_uninstall); p.add_argument("--purge", action="store_true")
     a = ap.parse_args(argv)

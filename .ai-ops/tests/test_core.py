@@ -130,6 +130,13 @@ class TestRedact(unittest.TestCase):
     def test_env_style_secret(self):
         self.assertNotIn("protokey123", redact("N8N_ENCRYPTION_KEY=" + "proto" + "key" + "123456789 node x"))
         self.assertNotIn(os.path.expanduser("~") + "/", redact("cat %s/x" % os.path.expanduser("~")))
+        user = os.path.basename(os.path.expanduser("~"))
+        if len(user) >= 4:
+            self.assertNotIn(user, redact("fatal: unable to auto-detect email address (got '%s@box.(none)')" % user))
+        self.assertNotIn("abcdef123456", redact("key " + "sk_" + "live_" + "abcdef123456"))
+        long = "x" * 190 + os.path.expanduser("~").replace("/", "-") + "-repo " + "y" * 3000
+        self.assertNotIn(os.path.expanduser("~").replace("/", "-")[3:], preview(long))
+        self.assertEqual(redact("Token figures are estimates"), "Token figures are estimates")
         enc = os.path.expanduser("~").replace("/", "-")
         self.assertNotIn(enc, redact("S=/tmp/claude-1000/%s-repo/x" % enc))
 

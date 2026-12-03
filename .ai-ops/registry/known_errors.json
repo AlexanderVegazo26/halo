@@ -131,8 +131,8 @@
    {
     "count": 1,
     "steps": [
-     "bash:mkdir -p <PATH> && cp <PATH.sh>… && bash <PATH.sh> $PWD <REDACTED:secret> 2>&1 && tail <N> && sed -n <N> <PATH.md> && grep -o <STR> && head -c <N>",
-     "bash:python3 <PATH.py> $PWD && bash <PATH.sh> $PWD <REDACTED:secret> 2>&1 && tail <N> && cd <PATH> && ls base && wc -l && ls new && wc -l && for f in <PATH> && do cmp -s $f <PATH> $f) && echo <STR> && done && echo cmp-done",
+     "bash:mkdir -p <PATH> && cp <PATH.sh>… && bash <PATH.sh> $PWD <PATH> 2>&1 && tail <N> && sed -n <N> <PATH.md> && grep -o <STR> && head -c <N>",
+     "bash:python3 <PATH.py> $PWD && bash <PATH.sh> $PWD <PATH> 2>&1 && tail <N> && cd <PATH> && ls base && wc -l && ls new && wc -l && for f in <PATH> && do cmp -s $f <PATH> $f) && echo <STR> && done && echo cmp-done",
      "bash:python3 - <<<HEREDOC> && grep -rln <STR> tests && head && git status --short && git diff --stat",
      "bash:test-agent > <PATH> 2>&1 && echo <STR> >> <PATH> && cp <PATH.md>… && bash <PATH.sh> $PWD > <PATH.log> 2>&1 && echo <STR> >> <PATH>",
      "skill:code-review"
@@ -164,7 +164,7 @@
   "count": 3,
   "error_sig_hash": "dee484c3ac1f",
   "error_sig_text": "error: unexpected argument <str> found",
-  "example": "Exit code 1\ngpu=2\nta=0\ncpuref=0\ntidy=0\n[halo-gpu-check] GPU TESTS FAILED: 99% tests passed, 2 tests failed out of 191 (log kept: /home/alexander-vegaz … r: unexpected argument '-2' found\n\n  tip: to pass '-2' as a value, use '-- -2'\n\nUsage: tail [OPTION]... [FILE]...\n\nFor more information, try '--hel",
+  "example": "Exit code 1\ngpu=2\nta=0\ncpuref=0\ntidy=0\n[halo-gpu-check] GPU TESTS FAILED: 99% tests passed, 2 tests failed out of 191 (log kept: ~/.cache/halo-loop/vk … r: unexpected argument '-2' found\n\n  tip: to pass '-2' as a value, use '-- -2'\n\nUsage: tail [OPTION]... [FILE]...\n\nFor more information, try '--hel",
   "first_seen": "2026-10-29T10:39:20.703Z",
   "fix_steps": [],
   "fix_trajectories": [
