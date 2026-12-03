@@ -480,6 +480,13 @@ struct GemvArgs {
     /// repacked or lm_head: all throw). gate_dt_bias, gate_ssm_a: [gate_n_v] fp32 views.
     std::uint32_t gate_n_v = 0;
     BufferView gate_dt_bias{}, gate_ssm_a{};
+    /// SwiGLU epilogue (next.md step 6; qwen35's fused gate|up gemv, HALO_FUSE_GEMV=ffn): W is [gate rows;
+    /// up rows] (`rows` = 2 * n_ff, gate rows first) and y gets n_vec rows of [rows / 2]: y[t][r] =
+    /// silu(gate[t][r]) * up[t][r] with eltwise's SWIGLU expression, bit for bit this gemv followed by swiglu
+    /// on its two row halves (VkHead.GemvSwiglu*). Runs matvec_<type>_swiglu (every non-repacked matvec type,
+    /// tree reduction): throws with an odd `rows`, gate_n_v, norm_w, gemv_repacked, lm_head, subgroup_reduce
+    /// on, or a W larger than one binding, and never takes the HALO_COOPMAT GEMM.
+    bool swiglu = false;
 };
 
 /// [LOGITS_MATMUL + ARGMAX] (cpu::matmul then cpu::argmax per vector; = cpu::matmul_argmax):
@@ -543,6 +550,10 @@ public:
     /// each element as it reads it and keeps nothing row-sized in shared memory. (Until 2026-11-17 it staged
     /// the row there: min(16384, what fit in maxComputeSharedMemorySize), 16047 on RADV.)
     [[nodiscard]] std::uint32_t fused_norm_max_cols() const noexcept;
+    /// Largest W (bytes, bound at offset 0 of its own buffer) a gemv with GemvArgs::swiglu accepts: the epilogue
+    /// pairs rows r and r + rows / 2 in one dispatch, so W cannot run as row slabs. 0 = no SwiGLU epilogue at all
+    /// (subgroup_reduce on: the _swiglu shaders are tree builds).
+    [[nodiscard]] std::uint64_t swiglu_max_weight_bytes() const noexcept;
     /// The resolved gated_delta_rule_decode options: OpsOptions::gdn_decode_reg / gdn_dv_tile, or their env
     /// defaults (read per Ops, so one process can run every variant).
     [[nodiscard]] bool gdn_decode_reg() const noexcept { return gdn_decode_reg_; }

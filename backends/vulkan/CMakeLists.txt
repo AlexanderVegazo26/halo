@@ -28,6 +28,15 @@ set(HALO_VK_SHADERS
   matmul/matvec_q8_0
   matmul/matvec_f32_gates=matmul/matvec_f32:HALO_GDN_GATES  # GDN gates epilogue on the fused beta|alpha gemv (HALO_FUSE_GEMV=ba)
   matmul/matvec_q8_0_gates=matmul/matvec_q8_0:HALO_GDN_GATES
+  matmul/matvec_f32_swiglu=matmul/matvec_f32:HALO_SWIGLU  # SwiGLU epilogue on the fused gate|up gemv (HALO_FUSE_GEMV=ffn, tree reduction)
+  matmul/matvec_q8_0_swiglu=matmul/matvec_q8_0:HALO_SWIGLU
+  matmul/matvec_q4_k_swiglu=matmul/matvec_q4_k:HALO_SWIGLU
+  matmul/matvec_q5_k_swiglu=matmul/matvec_q5_k:HALO_SWIGLU
+  matmul/matvec_q6_k_swiglu=matmul/matvec_q6_k:HALO_SWIGLU
+  matmul/matvec_iq4_xs_swiglu=matmul/matvec_iq4_xs:HALO_SWIGLU
+  matmul/matvec_iq4_nl_swiglu=matmul/matvec_iq4_nl:HALO_SWIGLU
+  matmul/matvec_q3_k_swiglu=matmul/matvec_q3_k:HALO_SWIGLU
+  matmul/matvec_iq3_s_swiglu=matmul/matvec_iq3_s:HALO_SWIGLU
   matmul/matvec_q4_k
   matmul/matvec_q5_k
   matmul/matvec_q6_k

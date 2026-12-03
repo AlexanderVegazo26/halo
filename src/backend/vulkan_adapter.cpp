@@ -360,6 +360,7 @@ public:
         l.gdn_chunked = true;
         l.lm_head_ids = true;
         l.gemv_gdn_gates = true;  // Ops gemv with GemvArgs::gate_n_v (matvec_{f32,q8_0}_gates)
+        l.max_gemv_swiglu_bytes = ops_.swiglu_max_weight_bytes();  // GemvArgs::swiglu (matvec_<type>_swiglu)
         // matvec_<type>_normed always reduces with the shared-memory tree, and its row RMS matches
         // rms_norm.comp only at WG 256: with subgroupAdd matvecs or another reduce workgroup, fusing would
         // make R == 1 decode differ from the R > 1 verify forward (MTP on/off greedy output).
@@ -516,6 +517,9 @@ public:
         const bool repacked = a.kernel.variant_id == kGemvRepacked;
         if (!repacked) check_kernel(a.kernel, OpId::Gemv);
         const Resolver r(this, "MATMUL", st);
+        // Before the norm_w / gates operand checks below, which size y for the plain gemv.
+        HALO_CHECK(!a.swiglu || (a.norm_w.empty() && a.gates.n_v == 0), ErrorCode::Unsupported,
+                   "MATMUL: the SwiGLU epilogue cannot be combined with a fused norm or the GDN gates epilogue");
         hv::GemvArgs g = resolve_gemv(r, a, true);
         if (!a.norm_w.empty()) {
             HALO_CHECK(!repacked, ErrorCode::Unsupported, "MATMUL: a fused norm cannot be combined with the repacked variant");
@@ -870,6 +874,7 @@ public:
         const GemvArgs& g = a.gemv;
         HALO_CHECK(g.norm_w.empty(), ErrorCode::Unsupported, "LM_HEAD: a fused norm is not supported");
         HALO_CHECK(g.gates.n_v == 0, ErrorCode::Unsupported, "LM_HEAD: the GDN gates epilogue is not supported");
+        HALO_CHECK(!g.swiglu, ErrorCode::Unsupported, "LM_HEAD: the SwiGLU epilogue is not supported");
         const hv::GemvArgs hg = resolve_gemv(r, g, !g.y.empty());
         const Ref w = r.get(g.w, g.rows, weight_row_bytes(g.wtype, g.cols), g.wtype == DType::F32 ? kF32 : 1, Access::Read, "w");
         const Ref x = r.f32(g.x, g.n_vec, g.cols, Access::Read, "x");
@@ -1001,11 +1006,15 @@ private:
         const std::uint64_t rb = weight_row_bytes(a.wtype, a.cols);
         const Ref w = r.get(a.w, a.rows, rb, a.wtype == DType::F32 ? kF32 : 1, Access::Read, "w");
         const Ref x = r.f32(a.x, a.n_vec, a.cols, Access::Read, "x");
-        const Ref y = want_y ? r.f32(a.y, a.n_vec, a.rows, Access::Write, "y") : Ref{};
+        // The SwiGLU epilogue stores rows / 2 values per vector (silu(gate) * up of the two row halves).
+        HALO_CHECK(!a.swiglu || a.rows % 2 == 0, ErrorCode::Unsupported, "{}: the SwiGLU epilogue needs an even "
+                   "row count (got {})", r.op(), a.rows);
+        const Ref y = want_y ? r.f32(a.y, a.n_vec, a.swiglu ? a.rows / 2 : a.rows, Access::Write, "y") : Ref{};
         r.no_overlap(y, x);
         r.no_overlap(y, w);
         hv::GemvArgs g{a.wtype, w.view, x.view, y.view, a.rows, a.cols, a.n_vec};
         g.allow_gemm = a.allow_gemm;
+        g.swiglu = a.swiglu;
         return g;
     }
 

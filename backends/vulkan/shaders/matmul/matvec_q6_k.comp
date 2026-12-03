@@ -76,12 +76,9 @@ uint ld32e(const uint bo) {
 #undef LD32
 #undef Q6K_FN
 
-void main() {
-    const uint row = halo_group_id();
-    if (row >= pc.rows) return;
-#ifdef HALO_FUSE_NORM
-    norm_prologue();
-#endif
+// One W row for every vector of the chunk (main() runs it once, the SWIGLU build twice: see
+// common/matvec_swiglu.glsl).
+void halo_mv_row(const uint row) {
     const uint row_off = pc.w_off + row * pc.w_stride;
     // Uniform branch: 210-byte blocks keep every field u16-aligned when the row starts
     // even; odd row starts (VkViews arena gate) take the byte-reader path. Both produce
@@ -90,4 +87,13 @@ void main() {
         HALO_MV_ENTRY(q6k, fast)(row, row_off);
     else
         HALO_MV_ENTRY(q6k, slow)(row, row_off);
+}
+
+void main() {
+    const uint row = halo_group_id();
+    if (row >= pc.rows) return;
+#ifdef HALO_FUSE_NORM
+    norm_prologue();
+#endif
+    HALO_MV_ROWS(row);
 }

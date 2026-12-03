@@ -14,6 +14,9 @@
 // redefinition error):
 //   HALO_TREE_OUT(row, v) -> float: the value stored for row's sum v (default v; the
 //                            matvec_<type>_gates build applies its GDN gate epilogue here).
+// Built with -DHALO_SWIGLU (matvec_<type>_swiglu), this file first includes common/matvec_swiglu.glsl,
+// which defines HALO_TREE_STORE(t, row, v) (default: y[pc.y_off + t * pc.y_stride + row] =
+// HALO_TREE_OUT(row, v)) to keep vector t's row sum in shared memory for the SwiGLU epilogue.
 //
 // NUMERICS: tree_finish(t) adds vector t's partials in exactly the order tree_finish1 adds the
 // single vector's (pairwise halving, thread tid += tid + s), so vector t of a batch is bitwise
@@ -27,6 +30,13 @@
 #define HALO_TREE_OUT(row, v) (v)
 #endif
 
+#ifdef HALO_SWIGLU
+#include "matvec_swiglu.glsl"  // HALO_TREE_STORE + halo_swiglu_rows()
+#endif
+#ifndef HALO_TREE_STORE
+#define HALO_TREE_STORE(t, row, v) y[pc.y_off + (t) * pc.y_stride + (row)] = HALO_TREE_OUT(row, v)
+#endif
+
 shared float red[WG];                                  // decode form (n_vec == 1)
 shared float redb[BATCHED != 0u ? MAX_VEC * WG : 1u];  // batched reduction (all vectors at once)
 
@@ -38,7 +48,7 @@ void tree_finish1(const uint tid, const uint row, const float acc1) {
         if (tid < s) red[tid] += red[tid + s];
         barrier();
     }
-    if (tid == 0u) y[pc.y_off + row] = HALO_TREE_OUT(row, red[0]);
+    if (tid == 0u) HALO_TREE_STORE(0u, row, red[0]);
 }
 
 // Batched form (BATCHED pipeline, n_vec 1..MAX_VEC): the caller has stored this thread's
@@ -56,7 +66,7 @@ void tree_finish(const uint tid, const uint row) {
     }
     if (tid == 0u) {
         for (uint t = 0u; t < MAX_VEC; ++t)
-            if (t < pc.n_vec) y[pc.y_off + t * pc.y_stride + row] = HALO_TREE_OUT(row, redb[t * WG]);
+            if (t < pc.n_vec) HALO_TREE_STORE(t, row, redb[t * WG]);
     }
 }
 

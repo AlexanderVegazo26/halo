@@ -79,8 +79,9 @@ struct VkModel {
 
     VkModel(const std::shared_ptr<halo::vulkan::Context>& ctx, const halo::model::NormalizedModel& nm, bool reuse)
         : VkModel(ctx, nm, hm::Qwen35Options{.reuse_streams = reuse, .fuse_gemv = "", .mtp_draft_vocab = 0}) {}
-    VkModel(const std::shared_ptr<halo::vulkan::Context>& ctx, const halo::model::NormalizedModel& nm, const hm::Qwen35Options& o)
-        : be(hb::make_vulkan_backend(ctx)) {
+    VkModel(const std::shared_ptr<halo::vulkan::Context>& ctx, const halo::model::NormalizedModel& nm, const hm::Qwen35Options& o,
+            const hb::VulkanBackendOptions& bo = {})
+        : be(hb::make_vulkan_backend(ctx, bo)) {
         model = std::make_unique<hm::Qwen35>(nm, *be, o);
         kv_pool = std::make_unique<KvPool>(model->kv_layout(), k_blocks);
         mtp_pool = std::make_unique<KvPool>(model->mtp_kv_layout(), k_blocks);
@@ -330,8 +331,12 @@ TEST_F(VulkanSpec, FusedProjectionsAreBitwiseTheSeparateGemvs) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = ""});
     const hm::FusedProjections none = plain.model->fused_projections();
-    ASSERT_FALSE(none.ffn || none.ba || none.qkv || none.ba_gates)
+    ASSERT_FALSE(none.ffn || none.ba || none.qkv || none.ba_gates || none.ffn_swiglu)
         << "fuse_gemv = \"\" must override HALO_FUSE_GEMV and load no fused form";
+    // ffn on Vulkan also moves SwiGLU into the fused gate|up gemv's epilogue (GemvArgs::swiglu) for decode and
+    // verify forwards, unless HALO_SUBGROUP_REDUCE (no _sg form of the epilogue) turned the limit off: the runs
+    // below then check that epilogue against gemv + swiglu too (the prompt prefill keeps gemv + swiglu).
+    const bool swiglu = plain.be->limits().max_gemv_swiglu_bytes != 0;
     struct Fuse {
         const char* spec;
         hm::FusedProjections expect;
@@ -348,6 +353,7 @@ TEST_F(VulkanSpec, FusedProjectionsAreBitwiseTheSeparateGemvs) {
         ASSERT_EQ(got.ba, fu.expect.ba) << fu.spec << ": fused beta|alpha loaded (tiny model needs GDN layers)";
         ASSERT_EQ(got.qkv, fu.expect.qkv) << fu.spec << ": fused q|k|v loaded (tiny model needs attention layers)";
         ASSERT_EQ(got.ba_gates, fu.expect.ba_gates) << fu.spec << ": GDN gates in the fused beta|alpha gemv's epilogue";
+        ASSERT_EQ(got.ffn_swiglu, fu.expect.ffn && swiglu) << fu.spec << ": SwiGLU in the fused gate|up gemv's epilogue";
         for (const char* p : {"p0", "p1", "p2"}) {
             SCOPED_TRACE(p);
             const Toks pr = prompt(p);
@@ -369,6 +375,38 @@ TEST_F(VulkanSpec, FusedProjectionsAreBitwiseTheSeparateGemvs) {
                 expect_same_state(sb, *qb, sa, *qa, std::string("fused ") + fu.spec + " vs separate");
             }
         }
+    }
+}
+
+// The SwiGLU epilogue cannot split W into row slabs: a fused gate|up weight larger than one binding (a device
+// with a small maxStorageBufferRange; here OpsOptions::max_binding_bytes) must keep gemv (as slabs) + swiglu, not
+// throw at the first decode forward, and stay bitwise the separate gemvs.
+TEST_F(VulkanSpec, FusedGateUpOverTheBindingLimitKeepsGemvThenSwiglu) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = ""});
+    const auto& hp = plain.model->hparams();
+    const std::uint64_t gu_bytes = std::uint64_t{2} * hp.n_ff * hp.n_embd * 4;  // tiny-f32: F32 gate|up rows
+    hb::VulkanBackendOptions small;
+    small.ops.max_binding_bytes = gu_bytes;  // the epilogue's limit is this minus the offset alignment
+    small.ops.subgroup_reduce = false;
+    const VkModel fused(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "ffn"}, small);
+    ASSERT_GT(fused.be->limits().max_gemv_swiglu_bytes, 0u) << "tree reduction: the epilogue exists";
+    ASSERT_LT(fused.be->limits().max_gemv_swiglu_bytes, gu_bytes) << "the fused gate|up must not fit the epilogue";
+    const hm::FusedProjections got = fused.model->fused_projections();
+    ASSERT_TRUE(got.ffn) << "fused gate|up loaded";
+    ASSERT_FALSE(got.ffn_swiglu) << "a gate|up over the epilogue's binding limit must keep gemv + swiglu";
+    const Toks pr = prompt("p1");
+    for (const std::size_t k : {std::size_t{0}, std::size_t{3}}) {
+        SCOPED_TRACE("k=" + std::to_string(k));
+        const GateMode mode = k == 0 ? GateMode::Off : GateMode::Always;
+        auto sa = plain.spec(mode, false, false);
+        auto sb = fused.spec(mode, false, false);
+        auto qa = plain.seq();
+        auto qb = fused.seq();
+        const SpecRun a = generate(sa, *qa, pr, k_tokens, k);
+        const SpecRun b = generate(sb, *qb, pr, k_tokens, k);
+        EXPECT_EQ(b.tokens, a.tokens) << "slabbed fused gate|up greedy " << str(b.tokens) << " != separate " << str(a.tokens);
+        expect_same_state(sb, *qb, sa, *qa, "slabbed fused gate|up vs separate");
     }
 }
 

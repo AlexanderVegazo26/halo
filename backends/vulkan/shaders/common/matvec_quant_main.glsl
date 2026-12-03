@@ -64,17 +64,23 @@ layout(constant_id = 1) const uint BATCHED = 1;
 #define HALO_DQ_QK 1
 #endif
 
-void main() {
-    HALO_DEQUANT_SETUP;
-    const uint row = halo_group_id();
-    if (row >= pc.rows) return;
+#if defined(HALO_SWIGLU) && defined(HALO_GDN_GATES)
+#error HALO_SWIGLU and HALO_GDN_GATES are separate epilogue variants, never combined
+#endif
+
+// One W row for every vector of the chunk: main() runs it once, the HALO_SWIGLU build (matvec_<type>_swiglu,
+// common/matvec_swiglu.glsl) twice, for the gate row and the up row.
+void halo_mv_row(const uint row) {
     const uint tid = gl_LocalInvocationID.x;
     const uint row_off = pc.w_off + row * pc.w_stride;
 
     if (BATCHED == 0u || pc.n_vec == 1u) {
         // Decode form: scalar accumulator, same column order and reduction tree as the
         // batched path below (bitwise identical for vector 0).
-        float acc1 = 0.0;
+        // precise (SPIR-V NoContraction) in both forms: whether `acc += w * x` becomes an fma must not be left to
+        // the compiler, which decides per inlined copy (the _swiglu build inlines this body twice and contracted
+        // its batched form differently from the plain build: last-bit differences, VkHead.GemvSwiglu*).
+        precise float acc1 = 0.0;
 #if HALO_DQ_QK >= 8
         // Group-of-8 column mapping: thread t owns 8 consecutive elements, c0 = blk*QK + g*8
         // with g = t % (QK/8), blk striding by WG/(QK/8) blocks. In the element-per-thread
@@ -93,36 +99,47 @@ void main() {
         for (uint c = tid; c < pc.cols; c += WG) acc1 += halo_dequant(row_off, c) * x[pc.x_off + c];
 #endif
         tree_finish1(tid, row, acc1);
-        return;
-    }
-
-    // Batched / prefill / MTP-verify form: each thread dequantizes its elements ONCE and
-    // applies them to every x vector (W is read once for all n_vec rows).
-    float acc[MAX_VEC] = float[MAX_VEC](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    } else {
+        // (an else, not an early return: inlined into main(), a return would add a switch wrapper).
+        // Batched / prefill / MTP-verify form: each thread dequantizes its elements ONCE and
+        // applies them to every x vector (W is read once for all n_vec rows).
+        precise float acc[MAX_VEC] = float[MAX_VEC](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
 #if HALO_DQ_QK >= 8
-    const uint GPB = uint(HALO_DQ_QK) / 8u;
-    const uint g = tid % GPB;
-    const uint nblocks = pc.cols / uint(HALO_DQ_QK);
-    for (uint blk = tid / GPB; blk < nblocks; blk += WG / GPB) {
-        const uint c0 = blk * uint(HALO_DQ_QK) + g * 8u;
-        for (uint j = 0u; j < 8u; ++j) {
-            const float w = halo_dequant(row_off, c0 + j);
-            // Constant trip count (unrolled, register accumulators; the runtime-bound form
-            // spills acc[] to scratch). Uniform predicate: t >= n_vec lanes are inert.
-            for (uint t = 0u; t < MAX_VEC; ++t)
-                if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c0 + j];
+        const uint GPB = uint(HALO_DQ_QK) / 8u;
+        const uint g = tid % GPB;
+        const uint nblocks = pc.cols / uint(HALO_DQ_QK);
+        for (uint blk = tid / GPB; blk < nblocks; blk += WG / GPB) {
+            const uint c0 = blk * uint(HALO_DQ_QK) + g * 8u;
+            for (uint j = 0u; j < 8u; ++j) {
+                const float w = halo_dequant(row_off, c0 + j);
+                // Constant trip count (unrolled, register accumulators; the runtime-bound form
+                // spills acc[] to scratch). Uniform predicate: t >= n_vec lanes are inert.
+                for (uint t = 0u; t < MAX_VEC; ++t)
+                    if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c0 + j];
+            }
         }
-    }
 #else
-    for (uint c = tid; c < pc.cols; c += WG) {
-        const float w = halo_dequant(row_off, c);
-        for (uint t = 0u; t < MAX_VEC; ++t)
-            if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c];
-    }
+        for (uint c = tid; c < pc.cols; c += WG) {
+            const float w = halo_dequant(row_off, c);
+            for (uint t = 0u; t < MAX_VEC; ++t)
+                if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c];
+        }
 #endif
-    for (uint t = 0u; t < MAX_VEC; ++t)
-        if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
-    tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
+        for (uint t = 0u; t < MAX_VEC; ++t)
+            if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
+        tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
+    }
+}
+
+void main() {
+    HALO_DEQUANT_SETUP;
+    const uint row = halo_group_id();
+    if (row >= pc.rows) return;
+#ifdef HALO_SWIGLU
+    halo_swiglu_rows(row);
+#else
+    halo_mv_row(row);
+#endif
 }
 
 #endif

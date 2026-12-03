@@ -224,6 +224,7 @@ bool fuse_norm = false;
     bool fuse_ffn = false, fuse_ba = false, fuse_qkv = false;
     // Which forms the loaded model actually contains (decides the scratch make_acts allocates).
     bool has_plain_ffn = false, has_fused_ffn = false, has_plain_ba = false, has_fused_ba = false, has_fused_qkv = false;
+    bool has_unfit_swiglu_ffn = false;  // a fused gate|up Mat too large for the SwiGLU epilogue (keeps gemv + swiglu)
     // GDN layers whose gates run in the fused beta|alpha gemv's epilogue / as a separate gdn_gates dispatch.
     bool has_gated_ba = false, has_separate_gates = false;
 
@@ -289,6 +290,7 @@ bool fuse_norm = false;
 
     void note_forms(const LayerW& l) {
         (l.ffn.gu.present() ? has_fused_ffn : has_plain_ffn) = true;
+        if (l.ffn.gu.present() && !swiglu_fits(l.ffn.gu)) has_unfit_swiglu_ffn = true;
         if (l.gdn) {
             (l.gdn->ba.present() ? has_fused_ba : has_plain_ba) = true;
             (gates_in_gemv(*l.gdn) ? has_gated_ba : has_separate_gates) = true;
@@ -572,7 +574,8 @@ bool fuse_norm = false;
             a.fg = st.alloc(R * ff);
             a.fu = st.alloc(R * ff);
         }
-        if (has_fused_ffn) a.gu = st.alloc(R * 2 * ff);
+        // The [R, 2 ff] gate|up output exists only where a fused gemv runs without the SwiGLU epilogue.
+        if (has_fused_ffn && (has_unfit_swiglu_ffn || st.allow_gemm)) a.gu = st.alloc(R * 2 * ff);
         a.fs = st.alloc(R * ff);
         if (has_fused_qkv && R == 1) a.qkvf = st.alloc(2 * qd + 2 * kvd);
         return a;
@@ -786,9 +789,33 @@ bool fuse_norm = false;
         gemv(st, a.on, R, w.out, a.y);
     }
 
+    /// Does this forward's fused gate|up gemv apply SwiGLU itself (GemvArgs::swiglu)? Bitwise gemv + swiglu, so
+    /// it is used whenever the backend has it, except in a forward that allows the coopmat GEMM (the epilogue
+    /// never takes it, so the prefill would change numerics with HALO_COOPMAT).
+    [[nodiscard]] bool swiglu_in_gemv(const Step& st, const Mat& gu) const { return swiglu_fits(gu) && !st.allow_gemm; }
+
+    /// Can the backend run this fused gate|up Mat with the SwiGLU epilogue at all (type-independent; the epilogue
+    /// cannot split W into row slabs, so a W over Limits::max_gemv_swiglu_bytes keeps gemv + swiglu)?
+    [[nodiscard]] bool swiglu_fits(const Mat& gu) const {
+        return gu.present() && gu.variant == 0 && gu.bytes <= limits.max_gemv_swiglu_bytes;
+    }
+
     void ffn(Step& st, const Acts& a, const FfnW& w, std::size_t R) const {
         // gate / up: two gemvs + SwiGLU, or (HALO_FUSE_GEMV=ffn) one gemv over the gate|up rows and
-        // a SwiGLU reading the two halves of the [R, 2 ff] output with a row stride of 2 ff.
+        // a SwiGLU reading the two halves of the [R, 2 ff] output with a row stride of 2 ff, or (that gemv with
+        // the SwiGLU epilogue, swiglu_in_gemv) one gemv writing silu(gate) * up straight into a.fs.
+        if (swiglu_in_gemv(st, w.gu)) {
+            backend::GemvArgs g{w.gu.type, w.gu.ref(), a.xn, a.fs, w.gu.rows, w.gu.cols, u32(R), {w.gu.variant}};
+            g.swiglu = true;
+            be->gemv(*st.s, g);
+            // Cost model: the same weight read and math as gemv + swiglu (kept equal so a step's cost does not
+            // depend on which form ran).
+            st.cost.weight_bytes += w.gu.bytes;
+            st.cost.activation_bytes += cpu::traffic_matmul(R, w.gu.cols, w.gu.rows, 0).total() +
+                                        cpu::traffic_binary(R * hp->n_ff).total();
+            gemv(st, a.fs, R, w.down, a.y);
+            return;
+        }
         TensorRef fg = a.fg, fu = a.fu;
         if (w.gu.present()) {
             const std::uint64_t ff = hp->n_ff;
@@ -1017,7 +1044,8 @@ FusedProjections Qwen35::fused_projections() const noexcept {
     return {.ffn = impl_->has_fused_ffn,
             .ba = impl_->has_fused_ba,
             .qkv = impl_->has_fused_qkv,
-            .ba_gates = impl_->has_gated_ba && !impl_->has_separate_gates};
+            .ba_gates = impl_->has_gated_ba && !impl_->has_separate_gates,
+            .ffn_swiglu = impl_->has_fused_ffn && !impl_->has_plain_ffn && !impl_->has_unfit_swiglu_ffn};
 }
 std::size_t Qwen35::repacked_mats() const noexcept { return impl_->n_repacked; }
 std::size_t Qwen35::mtp_draft_vocab() const noexcept {

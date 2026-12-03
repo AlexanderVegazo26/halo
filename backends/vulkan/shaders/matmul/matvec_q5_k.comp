@@ -67,16 +67,22 @@ struct Q5KBlock {
 #undef LD32
 #undef Q5K_FN
 
-void main() {
-    const uint row = halo_group_id();
-    if (row >= pc.rows) return;
-#ifdef HALO_FUSE_NORM
-    norm_prologue();
-#endif
+// One W row for every vector of the chunk (main() runs it once, the SWIGLU build twice: see
+// common/matvec_swiglu.glsl).
+void halo_mv_row(const uint row) {
     const uint row_off = pc.w_off + row * pc.w_stride;
     // Uniform branch: 176-byte blocks keep every row at the same alignment as w_off.
     if ((row_off & 3u) == 0u)
         HALO_MV_ENTRY(q5k, fast)(row, row_off);
     else
         HALO_MV_ENTRY(q5k, slow)(row, row_off);
+}
+
+void main() {
+    const uint row = halo_group_id();
+    if (row >= pc.rows) return;
+#ifdef HALO_FUSE_NORM
+    norm_prologue();
+#endif
+    HALO_MV_ROWS(row);
 }

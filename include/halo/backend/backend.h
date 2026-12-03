@@ -244,6 +244,11 @@ struct Limits {
     /// GemvArgs::gates (the GDN gates epilogue) is implemented for F32 and Q8_0 weights (Vulkan). Models then
     /// run their fused beta|alpha gemv with it instead of gemv + gdn_gates (one dispatch less per GDN layer).
     bool gemv_gdn_gates = false;
+    /// Largest W (bytes) of a gemv with GemvArgs::swiglu (the SwiGLU epilogue, every gemv weight type on Vulkan's
+    /// tree reduction); 0 = no epilogue (CPU, HIP, Vulkan with HALO_SUBGROUP_REDUCE). The epilogue cannot run W as
+    /// row slabs, so a larger W must keep gemv + swiglu. Models run each fused gate|up gemv within it with the
+    /// epilogue instead of gemv + swiglu (no [R, 2 n_ff] intermediate, one dispatch less per layer).
+    std::uint64_t max_gemv_swiglu_bytes = 0;
 };
 
 // ---------------------------------------------------------------------------------------
@@ -311,6 +316,11 @@ struct GemvArgs {
         TensorRef dt_bias{}, a{};
         std::uint32_t n_v = 0;
     } gates{};
+    /// SwiGLU epilogue (Vulkan only, Limits::gemv_swiglu; next.md step 6): the gemv over a model's fused gate|up
+    /// rows (rows == 2 n_ff: gate rows first) stores y = silu(gate) * up, n_vec rows of [rows / 2], instead of
+    /// the [n_vec, rows] gemv output: bit for bit gemv then swiglu on the two row halves. Not with gates or
+    /// norm_w, never the coopmat GEMM; the CPU and HIP backends throw (never silently store plain y).
+    bool swiglu = false;
 };
 
 /// GDN gates (= the qwen35 sequence: beta_out = cpu::sigmoid(beta); t = alpha + dt_bias;

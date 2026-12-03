@@ -230,6 +230,10 @@ struct FusedProjections {
     /// The fused beta|alpha gemv also applies the GDN gates (GemvArgs::gates; backend::Limits::gemv_gdn_gates and
     /// F32 / Q8_0 beta|alpha weights), so no layer runs a separate gdn_gates dispatch.
     bool ba_gates = false;
+    /// The fused gate|up gemv also applies SwiGLU (GemvArgs::swiglu; backend::Limits::gemv_swiglu), so decode and
+    /// MTP-verify forwards run no separate swiglu dispatch and write no [R, 2 n_ff] intermediate. Prefill
+    /// forwards (SeqStep::prefill, which may take the HALO_COOPMAT GEMM) keep gemv + swiglu.
+    bool ffn_swiglu = false;
 };
 
 class Qwen35 {

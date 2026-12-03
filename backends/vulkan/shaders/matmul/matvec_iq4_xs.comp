@@ -72,6 +72,17 @@ struct QI4Block {
 #undef LD32
 #undef IQ4_FN
 
+// One W row for every vector of the chunk (main() runs it once, the SWIGLU build twice: see
+// common/matvec_swiglu.glsl).
+void halo_mv_row(const uint row) {
+    const uint row_off = pc.w_off + row * pc.w_stride;
+    // Uniform branch: 136-byte blocks keep every row at the same alignment as w_off.
+    if ((row_off & 3u) == 0u)
+        HALO_MV_ENTRY(iq4, fast)(row, row_off);
+    else
+        HALO_MV_ENTRY(iq4, slow)(row, row_off);
+}
+
 void main() {
     const uint row = halo_group_id();
     if (row >= pc.rows) return;
@@ -80,10 +91,5 @@ void main() {
 #endif
     if (gl_LocalInvocationID.x < 16u) sh_kv[gl_LocalInvocationID.x] = KVALUES[gl_LocalInvocationID.x];
     barrier();
-    const uint row_off = pc.w_off + row * pc.w_stride;
-    // Uniform branch: 136-byte blocks keep every row at the same alignment as w_off.
-    if ((row_off & 3u) == 0u)
-        HALO_MV_ENTRY(iq4, fast)(row, row_off);
-    else
-        HALO_MV_ENTRY(iq4, slow)(row, row_off);
+    HALO_MV_ROWS(row);
 }

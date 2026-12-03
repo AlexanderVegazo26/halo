@@ -1034,6 +1034,165 @@ TEST(VkHead, GemvGdnGatesRejectsWhatItCannotFuse) {
     s.submit_and_wait();
 }
 
+// ---------------------------------------------------------------- SwiGLU epilogue (GemvArgs::swiglu)
+
+namespace {
+
+struct SwigluRun {
+    std::vector<float> fused, separate;  // n_vec rows of n_ff (the dense output rows, stride removed)
+    std::vector<float> gate;             // the plain gemv's gate half (vector-major), to check coverage
+    std::uint32_t fused_dispatches = 0, separate_dispatches = 0;
+};
+
+// W = [gate rows; up rows] (2 n_ff rows). Reference: the plain gemv into [n_vec, 2 n_ff], then ops.swiglu on
+// its two row halves; fused: one gemv with swiglu into a y view of row stride n_ff + pad starting `lead`
+// floats in (both the view offset and y_stride of the epilogue's store are exercised).
+SwigluRun swiglu_case(const std::shared_ptr<hv::Context>& ctx, hv::Ops& ops, ref::WType t, std::uint32_t n_ff,
+                      std::uint32_t cols, std::uint32_t n_vec, std::uint32_t lead, std::mt19937& rng) {
+    const halo::DType dt = ref::dtype(t);
+    const std::uint32_t rows = 2 * n_ff, pad = lead == 0 ? 0 : 5;
+    const ref::Weights w = ref::random_weights(t, rows, cols, rng, 14);
+    std::vector<float> x;
+    for (std::uint32_t v = 0; v < n_vec; ++v) {
+        const auto xv = ref::random_vec(cols, rng, v % 2 == 0 ? 1.0f : 8.0f);
+        x.insert(x.end(), xv.begin(), xv.end());
+    }
+    hv::Buffer bw = upload(ctx, std::span<const std::uint8_t>(w.bytes));
+    hv::Buffer bx = upload(ctx, std::span<const float>(x));
+    const std::size_t n = std::size_t{n_vec} * rows, nh = std::size_t{n_vec} * n_ff;
+    const std::uint64_t ys = std::uint64_t{rows} * 4, fs = std::uint64_t{n_ff + pad} * 4;
+    const std::size_t fused_floats = lead + std::size_t{n_vec} * (n_ff + pad);
+    hv::Buffer yraw = hv::Buffer::create(ctx, n * 4, hv::MemoryUsage::HostCached);
+    hv::Buffer ysep = hv::Buffer::create(ctx, nh * 4, hv::MemoryUsage::HostCached);
+    hv::Buffer yfused = upload(ctx, std::span<const float>(std::vector<float>(fused_floats, 1e30f)));
+    SwigluRun out;
+    {
+        hv::Stream s(ctx);
+        ops.gemv(s, hv::GemvArgs{dt, bw, bx, yraw, rows, cols, n_vec});
+        ops.swiglu(s, hv::EltwiseArgs{hv::BufferView(yraw, 0, 0, ys), hv::BufferView(yraw, std::uint64_t{n_ff} * 4, 0, ys),
+                                      ysep, n_vec, n_ff});
+        out.separate_dispatches = s.dispatch_count();
+        s.submit_and_wait();
+    }
+    {
+        hv::Stream s(ctx);
+        hv::GemvArgs g{dt, bw, bx, hv::BufferView(yfused, std::uint64_t{lead} * 4, 0, fs), rows, cols, n_vec};
+        g.swiglu = true;
+        ops.gemv(s, g);
+        out.fused_dispatches = s.dispatch_count();
+        s.submit_and_wait();
+    }
+    out.separate = download<float>(ysep, nh);
+    const auto f = download<float>(yfused, fused_floats);
+    const auto raw = download<float>(yraw, n);
+    for (std::size_t v = 0; v < n_vec; ++v) {
+        out.fused.insert(out.fused.end(), f.begin() + lead + v * (n_ff + pad), f.begin() + lead + v * (n_ff + pad) + n_ff);
+        out.gate.insert(out.gate.end(), raw.begin() + v * rows, raw.begin() + v * rows + n_ff);
+        // The epilogue writes the n_ff outputs of each row and nothing else (lead and pad keep their sentinel).
+        for (std::size_t p = 0; p < pad; ++p)
+            EXPECT_EQ(f[lead + v * (n_ff + pad) + n_ff + p], 1e30f) << "vector " << v << " pad " << p << " was written";
+    }
+    for (std::size_t p = 0; p < lead; ++p) EXPECT_EQ(f[p], 1e30f) << "lead float " << p << " was written";
+    return out;
+}
+
+hv::OpsOptions tree_ops() {
+    hv::OpsOptions o;
+    o.subgroup_reduce = false;  // the _swiglu shaders are tree builds; pin it against HALO_SUBGROUP_REDUCE in the env
+    return o;
+}
+
+}  // namespace
+
+TEST(VkHead, GemvSwigluIsBitwiseTheGemvThenSwiglu) {
+    // qwen35's fused gate|up gemv (HALO_FUSE_GEMV=ffn) stores silu(gate) * up itself when the backend has
+    // GemvArgs::swiglu (matvec_<type>_swiglu): one dispatch per 8 vectors instead of gemv + swiglu, and no
+    // [R, 2 n_ff] intermediate. Greedy output is unchanged only if every output is bit for bit the separate
+    // path's. Covered: every gemv weight type (F32 / Q8_0 on the shared quant body, the 7 SWAR mains), n_vec 1
+    // (decode), 3 (MTP verify) and 9 (two dispatch chunks), a y view with an offset and a padded row stride.
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops ops(ctx, tree_ops());
+    for (const ref::WType t : {ref::WType::F32, ref::WType::Q8_0, ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K,
+                               ref::WType::IQ4_XS, ref::WType::IQ4_NL, ref::WType::Q3_K, ref::WType::IQ3_S}) {
+        bool pos = false, neg = false;  // over every case of this type
+        for (const auto [n_ff, cols] : {std::pair{40u, 512u}, std::pair{7u, 256u}}) {
+            for (const std::uint32_t n_vec : {1u, 3u, 9u}) {
+                for (const std::uint32_t lead : {0u, 3u}) {
+                    const std::string what = std::string(tname(t)) + " n_ff " + std::to_string(n_ff) + " cols " +
+                                             std::to_string(cols) + " n_vec " + std::to_string(n_vec) + " lead " +
+                                             std::to_string(lead);
+                    SCOPED_TRACE(what);
+                    std::mt19937 rng(static_cast<unsigned>(t) * 7919 + n_ff * 31 + cols + n_vec + lead);
+                    const SwigluRun r = swiglu_case(ctx, ops, t, n_ff, cols, n_vec, lead, rng);
+                    EXPECT_EQ(first_diff(r.fused, r.separate, n_ff), "") << what << " (fused vs gemv + swiglu)";
+                    const std::uint32_t chunks = (n_vec + 7) / 8;
+                    EXPECT_EQ(r.fused_dispatches, chunks) << what << ": the epilogue must not add dispatches";
+                    EXPECT_EQ(r.separate_dispatches, chunks + 1) << what << ": reference = gemv chunks + one swiglu";
+                    pos = pos || std::ranges::any_of(r.gate, [](float g) { return g > 0.5f; });
+                    neg = neg || std::ranges::any_of(r.gate, [](float g) { return g < -0.5f; });
+                }
+            }
+        }
+        // Both signs of the gate reach silu (silu(g) * u is not symmetric in g and u, so swapped halves or one half
+        // read twice cannot pass the bitwise checks by accident).
+        EXPECT_TRUE(pos && neg) << tname(t) << ": gate sums cover both signs: > 0.5 " << pos << ", < -0.5 " << neg;
+    }
+}
+
+TEST(VkHead, GemvSwigluRejectsWhatItCannotFuse) {
+    // The epilogue pairs W row r with row r + rows / 2 inside one workgroup of a tree-built matvec: anything it
+    // cannot do that way must throw, never store plain y where the model expects silu(gate) * up.
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops ops(ctx, tree_ops());
+    const std::uint32_t n_ff = 8, cols = 256;
+    hv::Buffer w = hv::Buffer::create(ctx, 2 * n_ff * cols * 4 + 64, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer x = hv::Buffer::create(ctx, cols * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer v = hv::Buffer::create(ctx, 2 * n_ff * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer y = hv::Buffer::create(ctx, 2 * n_ff * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Stream s(ctx);
+    const auto args = [&](halo::DType t, std::uint32_t rows) {
+        hv::GemvArgs g{t, hv::BufferView(w, 0, rows * halo::tensor::row_bytes(t, cols)), hv::BufferView(x, 0, cols * 4),
+                       hv::BufferView(y, 0, (rows / 2) * 4), rows, cols, 1};
+        g.swiglu = true;
+        return g;
+    };
+    EXPECT_GE(ops.swiglu_max_weight_bytes(), std::uint64_t{2} * n_ff * cols * 4) << "tree reduction: W fits";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::F32, 2 * n_ff))) << "F32, even rows";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q4_K, 2 * n_ff))) << "Q4_K, even rows";
+    EXPECT_THROW(ops.gemv(s, args(halo::DType::F32, 2 * n_ff - 1)), halo::Error) << "odd rows";
+    {
+        hv::GemvArgs g = args(halo::DType::F32, 2 * n_ff);
+        g.gate_n_v = n_ff;
+        g.gate_dt_bias = hv::BufferView(v, 0, n_ff * 4);
+        g.gate_ssm_a = hv::BufferView(v, n_ff * 4, n_ff * 4);
+        EXPECT_THROW(ops.gemv(s, g), halo::Error) << "swiglu + GDN gates";
+    }
+    {
+        hv::GemvArgs g = args(halo::DType::Q4_K, 2 * n_ff);
+        g.norm_w = hv::BufferView(x, 0, cols * 4);
+        EXPECT_THROW(ops.gemv(s, g), halo::Error) << "swiglu + fused norm";
+    }
+    EXPECT_THROW(ops.gemv_repacked(s, args(halo::DType::Q6_K, 2 * n_ff)), halo::Error) << "repacked rows";
+    {
+        hv::OpsOptions small = tree_ops();
+        small.max_binding_bytes = 5 * cols * 4;  // 5 F32 rows per slab: W runs as row slabs
+        hv::Ops slabs(ctx, small);
+        EXPECT_LT(slabs.swiglu_max_weight_bytes(), std::uint64_t{2} * n_ff * cols * 4)
+            << "swiglu_max_weight_bytes must report that this W does not fit (models then keep gemv + swiglu)";
+        EXPECT_THROW(slabs.gemv(s, args(halo::DType::F32, 2 * n_ff)), halo::Error) << "row slabs";
+    }
+    {
+        hv::OpsOptions sg;
+        sg.subgroup_reduce = true;
+        hv::Ops sg_ops(ctx, sg);
+        if (sg_ops.subgroup_reduce()) {
+            EXPECT_EQ(sg_ops.swiglu_max_weight_bytes(), 0u) << "subgroup_reduce on: no epilogue";
+            EXPECT_THROW(sg_ops.gemv(s, args(halo::DType::Q4_K, 2 * n_ff)), halo::Error) << "subgroup_reduce on";
+        }
+    }
+    s.submit_and_wait();
+}
+
 // ---------------------------------------------------------------- cooperative-matrix prefill GEMM (HALO_COOPMAT)
 
 namespace {

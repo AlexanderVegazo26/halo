@@ -200,6 +200,14 @@ std::uint32_t Ops::fused_norm_max_cols() const noexcept {
     return std::numeric_limits<std::uint32_t>::max();
 }
 
+std::uint64_t Ops::swiglu_max_weight_bytes() const noexcept {
+    if (subgroup_reduce_) return 0;
+    // A view's binding starts at its offset rounded down to the storage alignment: leave room for that remainder.
+    const std::uint64_t limit = detail::binding_limit(options_, ctx_->info());
+    const std::uint64_t align = ctx_->info().min_storage_buffer_offset_alignment;
+    return limit > align ? limit - align : 0;
+}
+
 namespace {
 // Host copy of shaders/common/matvec_push_core.glsl: the 9 leading words of every gemv / matmul_cm push block.
 // The coopmat GEMM pushes it alone; the fused-norm and plain/_gates matvec push it as their first member, so the
@@ -239,6 +247,16 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
                "{}: the GDN gates epilogue needs an F32/Q8_0 weight of 2 * gate_n_v rows (got type id {}, rows {}, "
                "gate_n_v {})",
                op, static_cast<std::uint32_t>(a.wtype), a.rows, a.gate_n_v);
+    // SwiGLU epilogue: W = [gate; up] rows, y = silu(gate) * up, n_ff = rows / 2 values per vector. Every
+    // tree-built matvec type has a _swiglu build; not with another epilogue, a fused norm, repacking, the
+    // subgroupAdd reduction (no _sg form) or row slabs (both halves of a row pair must be in one dispatch).
+    const bool swiglu = a.swiglu;
+    HALO_CHECK(!swiglu || (a.rows % 2 == 0 && !gates && !normed && !repacked && !slab_row0 && !subgroup_reduce_),
+               ErrorCode::Unsupported,
+               "{}: the SwiGLU epilogue needs an even row count (got {}) and no gates, fused norm, repacked weight, "
+               "row slab or subgroup_reduce",
+               op, a.rows);
+    const std::uint32_t y_rows = swiglu ? a.rows / 2 : a.rows;
     const std::uint64_t row_bytes = matvec_row_bytes(a.wtype, a.cols);
     const std::string shader = detail::weight_shader("matvec", a.wtype) + (repacked ? "_rp" : "");
     const std::uint64_t align = ctx_->info().min_storage_buffer_offset_alignment;
@@ -246,7 +264,7 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     const Operand ow =
         operand(a.w, a.rows, row_bytes, a.wtype == DType::F32 ? Access::Floats : Access::Words, align, op, "W");
     const Operand ox = operand(a.x, a.n_vec, std::uint64_t{a.cols} * k_f32, Access::Floats, align, op, "x");
-    const Operand oy = operand(a.y, a.n_vec, std::uint64_t{a.rows} * k_f32, Access::Floats, align, op, "y");
+    const Operand oy = operand(a.y, a.n_vec, std::uint64_t{y_rows} * k_f32, Access::Floats, align, op, "y");
     require_disjoint(oy, "y", {{&ow, "W"}, {&ox, "x"}}, op);
     // The _rp shaders load uvec4 / uvec2 at plane offsets relative to each row start: every
     // row (binding remainder + r * stride) must be 16-byte aligned. A single row has no stride.
@@ -257,6 +275,8 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // a small maxStorageBufferRange) runs as row slabs; every slab writes its own rows of y.
     const std::uint64_t limit = detail::binding_limit(options_, ctx_->info());
     if (ow.binding.range > limit) {
+        HALO_CHECK(!swiglu, ErrorCode::Unsupported, "{}: the SwiGLU epilogue cannot run W as row slabs ({} bytes)",
+                   op, ow.binding.range);
         const std::uint64_t ws = (a.rows == 1 || a.w.row_stride == 0) ? row_bytes : a.w.row_stride;
         const std::uint64_t ys = (a.n_vec == 1 || a.y.row_stride == 0) ? std::uint64_t{a.rows} * k_f32 : a.y.row_stride;
         const std::uint64_t per = detail::rows_per_slab(limit, align, ws, row_bytes, op);
@@ -277,7 +297,7 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // Context::coopmat_enabled()); numerics differ from the fp32 matvec, so never the default,
     // and only when the caller allows it (GemvArgs::allow_gemm: prefill rows, never decode / verify).
     // (Never on repacked weights: matmul_cm reads the raw GGUF blocks; those run the _rp matvec.)
-    if (a.allow_gemm && !repacked && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() &&
+    if (a.allow_gemm && !repacked && !swiglu && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() &&
         (a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K)) {
         using CmPush = GemvPushCore;  // matmul_cm_main.glsl's push block is matvec_push_core.glsl alone
         constexpr std::uint32_t cm_wg = 64;  // matmul_cm_main.glsl WG (constant_id 0)
@@ -339,7 +359,7 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
                   "(gate_n_v, dt_off, sa_off, gate_row0)");
     const std::size_t push_bytes = gates ? sizeof(Push) : plain_push;
     std::array<BufferBinding, 5> bindings{ow.binding, ox.binding, oy.binding, {}, {}};
-    Push push{{a.rows, a.cols, 0, ow.off, ow.stride, 0, ox.stride, 0, oy.stride}, a.gate_n_v, 0, 0, gate_row0};
+    Push push{{y_rows, a.cols, 0, ow.off, ow.stride, 0, ox.stride, 0, oy.stride}, a.gate_n_v, 0, 0, gate_row0};
     if (gates) {
         const std::uint64_t vrow = std::uint64_t{a.gate_n_v} * k_f32;
         const Operand odt = operand(a.gate_dt_bias, 1, vrow, Access::Floats, align, op, "gate_dt_bias");
@@ -352,7 +372,8 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     }
     const std::span<const BufferBinding> bound(bindings.data(), gates ? 5 : 3);
     const DeviceInfo& info = ctx_->info();
-    const GroupCount groups = grid_1d(a.rows, info.max_workgroup_count[0], info.max_workgroup_count[1]);
+    // One workgroup per output row (the _swiglu build runs W rows r and r + rows / 2 in it).
+    const GroupCount groups = grid_1d(y_rows, info.max_workgroup_count[0], info.max_workgroup_count[1]);
     // subgroup_reduce_: EVERY chunk (n_vec == 1 and a lone trailing vector too) of every SWAR-main type
     // runs the *_sg shader (subgroupAdd reduction, spec constant 2 = the chunk's vector count so the vector
     // loops unroll). A vector's arithmetic there doesn't depend on NV, so a batch row is bitwise its own
@@ -362,7 +383,8 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // constant 1 (BATCHED): decode dispatches get a pipeline compiled without the batched accumulator body
     // (matvec_quant_main.glsl).
     const Kernel* k = sg_reduce ? nullptr
-                                : &kernel(gates ? shader + "_gates" : shader, static_cast<std::uint32_t>(bound.size()),
+                                : &kernel(gates ? shader + "_gates" : swiglu ? shader + "_swiglu" : shader,
+                                          static_cast<std::uint32_t>(bound.size()),
                                           push_bytes, {{0, wg}, {1, a.n_vec == 1 ? 0u : 1u}}, {wg, 1, 1});
     // Up to k_gemv_max_vec vectors per dispatch (matvec_quant_main.glsl MAX_VEC). Offsets of
     // later chunks stay inside the index range operand() checked for the whole extent.
