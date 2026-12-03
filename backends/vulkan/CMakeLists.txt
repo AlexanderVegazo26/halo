@@ -61,6 +61,10 @@ set(HALO_VK_SHADERS
   matmul/matmul_cm_q4_k  # cooperative-matrix prefill GEMMs (opt-in HALO_COOPMAT=1)
   matmul/matmul_cm_q5_k
   matmul/matmul_cm_q6_k
+  matmul/matmul_cm_iq4_xs
+  matmul/matmul_cm_iq4_nl
+  matmul/matmul_cm_q3_k
+  matmul/matmul_cm_iq3_s
   linear_attn/gated_delta_rule_decode
   linear_attn/gated_delta_rule_decode_reg  # register-resident state variant (opt-in HALO_GDN_REG=1)
   linear_attn/gated_delta_rule_chunked

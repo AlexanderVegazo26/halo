@@ -1,4 +1,5 @@
-// Shared body of the cooperative-matrix prefill GEMMs matmul_cm_<type> (Q4_K / Q5_K / Q6_K):
+// Shared body of the cooperative-matrix prefill GEMMs matmul_cm_<type> (the SWAR-main types
+// Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S):
 //   y[t][r] = sum_c W[r,c] * x[t][c]   for t < n_vec (any n_vec; the host uses it for n_vec > 8).
 // Same host contract as matvec_<type> (Push, bindings, y layout); NOT bit-identical to it: the
 // activations and the dequantized weights are rounded to fp16 for the tensor cores (WMMA on
@@ -10,8 +11,8 @@
 // fp16) tiles in a private slice of shared memory, synchronised with subgroup barriers only.
 // That keeps the kernel independent of the runtime subgroup size (RADV may run coopmat
 // shaders as wave32 or wave64; the workgroup may hold 1 or several subgroups) and makes an
-// early return of a whole subgroup (tile id past the grid) legal: no workgroup barrier()
-// exists. The price is that W tiles are dequantized once per token tile and never shared
+// early return of a whole subgroup (tile id past the grid) legal: the only workgroup barrier()
+// is in HALO_DEQUANT_SETUP, which main() runs first, before any return. Never add one later. The price is that W tiles are dequantized once per token tile and never shared
 // between subgroups (measure before tuning).
 //
 // Tile id = workgroup_id * gl_NumSubgroups + gl_SubgroupID. The host launches one workgroup
@@ -20,7 +21,9 @@
 // The including shader has enabled GL_KHR_cooperative_matrix / GL_KHR_memory_scope_semantics /
 // GL_KHR_shader_subgroup_basic / GL_EXT_shader_explicit_arithmetic_types_float16, defined the
 // weight buffer `wq` (binding 0), HALO_DEFINE_BYTE_READERS(wq) and halo_dequant()
-// (common/dequant_<type>.glsl: the exact fp32 element values of tensor::dequantize_row).
+// (common/dequant_<type>.glsl: the exact fp32 element values of tensor::dequantize_row). A
+// dequant that stages a table in shared memory defines HALO_DEQUANT_SETUP (IQ3_S's grid): main()
+// runs it first, before any early return, because it ends in a workgroup barrier().
 #ifndef HALO_MATMUL_CM_MAIN_GLSL
 #define HALO_MATMUL_CM_MAIN_GLSL
 
@@ -33,7 +36,7 @@ layout(push_constant) uniform Push {
 
 const uint TM = 32u;  // tokens per subgroup tile
 const uint TN = 32u;  // weight rows per subgroup tile
-const uint BK = 32u;  // K step (divides every K-quant block: cols % 256 == 0)
+const uint BK = 32u;  // K step (divides every block: 256 for the K / IQ3_S / IQ4_XS, 32 for IQ4_NL)
 // Slices provided per workgroup: the host requires subgroupSize >= 32, so at most WG / 32.
 const uint MAX_SG = WG / 32u;
 
@@ -42,6 +45,9 @@ shared float16_t sB[MAX_SG * TN * BK];  // [wrow][k]    (= B(k, n) column-major,
 shared float sC[MAX_SG * 16u * 16u];    // one accumulator at a time, for the bounds-checked store
 
 void main() {
+#ifdef HALO_DEQUANT_SETUP
+    HALO_DEQUANT_SETUP;  // whole workgroup, before the subgroup-uniform returns below
+#endif
     const uint sg = gl_SubgroupID;
     if (sg >= MAX_SG) return;  // unreachable when the host guard holds (subgroupSize >= 32)
     const uint lane = gl_SubgroupInvocationID;

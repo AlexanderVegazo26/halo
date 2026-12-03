@@ -291,14 +291,17 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
         return;
     }
 
-    // Prefill: more than one matvec dispatch's worth of vectors on a K-quant weight runs as a
+    // Prefill: more than one matvec dispatch's worth of vectors on a SWAR-main weight type
+    // (Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S: every quant type of the 27B's layers) runs as a
     // tiled cooperative-matrix GEMM (fp16 tiles, fp32 accumulate; shaders/common/matmul_cm_main.glsl).
     // Opt-in (HALO_COOPMAT=1, and the device must have enabled the extension at context creation:
     // Context::coopmat_enabled()); numerics differ from the fp32 matvec, so never the default,
     // and only when the caller allows it (GemvArgs::allow_gemm: prefill rows, never decode / verify).
     // (Never on repacked weights: matmul_cm reads the raw GGUF blocks; those run the _rp matvec.)
-    if (a.allow_gemm && !repacked && !swiglu && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() &&
-        (a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K)) {
+    const bool swar_main = a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K ||
+                           a.wtype == DType::IQ4_XS || a.wtype == DType::IQ4_NL || a.wtype == DType::Q3_K ||
+                           a.wtype == DType::IQ3_S;
+    if (a.allow_gemm && !repacked && !swiglu && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() && swar_main) {
         using CmPush = GemvPushCore;  // matmul_cm_main.glsl's push block is matvec_push_core.glsl alone
         constexpr std::uint32_t cm_wg = 64;  // matmul_cm_main.glsl WG (constant_id 0)
         constexpr std::uint32_t cm_tile = 32;  // TM = TN in matmul_cm_main.glsl: one tile per subgroup
@@ -320,9 +323,6 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // ffn shapes (20/68 blocks) divide by 4.
     // Types on the shared matvec_quant_main.glsl keep reduce_workgroup (256 measured best
     // there). gemv_workgroup (HALO_VK_GEMV_WG) overrides for tuning.
-    const bool swar_main = a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K ||
-                           a.wtype == DType::IQ4_XS || a.wtype == DType::IQ4_NL || a.wtype == DType::Q3_K ||
-                           a.wtype == DType::IQ3_S;
     const std::uint32_t wg = options_.gemv_workgroup != 0 ? options_.gemv_workgroup
                              : swar_main                ? 64
                                                         : options_.reduce_workgroup;

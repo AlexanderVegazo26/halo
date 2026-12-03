@@ -3,7 +3,8 @@
 // Ported from ggml-quants.c dequantize_row_iq3_s (MIT), as tensor::dequantize_row: for the
 // 64-value group P (0..3) and half h (0/1): db = d * (1 + 2 * scale nibble); 8-value group l:
 // grid index g = qs[2l (+1)] | 9th bit from qh; value = (db * grid byte) * sign — uncontracted.
-// Include after HALO_DEFINE_BYTE_READERS(<weight buffer>). Shared by matvec_iq3_s and get_rows_iq3_s.
+// Include after HALO_DEFINE_BYTE_READERS(<weight buffer>). Shared by matvec_iq3_s, get_rows_iq3_s and
+// matmul_cm_iq3_s.
 #ifndef HALO_DEQUANT_GLSL
 #define HALO_DEQUANT_GLSL
 

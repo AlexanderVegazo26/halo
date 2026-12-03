@@ -942,7 +942,7 @@ TEST(VulkanRepack, QuantizedTinyModelsAreBitwiseTheRawLayout) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     if (const char* e = std::getenv("HALO_SUBGROUP_REDUCE"); e != nullptr && *e != '\0' && std::string(e) != "0")
         GTEST_SKIP() << "HALO_SUBGROUP_REDUCE is set: raw gemvs use subgroupAdd, the _rp shaders the tree";
-    if (ctx->coopmat_enabled()) GTEST_SKIP() << "HALO_COOPMAT is on: raw K-quant prefill takes the fp16 GEMM, repacked never does";
+    if (ctx->coopmat_enabled()) GTEST_SKIP() << "HALO_COOPMAT is on: raw SWAR-type prefill takes the fp16 GEMM, repacked never does";
     const auto golden = halo::test::Golden::load();
     if (!golden) GTEST_SKIP() << "golden data missing under " << halo::test::tiny_dir();
     std::size_t files = 0;

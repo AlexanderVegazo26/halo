@@ -454,11 +454,14 @@ hm::StepResult prefill70(Side& s, hm::GdnPath path) {
     return r;
 }
 
-/// A trunk layer gemv weight of a type the matmul_cm_* GEMM covers (Q4_K / Q5_K / Q6_K, Ops::gemv_impl).
-bool has_kquant_gemv(const halo::model::NormalizedModel& m) {
+/// A trunk layer gemv weight of a type the matmul_cm_* GEMM covers (the SWAR-main types Q4_K / Q5_K / Q6_K /
+/// IQ4_XS / IQ4_NL / Q3_K / IQ3_S, Ops::gemv_impl).
+bool has_coopmat_gemv(const halo::model::NormalizedModel& m) {
     const auto kq = [](const halo::model::WeightRef* r) {
         const halo::DType t = r->type();
-        return r->present() && (t == halo::DType::Q4_K || t == halo::DType::Q5_K || t == halo::DType::Q6_K);
+        return r->present() && (t == halo::DType::Q4_K || t == halo::DType::Q5_K || t == halo::DType::Q6_K ||
+                                t == halo::DType::IQ4_XS || t == halo::DType::IQ4_NL || t == halo::DType::Q3_K ||
+                                t == halo::DType::IQ3_S);
     };
     for (const auto& l : m.layers()) {
         for (const auto* r : {&l.ffn_gate, &l.ffn_up, &l.ffn_down})
@@ -489,7 +492,7 @@ bool has_kquant_gemv(const halo::model::NormalizedModel& m) {
 //   - argmax equal unless the CPU top-2 margin is within 10 tau_cm x max|logit| (near-ties are printed).
 //   - the GEMM ran: the coopmat prefill is not bit for bit the fp32-matvec prefill on the same device.
 // tiny-q6_k (66 Q6_K + 6 Q8_0 tensors) and tiny-iq4_xs (IQ4_XS / IQ4_NL plus one Q5_K layer weight, as llama.cpp
-// mixes it, so the GEMM runs on that one gemv only);
+// mixes it; since 2026-12-03 the GEMM covers all three, so every K-quant / IQ gemv of it runs as the GEMM);
 // tiny-q4_k_m / tiny-q5_k_m carry Q5_0 / Q5_1 tensors the Vulkan backend cannot load.
 TEST_P(VulkanCoopmatForward, StaysWithinTheFp16BoundOfTheCpuForward) {
     if (auto why = halo::vulkan::test::no_device_reason()) GTEST_SKIP() << "Vulkan unavailable: " << *why;
@@ -498,7 +501,7 @@ TEST_P(VulkanCoopmatForward, StaysWithinTheFp16BoundOfTheCpuForward) {
     const Case& c = GetParam();
     const auto nm = load_case(c);
     if (!nm) GTEST_SKIP() << c.file << " missing or not loadable over Vulkan (see output)";
-    ASSERT_TRUE(has_kquant_gemv(*nm)) << c.file << " has no Q4_K / Q5_K / Q6_K layer weight: the GEMM would never run";
+    ASSERT_TRUE(has_coopmat_gemv(*nm)) << c.file << " has no Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S layer weight: the GEMM would never run";
     constexpr double k_tau_cm = 1e-2;
     {
         Side vk(hb::make_vulkan_backend(on), *nm);
@@ -517,16 +520,16 @@ TEST_P(VulkanCoopmatForward, StaysWithinTheFp16BoundOfTheCpuForward) {
               << rel_l2(a.seqs[0].logits, b.seqs[0].logits) << "\n";
 }
 
-// The other half of the gate: a model with no K-quant gemv (tiny-q8_0) never takes the GEMM, so coopmat on
+// The other half of the gate: a model with no gemv of a GEMM type (tiny-q8_0: F32 / Q8_0 only) never takes the GEMM, so coopmat on
 // must leave its prefill (hidden, logits, trunk KV) bit for bit the fp32 matvec prefill.
-TEST(VulkanCoopmatGate, ModelsWithoutKQuantGemvsAreBitwiseUnchanged) {
+TEST(VulkanCoopmatGate, ModelsWithoutCoopmatTypeGemvsAreBitwiseUnchanged) {
     if (auto why = halo::vulkan::test::no_device_reason()) GTEST_SKIP() << "Vulkan unavailable: " << *why;
     const auto on = vk_context(true);
     if (!on->coopmat_enabled()) GTEST_SKIP() << "device '" << on->info().name << "' lacks cooperative matrices";
     const Case c{"tiny-q8_0.gguf", hm::GdnPath::Auto};
     const auto nm = load_case(c);
     if (!nm) GTEST_SKIP() << c.file << " missing or not loadable over Vulkan (see output)";
-    ASSERT_FALSE(has_kquant_gemv(*nm)) << c.file << " now has K-quant layer weights: pick a model without them";
+    ASSERT_FALSE(has_coopmat_gemv(*nm)) << c.file << " now has Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S layer weights: pick a model without them";
     Side cm(hb::make_vulkan_backend(on), *nm);
     Side mv(hb::make_vulkan_backend(vk_context(false)), *nm);
     const hm::StepResult a = prefill70(cm, c.path), b = prefill70(mv, c.path);
@@ -641,7 +644,7 @@ TEST(VulkanCoopmatGate, VerifyRowsOfABatchedForwardAreBitwiseTheSameVerifyAlone)
     const Case c{"tiny-q6_k.gguf", hm::GdnPath::Auto};
     const auto nm = load_case(c);
     if (!nm) GTEST_SKIP() << c.file << " missing or not loadable over Vulkan (see output)";
-    ASSERT_TRUE(has_kquant_gemv(*nm)) << c.file << " has no Q4_K / Q5_K / Q6_K layer weight: the GEMM could never run";
+    ASSERT_TRUE(has_coopmat_gemv(*nm)) << c.file << " has no Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S layer weight: the GEMM could never run";
     constexpr std::size_t n_seq = 3, k_rows = 3;  // 9 rows > the 8-vector gate; k_rows state slots <= k_slots
     static_assert(n_seq * k_rows > 8 && k_rows <= k_slots);
     Side batched(hb::make_vulkan_backend(on), *nm);

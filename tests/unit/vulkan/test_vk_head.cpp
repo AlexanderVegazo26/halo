@@ -1210,7 +1210,8 @@ std::shared_ptr<hv::Context> coopmat_context(bool on) {
 }  // namespace
 
 TEST(VkHead, CoopmatGemmIsTheFp16RoundedProductWithFp32Accumulation) {
-    // next.md step 7: with cooperative matrices enabled, gemv on a Q4_K / Q5_K / Q6_K weight with more than
+    // next.md step 7: with cooperative matrices enabled, gemv on a SWAR-main weight (Q4_K / Q5_K / Q6_K /
+    // IQ4_XS / IQ4_NL / Q3_K / IQ3_S) with more than
     // 8 vectors (prefill) runs matmul_cm_<type>: x and the dequantized W are rounded to fp16 and the
     // products accumulated in fp32. A product of two halves is exact in fp32, so against the fp64 sum of
     // h(W[r,c]) * h(x[t][c]) (h = fp16 round-to-nearest-even) the only error left is the fp32
@@ -1225,8 +1226,14 @@ TEST(VkHead, CoopmatGemmIsTheFp16RoundedProductWithFp32Accumulation) {
                      << "' lacks f16 x f16 -> f32 16x16x16 cooperative matrices: matmul_cm_* never runs there";
     }
     hv::Ops ops(ctx);
-    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K}) {
-        for (const std::uint32_t cols : {256u, 1280u}) {
+    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K, ref::WType::IQ4_XS,
+                               ref::WType::IQ4_NL, ref::WType::Q3_K, ref::WType::IQ3_S}) {
+        // IQ4_NL (32-value blocks of 18 bytes) is what llama.cpp mixes use for widths that are not a multiple
+        // of 256, so it also runs 288 (9 blocks: the K loop's last step is a lone block, row strides not
+        // 4-byte aligned).
+        std::vector<std::uint32_t> widths{256u, 1280u};
+        if (t == ref::WType::IQ4_NL) widths.push_back(288u);
+        for (const std::uint32_t cols : widths) {
             for (const std::uint32_t rows : {37u, 64u}) {
                 for (const std::uint32_t n_vec : {9u, 31u, 32u, 33u, 70u}) {
                     const std::string what = std::string(tname(t)) + " rows " + std::to_string(rows) + " cols " +
@@ -1297,21 +1304,22 @@ TEST(VkHead, CoopmatGemmIsTheFp16RoundedProductWithFp32Accumulation) {
     }
 }
 
-TEST(VkHead, CoopmatOnlyReplacesKQuantGemvsOverEightVectors) {
-    // The GEMM is not bitwise the matvec, so where it may run is part of the contract: only K-quant
-    // (Q4_K / Q5_K / Q6_K) gemvs with n_vec > 8 that opt in (GemvArgs::allow_gemm, prefill rows) on a
+TEST(VkHead, CoopmatOnlyReplacesSwarQuantGemvsOverEightVectors) {
+    // The GEMM is not bitwise the matvec, so where it may run is part of the contract: only SWAR-main
+    // (Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL / Q3_K / IQ3_S) gemvs with n_vec > 8 that opt in (GemvArgs::allow_gemm, prefill rows) on a
     // context that enabled it. Without the opt-in (decode / MTP verify, which can exceed 8 vectors:
     // mtp_max_draft 8, or several sequences per forward) and for every other weight type the batch rows
-    // stay bitwise their own n_vec = 1 matvec; coopmat = false never enables it, whatever HALO_COOPMAT says.
+    // (F32, Q8_0) stay bitwise their own n_vec = 1 matvec; coopmat = false never enables it, whatever
+    // HALO_COOPMAT says.
     if (auto why = hv::test::no_device_reason()) GTEST_SKIP() << "Vulkan unavailable: " << *why;
     EXPECT_FALSE(coopmat_context(false)->coopmat_enabled()) << "ContextOptions::coopmat = false enabled it";
     const auto ctx = coopmat_context(true);
     if (!ctx->coopmat_enabled()) GTEST_SKIP() << "device '" << ctx->info().name << "' lacks cooperative matrices";
     hv::Ops ops(ctx);
     const std::uint32_t rows = 37, cols = 512;
-    for (const ref::WType t : {ref::WType::Q8_0, ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K,
-                               ref::WType::IQ4_XS, ref::WType::Q3_K}) {
-        const bool kquant = t == ref::WType::Q4_K || t == ref::WType::Q5_K || t == ref::WType::Q6_K;
+    for (const ref::WType t : {ref::WType::F32, ref::WType::Q8_0, ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K,
+                               ref::WType::IQ4_XS, ref::WType::IQ4_NL, ref::WType::Q3_K, ref::WType::IQ3_S}) {
+        const bool cm_type = t != ref::WType::F32 && t != ref::WType::Q8_0;
         for (const std::uint32_t n_vec : {1u, 8u, 9u, 20u}) {
             for (const bool allow : {true, false}) {
                 const std::string what = std::string(tname(t)) + " n_vec " + std::to_string(n_vec) + (allow ? " allow_gemm" : " exact");
@@ -1339,7 +1347,7 @@ TEST(VkHead, CoopmatOnlyReplacesKQuantGemvsOverEightVectors) {
                 s.submit_and_wait();
                 const auto a = download<float>(yb, std::size_t{n_vec} * rows);
                 const auto b = download<float>(y1, std::size_t{n_vec} * rows);
-                if (kquant && n_vec > 8 && allow) {
+                if (cm_type && n_vec > 8 && allow) {
                     EXPECT_FALSE(bitwise(a, b)) << what << ": bitwise the per-vector matvec, so the GEMM did not run";
                 } else {
                     EXPECT_TRUE(bitwise(a, b)) << what << ": not bitwise the per-vector matvec, so the GEMM (or "
