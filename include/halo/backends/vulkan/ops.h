@@ -514,6 +514,9 @@ struct LmHeadArgs {
     /// empty; a slot at/past ids_scatter's element count is dropped (the shader cannot fault).
     BufferView ids_slots{};
     BufferView ids_scatter{};
+    /// Optional, with `ids` (argmax_ids{,_scatter}_map): rows uint32 token ids, one per head row; ids and
+    /// ids_scatter carry id_map[row] (a row past the map writes 0); the result triple keeps the row.
+    BufferView id_map{};
 };
 
 /// [TOP_K] (cpu::top_k, per vector): the k largest logits, value descending, ties by lower

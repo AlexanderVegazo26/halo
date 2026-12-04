@@ -15,9 +15,11 @@
 #include "halo/models/qwen35.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -122,6 +124,18 @@ struct MtpW {
     std::uint64_t bytes = 0;  // block + eh_proj + norms (not embedding / head)
 };
 
+/// next.md step 2 (FR-Spec): the MTP head's rows of chosen token ids (Qwen35Options::mtp_draft_ids),
+/// gathered at load into a table of their own. Draft row r is token ids[r]; `map_buf` holds the same ids
+/// for the device (LmHeadArgs::id_map), so a draft chain's device-side ids are token ids too.
+struct DraftHead {
+    std::vector<std::int32_t> ids;
+    std::vector<std::byte> rows;      // the gathered row bytes (imported read-only: must outlive buf)
+    std::vector<std::uint32_t> map;   // ids as uint32 (imported read-only: must outlive map_buf)
+    DType type{};
+    std::shared_ptr<Buffer> buf, map_buf;
+    std::uint64_t bytes = 0;          // rows.size(): what one draft head pass reads
+};
+
 /// Rows of one sequence inside the concatenated batch.
 struct SeqRows {
     std::size_t r0 = 0;
@@ -173,6 +187,8 @@ struct Qwen35::Impl {
     /// Rows of the MTP head scored per draft (HALO_MTP_DRAFT_VOCAB; 0 = full vocab, default; try 32768 -- a first-N-ids
     /// prefix is a stand-in for a token-frequency list and is unmeasured).
     std::size_t draft_vocab = 0;
+    /// The gathered draft head (Qwen35Options::mtp_draft_ids / HALO_MTP_DRAFT_IDS); replaces draft_vocab.
+    std::optional<DraftHead> draft_head;
 
     // ---- stream reuse (HALO_STREAM_REUSE=1; default off) -----------------------------------------
     // A backend Stream owns a command pool, fence and descriptor pools; creating one per forward is
@@ -869,25 +885,32 @@ bool fuse_norm = false;
     /// `vocab_rows` < n_vocab scores only the first `vocab_rows` token rows of the head (a
     /// contiguous prefix of the row-major matrix, so no copy): the FR-Spec-style reduced
     /// draft head. Only valid when no request wants full logits.
+    ///
+    /// `draft` (no request may want full logits): score the gathered draft head instead and report its
+    /// winning rows as their token ids.
     void head(Step& st, const Table& head_w, std::uint64_t bytes, TensorRef h, std::span<const HeadReq> reqs,
-              std::size_t vocab_rows = 0) const {
+              std::size_t vocab_rows = 0, const DraftHead* draft = nullptr) const {
         if (reqs.empty()) return;
         if (vocab_rows == 0 || vocab_rows > n_vocab) vocab_rows = n_vocab;
+        if (draft != nullptr) vocab_rows = draft->ids.size();
         const std::size_t n = reqs.size();
         const TensorRef xs = st.alloc(n * E);
         for (std::size_t i = 0; i < n; ++i) {
             be->copy(*st.s, backend::CopyArgs{rows_at(h, reqs[i].row, E), rows_at(xs, i, E), E * kF32, {}});
         }
         const bool any_full = std::any_of(reqs.begin(), reqs.end(), [](const HeadReq& r) { return r.full; });
+        HALO_CHECK(draft == nullptr || !any_full, ErrorCode::Api, "qwen35: full logits from the gathered draft head");
         const TensorRef logits = any_full ? st.alloc(n * n_vocab) : TensorRef{};
         st.arena.push_back(be->allocate(n * backend::kArgmaxResultBytes, backend::Tier::Host));
         const TensorRef res = TensorRef::of(*st.arena.back());
-        const WeightRef& w = head_w.ref;
-        backend::GemvArgs hg{w.type(), TensorRef::of(*head_w.buf), xs, logits, u32(vocab_rows), u32(E), u32(n), {}};
+        const DType wtype = draft != nullptr ? draft->type : head_w.ref.type();
+        const Buffer& wbuf = draft != nullptr ? *draft->buf : *head_w.buf;
+        backend::GemvArgs hg{wtype, TensorRef::of(wbuf), xs, logits, u32(vocab_rows), u32(E), u32(n), {}};
         hg.allow_gemm = st.allow_gemm;
+        // A draft head holds only valid ids (checked at load): no clamp.
         be->lm_head(*st.s, backend::LmHeadArgs{hg,
                                                res,
-                                               u32(std::min<std::size_t>(valid_vocab, vocab_rows)),
+                                               u32(draft != nullptr ? 0 : std::min<std::size_t>(valid_vocab, vocab_rows)),
                                                {},
                                                {}});
         std::vector<std::byte> words(n * backend::kArgmaxResultBytes);
@@ -903,8 +926,12 @@ bool fuse_norm = false;
         }
         st.sync();
         const std::vector<backend::ArgmaxResult> best = backend::decode_argmax(words);
-        for (std::size_t i = 0; i < n; ++i) reqs[i].out->argmax[reqs[i].slot] = cpu::TopKEntry{best[i].index, best[i].value};
-        st.cost.weight_bytes += vocab_rows == n_vocab ? bytes : bytes / n_vocab * vocab_rows;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::int32_t row = best[i].index;
+            const std::int32_t id = (draft != nullptr && row >= 0) ? draft->ids[static_cast<std::size_t>(row)] : row;
+            reqs[i].out->argmax[reqs[i].slot] = cpu::TopKEntry{id, best[i].value};
+        }
+        st.cost.weight_bytes += draft != nullptr ? draft->bytes : vocab_rows == n_vocab ? bytes : bytes / n_vocab * vocab_rows;
         st.cost.activation_bytes += cpu::traffic_matmul(n, E, vocab_rows, 0).total();
     }
 
@@ -917,6 +944,62 @@ bool fuse_norm = false;
         s.table = st.import_ro(std::as_bytes(s.kv->blocks()));
     }
 };
+
+namespace {
+
+/// HALO_MTP_DRAFT_IDS: a text file of whitespace-separated token ids (most frequent first).
+std::vector<std::int32_t> read_draft_ids(const char* path) {
+    std::ifstream in(path);
+    HALO_CHECK(in.good(), ErrorCode::Model, "qwen35: HALO_MTP_DRAFT_IDS: cannot open {}", path);
+    std::vector<std::int32_t> ids;
+    std::string tok;
+    while (in >> tok) {
+        char* end = nullptr;
+        errno = 0;
+        const long long v = std::strtoll(tok.c_str(), &end, 10);
+        HALO_CHECK(end != tok.c_str() && *end == '\0' && errno == 0 && v >= 0 && v <= std::numeric_limits<std::int32_t>::max(),
+                   ErrorCode::Model, "qwen35: HALO_MTP_DRAFT_IDS: {} holds '{}', not a token id", path, tok);
+        ids.push_back(static_cast<std::int32_t>(v));
+    }
+    HALO_CHECK(!in.bad() && in.eof(), ErrorCode::Model, "qwen35: HALO_MTP_DRAFT_IDS: reading {} failed after {} ids", path,
+               ids.size());
+    HALO_CHECK(!ids.empty(), ErrorCode::Model, "qwen35: HALO_MTP_DRAFT_IDS: {} holds no token ids", path);
+    return ids;
+}
+
+/// next.md step 2 (FR-Spec): copy the MTP head's rows of `ids` (row-major, one stored row per token) into a
+/// draft head of their own, in list order. Every id must be below the valid vocabulary and appear once.
+DraftHead gather_draft_head(const Qwen35::Impl& I, const WeightRef& head, std::vector<std::int32_t> ids) {
+    const std::size_t limit = I.valid_vocab > 0 ? std::min(I.valid_vocab, I.n_vocab) : I.n_vocab;
+    std::vector<char> seen(limit, 0);
+    for (std::size_t r = 0; r < ids.size(); ++r) {
+        const std::int32_t id = ids[r];
+        HALO_CHECK(id >= 0 && static_cast<std::size_t>(id) < limit, ErrorCode::Model,
+                   "qwen35: MTP draft id {} (entry {}) is outside the {}-token vocabulary", id, r, limit);
+        HALO_CHECK(seen[static_cast<std::size_t>(id)] == 0, ErrorCode::Model, "qwen35: MTP draft id {} is listed twice (entry {})",
+                   id, r);
+        seen[static_cast<std::size_t>(id)] = 1;
+    }
+    const std::span<const std::byte> src = head.data();
+    HALO_CHECK(src.size() % I.n_vocab == 0, ErrorCode::Model, "qwen35: MTP head of {} bytes has no whole rows of {} tokens",
+               src.size(), I.n_vocab);
+    const std::size_t rb = src.size() / I.n_vocab;
+    DraftHead d;
+    d.type = head.type();
+    d.rows.resize(ids.size() * rb);
+    d.map.resize(ids.size());
+    for (std::size_t r = 0; r < ids.size(); ++r) {
+        std::memcpy(d.rows.data() + r * rb, src.data() + static_cast<std::size_t>(ids[r]) * rb, rb);
+        d.map[r] = static_cast<std::uint32_t>(ids[r]);
+    }
+    d.bytes = d.rows.size();
+    d.ids = std::move(ids);
+    d.buf = I.be->import_host_readonly(d.rows);
+    d.map_buf = I.be->import_host_readonly(std::as_bytes(std::span(d.map)));
+    return d;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------
 
@@ -1030,6 +1113,19 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
             I.draft_vocab = std::strtoull(e, nullptr, 10);
         }
         if (I.draft_vocab > I.n_vocab) I.draft_vocab = 0;  // >= the head = the full head
+        std::vector<std::int32_t> draft_ids;
+        if (options.mtp_draft_ids) {
+            draft_ids = *options.mtp_draft_ids;
+        } else if (const char* e = std::getenv("HALO_MTP_DRAFT_IDS");
+                   !options.mtp_draft_vocab && e != nullptr && *e != '\0') {
+            // An explicit mtp_draft_vocab (e.g. 0 = the full head) settles the draft head: the env list
+            // applies only when neither option is set.
+            draft_ids = read_draft_ids(e);
+        }
+        if (!draft_ids.empty()) {
+            I.draft_head = gather_draft_head(I, t.lm_head.ref, std::move(draft_ids));
+            I.draft_vocab = 0;  // the list replaces the prefix
+        }
         I.mtp = std::move(t);
         I.note_forms(I.mtp->block);
     }
@@ -1050,7 +1146,12 @@ FusedProjections Qwen35::fused_projections() const noexcept {
 std::size_t Qwen35::repacked_mats() const noexcept { return impl_->n_repacked; }
 std::size_t Qwen35::mtp_draft_vocab() const noexcept {
     if (!impl_->mtp) return 0;
+    if (impl_->draft_head) return impl_->draft_head->ids.size();
     return impl_->draft_vocab == 0 ? impl_->n_vocab : impl_->draft_vocab;
+}
+std::span<const std::int32_t> Qwen35::mtp_draft_ids() const noexcept {
+    if (!impl_->draft_head) return {};
+    return impl_->draft_head->ids;
 }
 std::size_t Qwen35::n_vocab() const noexcept { return impl_->n_vocab; }
 std::size_t Qwen35::n_embd() const noexcept { return impl_->E; }
@@ -1059,7 +1160,14 @@ backend::Backend& Qwen35::backend() const noexcept { return *impl_->be; }
 std::uint64_t Qwen35::trunk_weight_bytes() const noexcept { return impl_->trunk_bytes; }
 std::uint64_t Qwen35::lm_head_bytes() const noexcept { return impl_->head_bytes; }
 std::uint64_t Qwen35::mtp_block_bytes() const noexcept { return impl_->mtp ? impl_->mtp->bytes : 0; }
-std::uint64_t Qwen35::mtp_head_bytes() const noexcept { return impl_->mtp ? impl_->mtp->lm_head.ref.n_bytes() : 0; }
+std::uint64_t Qwen35::mtp_head_bytes() const noexcept {
+    if (!impl_->mtp) return 0;
+    if (impl_->draft_head) return impl_->draft_head->bytes;  // a draft reads only the gathered rows
+    const std::uint64_t full = impl_->mtp->lm_head.ref.n_bytes();
+    const std::size_t rows = impl_->draft_vocab;  // 0 = the full head
+    return rows == 0 ? full : full / impl_->n_vocab * rows;
+}
+std::uint64_t Qwen35::mtp_draft_head_bytes() const noexcept { return impl_->draft_head ? impl_->draft_head->bytes : 0; }
 std::uint64_t Qwen35::embedding_row_bytes() const noexcept {
     return tensor::row_bytes(impl_->embd.ref.type(), static_cast<std::int64_t>(impl_->E));
 }
@@ -1509,7 +1617,12 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
 
     // Head over one row per participant: no host round trip. Winning ids stay on the device (`want_ids`)
     // for the next depth's GET_ROWS; the result words are downloaded at the single sync.
-    const std::size_t vocab_rows = (I.draft_vocab == 0 || I.draft_vocab > I.n_vocab) ? I.n_vocab : I.draft_vocab;
+    // A gathered draft head (HALO_MTP_DRAFT_IDS) maps its winning rows to token ids on the device (id_map)
+    // for the next depth's GET_ROWS and the verify, and on the host in decode_chain.
+    const DraftHead* dh = I.draft_head ? &*I.draft_head : nullptr;
+    const std::size_t vocab_rows = dh != nullptr ? dh->ids.size()
+                                   : (I.draft_vocab == 0 || I.draft_vocab > I.n_vocab) ? I.n_vocab
+                                                                                        : I.draft_vocab;
     const auto head_rows = [&](ChainDepth& D, bool want_ids) {
         const std::size_t n = D.at.size();
         const TensorRef xs = st.alloc(n * E);
@@ -1532,19 +1645,21 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
             }
             ids_used += n;
         }
-        I.be->lm_head(*st.s, backend::LmHeadArgs{backend::GemvArgs{M.lm_head.ref.type(), TensorRef::of(*M.lm_head.buf), xs,
+        I.be->lm_head(*st.s, backend::LmHeadArgs{backend::GemvArgs{dh != nullptr ? dh->type : M.lm_head.ref.type(),
+                                                                   TensorRef::of(dh != nullptr ? *dh->buf : *M.lm_head.buf), xs,
                                                                    TensorRef{}, u32(vocab_rows), u32(E), u32(n), {}},
                                                  res,
-                                                 u32(std::min<std::size_t>(I.valid_vocab, vocab_rows)),
+                                                 u32(dh != nullptr ? 0 : std::min<std::size_t>(I.valid_vocab, vocab_rows)),
                                                  {},
                                                  {},
                                                  D.ids,
                                                  slots,
-                                                 slots.empty() ? TensorRef{} : rc.seq_ids});
+                                                 slots.empty() ? TensorRef{} : rc.seq_ids,
+                                                 (dh != nullptr && want_ids) ? TensorRef::of(*dh->map_buf) : TensorRef{}});
         D.words.resize(n * backend::kArgmaxResultBytes);
         I.be->download(*st.s, res, std::span(D.words));
         const std::uint64_t bytes = M.lm_head.ref.n_bytes();
-        cost.weight_bytes += vocab_rows == I.n_vocab ? bytes : bytes / I.n_vocab * vocab_rows;
+        cost.weight_bytes += dh != nullptr ? dh->bytes : vocab_rows == I.n_vocab ? bytes : bytes / I.n_vocab * vocab_rows;
         cost.activation_bytes += cpu::traffic_matmul(n, E, vocab_rows, 0).total();
     };
 
@@ -1640,7 +1755,8 @@ TensorRef chain_draft_id(const ChainRec& rc, std::size_t si, std::size_t d) {
 /// After the chain's sync: every depth's winners into out.seqs[i].argmax, in depth order. A poisoned
 /// (NaN) winner and every deeper draft of that sequence (fed id 0 on the device, not a continuation of
 /// anything) are reported with index -1, never as an error: the chain already ran every depth.
-void decode_chain(const ChainRec& rc, StepResult& out) {
+/// A gathered draft head's rows map back to token ids here (`dh`).
+void decode_chain(const ChainRec& rc, StepResult& out, const DraftHead* dh) {
     std::vector<char> poisoned(out.seqs.size(), 0);
     for (std::size_t d = 1; d <= rc.max_k; ++d) {
         const ChainDepth& D = rc.depths[d - 1];
@@ -1648,7 +1764,10 @@ void decode_chain(const ChainRec& rc, StepResult& out) {
         for (std::size_t i = 0; i < D.at.size(); ++i) {
             const std::size_t si = D.at[i];
             poisoned[si] = static_cast<char>(poisoned[si] != 0 || best[i].index < 0);
-            out.seqs[si].argmax.push_back(cpu::TopKEntry{poisoned[si] != 0 ? -1 : best[i].index, best[i].value});
+            const std::int32_t id = poisoned[si] != 0 ? -1
+                                    : dh != nullptr   ? dh->ids[static_cast<std::size_t>(best[i].index)]
+                                                      : best[i].index;
+            out.seqs[si].argmax.push_back(cpu::TopKEntry{id, best[i].value});
         }
     }
 }
@@ -1769,7 +1888,9 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     // Drafts only need a good guess (the trunk head verifies every token), so score a
     // token-row prefix of the MTP head (HALO_MTP_DRAFT_VOCAB) unless a request wants full logits.
     const bool any_full = std::any_of(reqs.begin(), reqs.end(), [](const Impl::HeadReq& r) { return r.full; });
-    I.head(st, M.lm_head, M.lm_head.ref.n_bytes(), hbuf, reqs, any_full ? 0 : I.draft_vocab);
+    // A gathered draft head (HALO_MTP_DRAFT_IDS) replaces the prefix.
+    I.head(st, M.lm_head, M.lm_head.ref.n_bytes(), hbuf, reqs, any_full ? 0 : I.draft_vocab,
+           any_full || !I.draft_head ? nullptr : &*I.draft_head);
     st.sync();
     for (const MtpStep& s : steps) s.kv->commit(s.tokens.size());
 }
@@ -1786,7 +1907,7 @@ void Qwen35::mtp_draft_chain(std::span<const MtpStep> steps, std::span<const std
         record_chain(I, st, steps, k, rc, false);
         // ---- the one submit / fence of the chain, then decode every depth's winners ----------------
         st.sync();
-        decode_chain(rc, out);
+        decode_chain(rc, out, I.draft_head ? &*I.draft_head : nullptr);
     } catch (...) {
         for (std::size_t si = 0; si < steps.size(); ++si) steps[si].kv->truncate(rc.len0[si]);
         throw;
@@ -1848,7 +1969,7 @@ void Qwen35::mtp_draft_chain_verify(std::span<const MtpStep> mtp, std::span<cons
         // ---- the one submit / fence of the tick: chain + verify ------------------------------
         st.sync();
         verify_out.cost = total;
-        if (!mtp.empty()) decode_chain(rc, draft_out);
+        if (!mtp.empty()) decode_chain(rc, draft_out, I.draft_head ? &*I.draft_head : nullptr);
         commit_forward(verify);
     } catch (...) {
         for (std::size_t si = 0; si < mtp.size(); ++si) mtp[si].kv->truncate(rc.len0[si]);

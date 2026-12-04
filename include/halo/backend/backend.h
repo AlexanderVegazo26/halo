@@ -467,6 +467,12 @@ struct LmHeadArgs {
     /// caller bug: the CPU backend throws Error(Api) when the op runs, Vulkan drops that write.
     TensorRef ids_slots{};
     TensorRef ids_scatter{};
+    /// Optional, with `ids` (Limits::lm_head_ids): gemv.rows uint32 token ids, one per head row (next.md
+    /// step 2, a draft head gathered from chosen rows of the full head). `ids` and `ids_scatter` then carry
+    /// id_map[row] instead of the winning row; the result triple keeps the row (the host maps it). A poisoned
+    /// vector still writes id 0. Read when the op runs. Caller precondition: every entry is a valid row of
+    /// whatever consumes the ids (e.g. below the embedding's row count); the backends do not check them.
+    TensorRef id_map{};
 };
 
 /// ARGMAX (cpu::argmax per vector): logits n_vec rows of [n]; result as LmHeadArgs.

@@ -33,15 +33,19 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 #include "backend/vulkan_adapter.h"
 #include "chain_verify_case.h"
@@ -926,6 +930,235 @@ TEST_F(VulkanSpec, ReducedDraftVocabKeepsGreedyAndChainEqualsHostPath) {
     }
     EXPECT_GT(changed, 0u) << "the full head never drafted outside the first " << N << " rows: the prefix restriction went untested";
     std::printf("[draft vocab %zu of %zu] full-head drafts outside the prefix: %zu\n", N, V, changed);
+}
+
+// ---- next.md step 2 (FR-Spec): a draft head gathered from listed token ids (Qwen35Options::mtp_draft_ids) ----
+
+namespace {
+
+hm::Qwen35Options draft_ids_options(std::vector<std::int32_t> ids, std::size_t valid_vocab = 0) {
+    return hm::Qwen35Options{
+        .valid_vocab = valid_vocab, .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .mtp_draft_ids = std::move(ids)};
+}
+
+/// A stand-in frequency list: n distinct ids spread over the whole vocabulary in a seeded, unsorted order
+/// (so it is neither a prefix nor ascending), always holding V - 1 and 0.
+std::vector<std::int32_t> scattered_ids(std::size_t V, std::size_t n) {
+    std::vector<std::int32_t> all(V);
+    for (std::size_t i = 0; i < V; ++i) all[i] = static_cast<std::int32_t>(i);
+    std::mt19937 rng(20261204);
+    std::shuffle(all.begin(), all.end(), rng);
+    std::vector<std::int32_t> ids{static_cast<std::int32_t>(V - 1)};
+    for (const std::int32_t t : all) {
+        if (ids.size() + 1 >= n) break;
+        if (t != 0 && t != static_cast<std::int32_t>(V - 1)) ids.push_back(t);
+    }
+    ids.push_back(0);
+    return ids;
+}
+
+/// The id of `ids` with the largest logit in `row`; ties go to the earlier listed id (the head's row order).
+std::int32_t listed_argmax(std::span<const float> row, std::span<const std::int32_t> ids) {
+    std::int32_t best = ids[0];
+    for (const std::int32_t t : ids)
+        if (row[static_cast<std::size_t>(t)] > row[static_cast<std::size_t>(best)]) best = t;
+    return best;
+}
+
+}  // namespace
+
+// One MTP step over prompt p1's teacher-forced rows: with a gathered draft head, an Argmax row's winner is
+// the listed id with the largest full-head logit (same value bit for bit: the gathered rows are the full
+// head's bytes), a Full step still scores the whole head, and bad lists are refused at load.
+TEST_F(VulkanSpec, GatheredDraftIdsArgmaxIsTheFullHeadsArgmaxOverTheList) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel full(ctx, *nm_, draft_vocab_options(0));
+    ASSERT_TRUE(full.model->has_mtp()) << "tiny-f32.gguf has no MTP head";
+    const std::size_t V = full.model->n_vocab();
+    const std::size_t E = full.model->n_embd();
+    EXPECT_TRUE(full.model->mtp_draft_ids().empty()) << "no list given, yet the model reports draft ids";
+
+    const Toks pr = prompt("p1");
+    ASSERT_GE(pr.size(), 3u);
+    std::vector<float> hidden;
+    {
+        auto s = full.seq();
+        const std::vector<std::size_t> last{pr.size() - 1};
+        hm::SeqStep st;
+        st.tokens = pr;
+        st.kv = &s->kv;
+        st.gdn = &s->gdn;
+        st.logit_rows = last;
+        st.want_hidden = true;
+        hm::StepResult r;
+        full.model->forward(std::span(&st, 1), r);
+        hidden = r.seqs.at(0).hidden;
+        ASSERT_EQ(hidden.size(), pr.size() * E);
+    }
+    const std::size_t n = pr.size() - 1;
+    const Toks toks(pr.begin() + 1, pr.end());
+    const std::span<const float> h(hidden.data(), n * E);
+    std::vector<std::size_t> rows(n);
+    for (std::size_t i = 0; i < n; ++i) rows[i] = i;
+    const auto mtp = [&](const VkModel& m, hm::LogitsMode mode) {
+        auto s = m.seq();
+        hm::MtpStep st{.tokens = toks, .hidden = h, .kv = &*s->mtp_kv, .first_position = 1, .logit_rows = rows, .logits = mode};
+        hm::StepResult r;
+        m.model->mtp_forward(std::span(&st, 1), r);
+        return r.seqs.at(0);
+    };
+    const hm::SeqOutput ref = mtp(full, hm::LogitsMode::Full);
+    ASSERT_EQ(ref.logits.size(), n * V);
+
+    std::vector<std::vector<std::int32_t>> lists{scattered_ids(V, V / 8), scattered_ids(V, 7), {static_cast<std::int32_t>(V / 2)}};
+    // A list holding every row's full-head winner, last: the gathered head must find it wherever it is listed.
+    std::vector<std::int32_t> winners = scattered_ids(V, 5);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto row = std::span<const float>(ref.logits.data() + i * V, V);
+        const auto t = static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+        if (std::find(winners.begin(), winners.end(), t) == winners.end()) winners.push_back(t);
+    }
+    lists.push_back(winners);
+    for (std::size_t li = 0; li < lists.size(); ++li) {
+        const std::vector<std::int32_t>& ids = lists[li];
+        const bool holds_winners = li + 1 == lists.size();
+        SCOPED_TRACE("list of " + std::to_string(ids.size()) + " ids, first " + std::to_string(ids[0]));
+        const VkModel g(ctx, *nm_, draft_ids_options(ids));
+        ASSERT_EQ(g.model->mtp_draft_vocab(), ids.size()) << "mtp_draft_vocab must report the list's length";
+        const std::span<const std::int32_t> got_ids = g.model->mtp_draft_ids();
+        ASSERT_TRUE(std::equal(got_ids.begin(), got_ids.end(), ids.begin(), ids.end())) << "mtp_draft_ids must be the list, in order";
+        const hm::SeqOutput got = mtp(g, hm::LogitsMode::Argmax);
+        ASSERT_EQ(got.argmax.size(), n);
+        std::size_t moved = 0;  // rows whose full-head winner is not listed
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::span<const float> row(ref.logits.data() + i * V, V);
+            const std::int32_t want = listed_argmax(row, ids);
+            EXPECT_EQ(got.argmax[i].index, want) << "row " << i << " (token " << toks[i] << "): gathered-head draft " << got.argmax[i].index
+                                                 << " != the listed id with the largest full-head logit " << want;
+            if (got.argmax[i].index == want) {
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(got.argmax[i].value), std::bit_cast<std::uint32_t>(row[static_cast<std::size_t>(want)]))
+                    << "row " << i << ": winning logit differs from the full head's logit of " << want;
+            }
+            const auto top = static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+            if (std::find(ids.begin(), ids.end(), top) == ids.end()) ++moved;
+        }
+        if (holds_winners) {
+            EXPECT_EQ(moved, 0u) << "the winners list must hold every row's full-head winner";
+        } else {
+            EXPECT_GT(moved, 0u) << "every row's full-head winner is listed: the restriction is untested";
+        }
+        const hm::SeqOutput all = mtp(g, hm::LogitsMode::Full);
+        EXPECT_TRUE(all.logits == ref.logits) << "a Full step on the gathered-head model must score every token row";
+    }
+    // Bad lists are refused at load, naming the id.
+    const auto V32 = static_cast<std::int32_t>(V);
+    EXPECT_THROW(VkModel(ctx, *nm_, draft_ids_options({3, 9, 3})), halo::Error) << "a listed-twice id must be refused";
+    EXPECT_THROW(VkModel(ctx, *nm_, draft_ids_options({1, V32})), halo::Error) << "id n_vocab must be refused";
+    EXPECT_THROW(VkModel(ctx, *nm_, draft_ids_options({-1})), halo::Error) << "a negative id must be refused";
+    EXPECT_THROW(VkModel(ctx, *nm_, draft_ids_options({1, V32 / 2}, V / 2)), halo::Error) << "an id at valid_vocab must be refused";
+    EXPECT_EQ(VkModel(ctx, *nm_, draft_ids_options({})).model->mtp_draft_vocab(), V) << "an empty list = no list (the full head)";
+}
+
+// HALO_MTP_DRAFT_IDS (used when Qwen35Options::mtp_draft_ids is nullopt): a file of whitespace-separated ids, in
+// order; a malformed or empty file is refused at load.
+TEST_F(VulkanSpec, GatheredDraftIdsLoadFromTheEnvFile) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    for (const char* var : {"HALO_MTP_DRAFT_IDS", "HALO_MTP_DRAFT_VOCAB"})
+        if (std::getenv(var) != nullptr) GTEST_SKIP() << var << " is set by the caller";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("halo-draft-ids-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            ::unsetenv("HALO_MTP_DRAFT_IDS");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+    const auto write = [&](const char* name, const char* text) {
+        const std::filesystem::path f = dir / name;
+        std::FILE* fp = std::fopen(f.c_str(), "w");
+        EXPECT_NE(fp, nullptr) << "cannot write " << f;
+        if (fp != nullptr) {
+            std::fputs(text, fp);
+            std::fclose(fp);
+        }
+        return f.string();
+    };
+    // Neither mtp_draft_ids nor mtp_draft_vocab set: the env decides.
+    const hm::Qwen35Options from_env{.reuse_streams = false, .fuse_gemv = ""};
+    ASSERT_FALSE(from_env.mtp_draft_ids.has_value() || from_env.mtp_draft_vocab.has_value());
+    ::setenv("HALO_MTP_DRAFT_IDS", write("ok.txt", "  5\n2\t9 \n").c_str(), 1);
+    const VkModel g(ctx, *nm_, from_env);
+    const std::span<const std::int32_t> ids = g.model->mtp_draft_ids();
+    EXPECT_EQ(std::vector<std::int32_t>(ids.begin(), ids.end()), (std::vector<std::int32_t>{5, 2, 9}))
+        << "the env file's ids, in file order";
+    for (const auto& [name, text] : {std::pair{"word.txt", "5 x 9"}, std::pair{"empty.txt", " \n"}, std::pair{"neg.txt", "4 -2"}}) {
+        ::setenv("HALO_MTP_DRAFT_IDS", write(name, text).c_str(), 1);
+        EXPECT_THROW(VkModel(ctx, *nm_, from_env), halo::Error) << name << " ('" << text << "') must be refused";
+    }
+    // An explicit mtp_draft_vocab (here 0, the full head) settles the head: the env list is ignored.
+    ::setenv("HALO_MTP_DRAFT_IDS", write("ok2.txt", "5 2 9").c_str(), 1);
+    const VkModel pinned(ctx, *nm_, draft_vocab_options(0));
+    EXPECT_TRUE(pinned.model->mtp_draft_ids().empty()) << "mtp_draft_vocab = 0 must override HALO_MTP_DRAFT_IDS";
+    EXPECT_EQ(pinned.model->mtp_draft_vocab(), pinned.model->n_vocab());
+    EXPECT_EQ(g.model->mtp_head_bytes(), g.model->mtp_draft_head_bytes()) << "a draft reads only the gathered rows";
+    EXPECT_EQ(g.model->mtp_draft_head_bytes(), pinned.model->mtp_head_bytes() / pinned.model->n_vocab() * 3)
+        << "3 gathered rows of the full head's row size";
+    EXPECT_EQ(pinned.model->mtp_draft_head_bytes(), 0u);
+    ::setenv("HALO_MTP_DRAFT_IDS", (dir / "missing.txt").c_str(), 1);
+    EXPECT_THROW(VkModel(ctx, *nm_, from_env), halo::Error) << "a missing file must be refused";
+}
+
+// Speculative decoding with a gathered draft head: every draft is a listed id; the chained drafts, whose
+// device-side ids go through LmHeadArgs::id_map into the next depth's embedding and the fused verify, equal
+// the per-depth path's (host-mapped ids); greedy output and state equal plain decoding.
+TEST_F(VulkanSpec, GatheredDraftIdsKeepGreedyAndChainEqualsHostPath) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel full(ctx, *nm_, draft_vocab_options(0));
+    const std::size_t V = full.model->n_vocab();
+    const std::vector<std::int32_t> ids = scattered_ids(V, std::max<std::size_t>(2, V / 8));
+    const VkModel g(ctx, *nm_, draft_ids_options(ids));
+    ASSERT_EQ(g.model->mtp_draft_vocab(), ids.size());
+    std::size_t moved = 0;  // drafts of the full head that the list cannot produce
+    const auto listed = [&](std::int32_t t) { return std::find(ids.begin(), ids.end(), t) != ids.end(); };
+    for (const char* p : {"p0", "p1", "p2"}) {
+        SCOPED_TRACE(p);
+        const Toks pr = prompt(p);
+        auto off = full.spec(GateMode::Off, false, false);
+        auto so = full.seq();
+        const SpecRun plain = generate(off, *so, pr, k_tokens, 0);
+        ASSERT_EQ(plain.tokens.size(), k_tokens);
+        for (std::size_t k = 1; k <= 3; ++k) {
+            SCOPED_TRACE("k=" + std::to_string(k));
+            auto fh = full.spec(GateMode::Always, false, false);
+            auto sf = full.seq();
+            for (const Toks& d : generate(fh, *sf, pr, k_tokens, k).drafts)
+                moved += static_cast<std::size_t>(std::count_if(d.begin(), d.end(), [&](std::int32_t t) { return !listed(t); }));
+            auto host = g.spec(GateMode::Always, false, false);
+            auto sh = g.seq();
+            const SpecRun ref = generate(host, *sh, pr, k_tokens, k);
+            EXPECT_EQ(ref.tokens, plain.tokens) << "gathered-head MTP greedy " << str(ref.tokens) << " != plain " << str(plain.tokens);
+            EXPECT_GT(host.metrics().drafted, 0u) << "MTP drafting never ran";
+            for (std::size_t t = 0; t < ref.drafts.size(); ++t)
+                for (const std::int32_t d : ref.drafts[t]) EXPECT_TRUE(listed(d)) << "tick " << t << " drafted " << d << ", which is not listed";
+            expect_same_state(host, *sh, off, *so, "gathered head host path vs plain");
+            for (const Flags& f : k_variants) {
+                SCOPED_TRACE(f.name);
+                auto sp = g.spec(GateMode::Always, f.device_hidden, f.chain);
+                auto s = g.seq();
+                const SpecRun got = generate(sp, *s, pr, k_tokens, k);
+                EXPECT_EQ(got.tokens, plain.tokens) << f.name << " greedy " << str(got.tokens) << " != plain " << str(plain.tokens);
+                const auto d = first_draft_diff(got.drafts, ref.drafts);
+                EXPECT_EQ(d, -1) << f.name << ": drafts of tick " << d << " differ from the gathered-head host path: got "
+                                 << (d >= 0 && std::size_t(d) < got.drafts.size() ? str(got.drafts[d]) : "<none>") << ", host "
+                                 << (d >= 0 && std::size_t(d) < ref.drafts.size() ? str(ref.drafts[d]) : "<none>");
+                expect_same_state(sp, *s, off, *so, std::string("gathered head ") + f.name + " vs plain");
+            }
+        }
+    }
+    EXPECT_GT(moved, 0u) << "the full head never drafted an unlisted id: the gathered head went untested";
+    std::printf("[draft ids %zu of %zu] full-head drafts not listed: %zu\n", ids.size(), V, moved);
 }
 
 // ---- next.md step 8: repacked weights (Qwen35Options::repack, HALO_REPACK) through the model -------

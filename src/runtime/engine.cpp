@@ -155,7 +155,7 @@ memory::ModelShape model_shape(const model::NormalizedModel& m, const models::Qw
     w.norms += nb(m.output_norm());
     w.embeddings = nb(m.token_embd());
     w.lm_head = m.lm_head_tied() ? 0 : nb(m.output());
-    w.mtp = q.mtp_block_bytes();
+    w.mtp = q.mtp_block_bytes() + q.mtp_draft_head_bytes();  // + the gathered draft head (next.md step 2), if any
     s.n_attn_layers = hp.n_attn_layers;
     s.n_head = hp.n_head;
     s.n_head_kv = hp.n_head_kv;

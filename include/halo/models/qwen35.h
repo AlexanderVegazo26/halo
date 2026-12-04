@@ -215,6 +215,14 @@ struct Qwen35Options {
     /// cannot change). 0, or N >= n_vocab, = the full head. A step that asks for Full logits always
     /// gets the full head. nullopt = the HALO_MTP_DRAFT_VOCAB env var (default 0).
     std::optional<std::size_t> mtp_draft_vocab = std::nullopt;
+    /// next.md step 2 (FR-Spec): MTP drafts score only these token ids' rows, gathered from the MTP head at
+    /// load into a draft head of their own, in this order (put the most frequent first: ties go to the
+    /// earlier id). The trunk head still verifies every draft, so greedy output cannot change. Every id must
+    /// be below the valid vocabulary and appear once (Error(Model) otherwise). Set, it replaces
+    /// mtp_draft_vocab's prefix; an empty list = no list. A step that asks for Full logits always gets the full
+    /// head. nullopt (and mtp_draft_vocab nullopt too) = the HALO_MTP_DRAFT_IDS env var: the path of a text
+    /// file of whitespace-separated ids (default unset). An explicit mtp_draft_vocab ignores the env list.
+    std::optional<std::vector<std::int32_t>> mtp_draft_ids = std::nullopt;
     /// next.md step 8: upload the Q5_K / Q6_K / IQ4_XS gemv weights in the tensor::gemv_repack plane
     /// layout (Vulkan only; LM-head / embedding tables and fused-projection buffers stay raw).
     /// nullopt = the HALO_REPACK env var (default off).
@@ -256,9 +264,13 @@ public:
     [[nodiscard]] bool reuse_streams() const noexcept;
     /// Fused projection forms present in the loaded layers (all false unless fuse_gemv / HALO_FUSE_GEMV asked).
     [[nodiscard]] FusedProjections fused_projections() const noexcept;
-    /// Token rows an Argmax MTP draft scores (Qwen35Options::mtp_draft_vocab, else
-    /// HALO_MTP_DRAFT_VOCAB, clamped to n_vocab; n_vocab when unset); 0 without an MTP block.
+    /// Token rows an Argmax MTP draft scores: the gathered list's length (mtp_draft_ids / HALO_MTP_DRAFT_IDS; its
+    /// ids may lie anywhere below the valid vocabulary, see mtp_draft_ids()), else the prefix
+    /// (Qwen35Options::mtp_draft_vocab, else HALO_MTP_DRAFT_VOCAB, clamped to n_vocab; n_vocab when unset);
+    /// 0 without an MTP block.
     [[nodiscard]] std::size_t mtp_draft_vocab() const noexcept;
+    /// The ids of the gathered draft head (Qwen35Options::mtp_draft_ids), in its row order; empty = none.
+    [[nodiscard]] std::span<const std::int32_t> mtp_draft_ids() const noexcept;
     /// Weight matrices loaded in the repacked layout (Qwen35Options::repack, else HALO_REPACK); 0 when off,
     /// on a non-Vulkan backend, or when the model has no Q5_K / Q6_K / IQ4_XS gemv weights.
     [[nodiscard]] std::size_t repacked_mats() const noexcept;
@@ -330,7 +342,11 @@ public:
     [[nodiscard]] std::uint64_t trunk_weight_bytes() const noexcept;  ///< all trunk layers + output_norm, no head/embedding
     [[nodiscard]] std::uint64_t lm_head_bytes() const noexcept;
     [[nodiscard]] std::uint64_t mtp_block_bytes() const noexcept;     ///< 0 without MTP
-    [[nodiscard]] std::uint64_t mtp_head_bytes() const noexcept;      ///< LM head the MTP uses (0 without MTP)
+    /// LM-head bytes one MTP draft reads (0 without MTP): the whole head, the HALO_MTP_DRAFT_VOCAB prefix's share,
+    /// or the gathered draft head (mtp_draft_ids). The speculative cost model's per-draft head cost.
+    [[nodiscard]] std::uint64_t mtp_head_bytes() const noexcept;
+    /// Bytes of the gathered draft head (mtp_draft_ids), a separate table beside the full head; 0 = none.
+    [[nodiscard]] std::uint64_t mtp_draft_head_bytes() const noexcept;
     [[nodiscard]] std::uint64_t embedding_row_bytes() const noexcept;
 
     struct Impl;

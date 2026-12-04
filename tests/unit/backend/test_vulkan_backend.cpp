@@ -557,6 +557,71 @@ TEST(VulkanBackend, LmHeadIdsScatterWritesEachIdAtItsSlotLikeCpu) {
     }
 }
 
+// LmHeadArgs::id_map (argmax_ids_map / argmax_ids_scatter_map; next.md step 2, a gathered draft head): ids and
+// the scatter carry id_map[winning row], the result triple keeps the row, a poisoned vector still writes 0.
+TEST(VulkanBackend, LmHeadIdMapWritesTheMappedTokenIdsLikeCpu) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    const std::uint32_t rows = 40, cols = 16, n_vec = 4;
+    auto w = randn(std::size_t{rows} * cols, 37);
+    std::vector<float> x(std::size_t{n_vec} * cols, 0.0f);
+    for (std::uint32_t t = 0; t < n_vec; ++t) {  // winners: rows 3, 10, 17, 24
+        x[std::size_t{t} * cols + t] = 1.0f;
+        w[std::size_t{7 * t + 3} * cols + t] = 50.0f;
+    }
+    x[std::size_t{2} * cols + 5] = std::nanf("");  // vector 2 poisoned
+    std::vector<std::uint32_t> map(rows);
+    for (std::uint32_t r = 0; r < rows; ++r) map[r] = 100000u + 7u * r;  // token ids far past the head's rows
+    const std::vector<std::uint32_t> slots{5, 0, 3, 6};
+    const std::vector<std::int32_t> sentinel(8, -7);
+    for (const bool scatter : {false, true}) {
+        SCOPED_TRACE(scatter ? "argmax_ids_scatter_map" : "argmax_ids_map");
+        const auto run = [&](hb::Backend& be) {
+            Dev d(be);
+            const hb::TensorRef rw = d.put(w), rx = d.put(x), mp = d.import_ro(std::as_bytes(std::span(map)));
+            const hb::TensorRef sl = d.import_ro(std::as_bytes(std::span(slots)));
+            const hb::TensorRef res = d.zeros(n_vec * hb::kArgmaxResultBytes), ids = d.zeros(n_vec * 4), scat = d.put(sentinel);
+            hb::LmHeadArgs a{hb::GemvArgs{halo::DType::F32, rw, rx, {}, rows, cols, n_vec, {}}, res, {}, {}};
+            a.ids = ids;
+            a.id_map = mp;
+            if (scatter) {
+                a.ids_slots = sl;
+                a.ids_scatter = scat;
+            }
+            be.lm_head(*d.s, a);
+            return std::tuple{d.get<std::int32_t>(ids, n_vec), d.get<std::int32_t>(scat, sentinel.size()),
+                              hb::decode_argmax(d.get<std::byte>(res, n_vec * hb::kArgmaxResultBytes))};
+        };
+        const std::vector<std::int32_t> want_ids{100021, 100070, 0, 100168};  // map[3], map[10], poisoned, map[24]
+        const std::vector<std::int32_t> want_scat =
+            scatter ? std::vector<std::int32_t>{100070, -7, -7, 0, -7, 100021, 100168, -7} : sentinel;
+        for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+            const std::string who(hb::to_string(be->kind()));
+            const auto [ids, scat, best] = run(*be);
+            EXPECT_EQ(ids, want_ids) << who << ": ids must be id_map[winning row] (vector 2 is NaN-poisoned -> 0)";
+            EXPECT_EQ(scat, want_scat) << who << ": scatter must carry the mapped ids at slots {5, 0, 3, 6}";
+            ASSERT_EQ(best.size(), n_vec);
+            EXPECT_EQ(best[0].index, 3) << who << ": the result triple keeps the row, not the mapped id";
+            EXPECT_EQ(best[3].index, 24) << who << ": the result triple keeps the row, not the mapped id";
+            EXPECT_EQ(best[2].index, -1) << who << ": vector 2 is poisoned";
+        }
+    }
+    // Argument rules, both backends: id_map only with ids, and it must hold one id per head row.
+    for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+        Dev d(*be);
+        const hb::TensorRef rw = d.put(w), rx = d.put(x), mp = d.import_ro(std::as_bytes(std::span(map)));
+        const hb::TensorRef short_map = d.import_ro(std::as_bytes(std::span(map).first(rows - 1)));
+        const hb::TensorRef res = d.zeros(n_vec * hb::kArgmaxResultBytes), ids = d.zeros(n_vec * 4);
+        hb::LmHeadArgs no_ids{hb::GemvArgs{halo::DType::F32, rw, rx, {}, rows, cols, n_vec, {}}, res, {}, {}};
+        no_ids.id_map = mp;
+        EXPECT_THROW(be->lm_head(*d.s, no_ids), halo::Error) << hb::to_string(be->kind()) << ": id_map without ids";
+        hb::LmHeadArgs short_args = no_ids;
+        short_args.ids = ids;
+        short_args.id_map = short_map;
+        EXPECT_THROW(be->lm_head(*d.s, short_args), halo::Error) << hb::to_string(be->kind()) << ": id_map one row short";
+    }
+}
+
 TEST(VulkanBackend, RopeKvWriteAttentionMatchCpu) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     Pair p = make_pair(ctx);

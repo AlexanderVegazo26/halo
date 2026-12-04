@@ -706,8 +706,22 @@ public:
             // ids_slots is read after ids/result/logits are written: it must not alias them either.
             for (const Operand* o : std::initializer_list<const Operand*>{&y, &res, &ids_out}) r.no_overlap(*o, slots);
         }
+        Operand map{};
+        if (!a.id_map.empty()) {
+            HALO_CHECK(!a.ids.empty(), ErrorCode::Api, "LM_HEAD: id_map only goes with ids");
+            map = r.get(a.id_map, 1, mul_u64(g.rows, 4, r.op(), "id_map"), 4, Access::Read, "id_map");
+            for (const Operand* o : std::initializer_list<const Operand*>{&y, &res, &ids_out, &scat}) r.no_overlap(*o, map);
+        }
         const std::size_t n = g.n_vec, E = g.cols, n_vocab = g.rows;
         if (n == 0) return;
+        // LmHeadArgs::id_map: the token id a device consumer gets for a winning row (poisoned: 0).
+        const auto device_id = [&](std::int32_t row) -> std::int32_t {
+            if (row < 0) return 0;
+            if (map.base == nullptr) return row;
+            std::uint32_t id = 0;
+            std::memcpy(&id, map.base + static_cast<std::size_t>(row) * 4, 4);
+            return static_cast<std::int32_t>(id);
+        };
         if (scat.wbase != nullptr) {
             // Every slot is checked before any output is written, so a rejected call changes nothing.
             const std::size_t n_scat = scat.extent / 4;
@@ -758,7 +772,7 @@ public:
         if (ids_out.wbase != nullptr) {
             // LmHeadArgs::ids: dense winning ids; a poisoned vector (index -1) writes 0, a valid row.
             auto* out = reinterpret_cast<std::int32_t*>(ids_out.wbase);
-            for (std::size_t i = 0; i < n; ++i) out[i] = best[i].index < 0 ? 0 : best[i].index;
+            for (std::size_t i = 0; i < n; ++i) out[i] = device_id(best[i].index);
         }
         if (scat.wbase != nullptr) {
             // LmHeadArgs::ids_scatter: the same ids again, each at its slot.
@@ -766,7 +780,7 @@ public:
             for (std::size_t i = 0; i < n; ++i) {
                 std::uint32_t slot = 0;
                 std::memcpy(&slot, slots.base + i * 4, 4);  // validated above
-                out[slot] = best[i].index < 0 ? 0 : best[i].index;
+                out[slot] = device_id(best[i].index);
             }
         }
     }

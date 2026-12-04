@@ -86,12 +86,20 @@ void Ops::lm_head(Stream& stream, const LmHeadArgs& a) {
                          {{&ow, "W"}, {&ox, "x"}, {&ows, "workspace"}, {&ores, "result"}, {&oids, "ids"}, {&oslots, "ids_slots"}},
                          op);
     }
+    Operand omap{};
+    if (!a.id_map.empty()) {
+        HALO_CHECK(!a.ids.empty(), ErrorCode::Kernel, "{}: id_map only goes with ids", op);
+        omap = operand(a.id_map, 1, std::uint64_t{g.rows} * 4, Access::Floats, align, op, "id_map");
+        require_disjoint(omap, "id_map", {{&ows, "workspace"}, {&ores, "result"}, {&oids, "ids"}}, op);
+        if (scatter) require_disjoint(omap, "id_map", {{&oscat, "ids_scatter"}}, op);
+    }
     BufferView logits = in_ws ? BufferView(*a.workspace.buffer, a.workspace.offset, g.n_vec * logit_row) : g.y;
     if (!in_ws) {
         const Operand oy = operand(g.y, g.n_vec, logit_row, Access::Floats, align, op, "y (logits)");
         require_disjoint(oy, "y (logits)", {{&ow, "W"}, {&ox, "x"}, {&ows, "workspace"}, {&ores, "result"}}, op);
         if (!a.ids.empty()) require_disjoint(oids, "ids", {{&oy, "y (logits)"}}, op);
         if (scatter) require_disjoint(oscat, "ids_scatter", {{&oy, "y (logits)"}}, op);
+        if (!a.id_map.empty()) require_disjoint(omap, "id_map", {{&oy, "y (logits)"}}, op);
     }
     const std::uint64_t l_stride = in_ws ? logit_row : vec_stride(g.y, g.n_vec, logit_row);
     const std::uint64_t scratch_base = a.workspace.offset + (in_ws ? g.n_vec * logit_row : 0);
@@ -115,18 +123,44 @@ void Ops::lm_head(Stream& stream, const LmHeadArgs& a) {
         } ip{g.n_vec, ores.off, oids.off};
         const DeviceInfo& info = ctx_->info();
         const auto grid = grid_1d(ceil_div(g.n_vec, wg), info.max_workgroup_count[0], info.max_workgroup_count[1]);
+        // LmHeadArgs::id_map (next.md step 2, a gathered draft head): the _map variants bind the map last and
+        // write id_map[row]; its push words (offset, row count) follow the variant's own.
+        const bool mapped = !a.id_map.empty();
+        struct MapPush {
+            std::uint32_t m_off, map_count;
+        } const mp{omap.off, g.rows};
         if (!scatter) {
-            const Kernel& kids = kernel("argmax_ids", 2, sizeof(IdsPush), {{0, wg}}, {wg, 1, 1});
-            const std::array bids{ores.binding, oids.binding};
-            stream.dispatch(kids, bids, ip, grid, 0b10);  // ids written
+            if (!mapped) {
+                const Kernel& kids = kernel("argmax_ids", 2, sizeof(IdsPush), {{0, wg}}, {wg, 1, 1});
+                const std::array bids{ores.binding, oids.binding};
+                stream.dispatch(kids, bids, ip, grid, 0b10);  // ids written
+            } else {
+                struct IdsMapPush {
+                    IdsPush ids;
+                    MapPush map;
+                } const pp{ip, mp};
+                const Kernel& kids = kernel("argmax_ids_map", 3, sizeof(IdsMapPush), {{0, wg}}, {wg, 1, 1});
+                const std::array bids{ores.binding, oids.binding, omap.binding};
+                stream.dispatch(kids, bids, pp, grid, 0b010);  // ids written
+            }
         } else {
             struct ScatterPush {
                 IdsPush ids;
                 std::uint32_t s_off, d_off, scatter_count;
             } sp{ip, oslots.off, oscat.off, static_cast<std::uint32_t>(a.ids_scatter.bytes / 4)};
-            const Kernel& kids = kernel("argmax_ids_scatter", 4, sizeof(ScatterPush), {{0, wg}}, {wg, 1, 1});
-            const std::array bids{ores.binding, oids.binding, oslots.binding, oscat.binding};
-            stream.dispatch(kids, bids, sp, grid, 0b1010);  // ids + scatter written
+            if (!mapped) {
+                const Kernel& kids = kernel("argmax_ids_scatter", 4, sizeof(ScatterPush), {{0, wg}}, {wg, 1, 1});
+                const std::array bids{ores.binding, oids.binding, oslots.binding, oscat.binding};
+                stream.dispatch(kids, bids, sp, grid, 0b1010);  // ids + scatter written
+            } else {
+                struct ScatterMapPush {
+                    ScatterPush s;
+                    MapPush map;
+                } const pp{sp, mp};
+                const Kernel& kids = kernel("argmax_ids_scatter_map", 5, sizeof(ScatterMapPush), {{0, wg}}, {wg, 1, 1});
+                const std::array bids{ores.binding, oids.binding, oslots.binding, oscat.binding, omap.binding};
+                stream.dispatch(kids, bids, pp, grid, 0b01010);  // ids + scatter written
+            }
         }
     }
 }

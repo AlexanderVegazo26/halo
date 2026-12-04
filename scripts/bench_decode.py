@@ -165,7 +165,7 @@ DEFAULT_BUSY_GLOB = "/sys/class/drm/card*/device/gpu_busy_percent"
 # Every env var that changes decode speed or numerics. They are stripped from the inherited
 # environment so only the variant's own setting is in effect.
 SPEED_FLAGS = (
-    "HALO_SUBGROUP_REDUCE", "HALO_MTP_DRAFT_VOCAB", "HALO_GDN_REG", "HALO_GDN_DV_TILE",
+    "HALO_SUBGROUP_REDUCE", "HALO_MTP_DRAFT_VOCAB", "HALO_MTP_DRAFT_IDS", "HALO_GDN_REG", "HALO_GDN_DV_TILE",
     "HALO_STREAM_REUSE", "HALO_MTP_DEVICE_HIDDEN", "HALO_MTP_CHAIN", "HALO_MTP_TREE",
     "HALO_FUSE_GEMV", "HALO_FUSE_NORM", "HALO_COOPMAT", "HALO_REPACK", "HALO_KV_FP16",
     "HALO_KV_TYPE", "HALO_NGRAM_DRAFT", "HALO_VK_GEMV_WG", "HALO_VK_SYNC_EVERY", "HALO_VK_OP_TIMINGS",

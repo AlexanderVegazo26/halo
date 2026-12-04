@@ -905,6 +905,12 @@ public:
             // ids_slots is read in the dispatch that writes ids (and after result/logits): no aliasing.
             for (const Ref* o : std::initializer_list<const Ref*>{&y, &res, &ids}) r.no_overlap(*o, slots);
         }
+        Ref map{};
+        if (!a.id_map.empty()) {
+            HALO_CHECK(!a.ids.empty(), ErrorCode::Api, "LM_HEAD: id_map only goes with ids");
+            map = r.get(a.id_map, 1, mul_u64(g.rows, 4, r.op(), "id_map"), 4, Access::Read, "id_map");
+            for (const Ref* o : std::initializer_list<const Ref*>{&y, &res, &ids, &scat}) r.no_overlap(*o, map);
+        }
         if (g.n_vec == 0 || g.rows == 0) return;
         hv::LmHeadArgs l;
         l.gemv = hg;
@@ -916,6 +922,7 @@ public:
             l.ids_slots = slots.view;
             l.ids_scatter = scat.view;
         }
+        if (!a.id_map.empty()) l.id_map = map.view;
         ops_.lm_head(st.s(), l);
     }
 

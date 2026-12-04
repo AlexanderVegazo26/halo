@@ -8,6 +8,10 @@
 // HALO_IDS_SCATTER (variant argmax_ids_scatter, LmHeadArgs::ids_slots / ids_scatter): each id is
 // also written to scatter[slots[i]], e.g. a draft chain's sequence-major slot, so one sequence's ids
 // of every depth sit side by side for a single get_rows. A slot at/past scatter_count is dropped.
+//
+// HALO_IDS_MAP (variants argmax_ids_map / argmax_ids_scatter_map, LmHeadArgs::id_map; next.md step 2):
+// the winning row of a gathered draft head is mapped to its token id, map[row], before it is written
+// (bound last). A row at/past map_count writes 0. The result triple keeps the row.
 #include "halo_common.glsl"
 
 layout(constant_id = 0) const uint WG = 64;
@@ -19,6 +23,13 @@ layout(std430, binding = 1) writeonly buffer Ids { int ids[]; };
 layout(std430, binding = 2) readonly buffer Slots { uint slots[]; };
 layout(std430, binding = 3) writeonly buffer Scatter { int scatter[]; };
 #endif
+#ifdef HALO_IDS_MAP
+#ifdef HALO_IDS_SCATTER
+layout(std430, binding = 4) readonly buffer Map { uint id_map[]; };
+#else
+layout(std430, binding = 2) readonly buffer Map { uint id_map[]; };
+#endif
+#endif
 
 layout(push_constant) uniform Push {
     uint count;
@@ -29,6 +40,10 @@ layout(push_constant) uniform Push {
     uint d_off;          // element remainder of the scatter view
     uint scatter_count;  // elements of the scatter view
 #endif
+#ifdef HALO_IDS_MAP
+    uint m_off;      // element remainder of the map view
+    uint map_count;  // rows of the head (elements of the map)
+#endif
 } pc;
 
 void main() {
@@ -36,7 +51,11 @@ void main() {
     if (i >= pc.count) return;
     const uint idx = words[pc.w_off + 3u * i];
     const uint nan = words[pc.w_off + 3u * i + 2u];
+#ifdef HALO_IDS_MAP
+    const int id = (nan != 0u || idx >= pc.map_count) ? 0 : int(id_map[pc.m_off + idx]);
+#else
     const int id = (nan != 0u || idx == 0xFFFFFFFFu) ? 0 : int(idx);
+#endif
     ids[pc.i_off + i] = id;
 #ifdef HALO_IDS_SCATTER
     const uint slot = slots[pc.s_off + i];

@@ -56,7 +56,7 @@ TEST(VkShaders, AllExpectedShadersEmbeddedWithValidHashes) {
                                          "get_rows_iq3_s", "topk",          "gated_delta_rule_chunked",
                                          "gdn_gcheck",     "matmul_cm_q4_k", "matmul_cm_q5_k",
                                          "matmul_cm_q6_k", "matmul_cm_iq4_xs", "matmul_cm_iq4_nl", "matmul_cm_q3_k", "matmul_cm_iq3_s", "matvec_q5_k_rp", "matvec_q6_k_rp",
-                                         "matvec_q4_k_sg", "matvec_q5_k_sg", "matvec_q6_k_sg", "matvec_iq4_xs_sg", "argmax_ids", "argmax_ids_scatter",
+                                         "matvec_q4_k_sg", "matvec_q5_k_sg", "matvec_q6_k_sg", "matvec_iq4_xs_sg", "argmax_ids", "argmax_ids_scatter", "argmax_ids_map", "argmax_ids_scatter_map",
                                          "matvec_iq4_nl_sg", "matvec_q3_k_sg", "matvec_iq3_s_sg",
                                          "matvec_iq4_xs_rp", "matvec_q4_k_normed", "matvec_q5_k_normed",
                                          "matvec_q6_k_normed", "matvec_iq4_xs_normed", "kv_write_f16", "kv_write_q8",    "attention_f16",
