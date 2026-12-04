@@ -531,11 +531,17 @@ TEST(VkLayer, IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes) {
     a.head_dim = hd;
     a.rot_dims = rot;
     a.head_stride = hs;
+    // The status word sits at a nonzero offset too, preset to garbage: the op must zero it itself.
+    hv::Buffer bs = upload(ctx, std::span<const std::uint32_t>(std::vector<std::uint32_t>{0xdeadu, 0xffffffffu}),
+                           hv::MemoryUsage::HostCached);
+    a.status = hv::BufferView(bs, 4, 4);
     hv::Stream s(ctx);
     ops.partial_rope_neox(s, a);
     s.submit_and_wait();
     EXPECT_TRUE(bitwise(download<float>(bx, x0.size()), cpu_rope(x0, T, nh, hd, hs, rot, theta, first)))
         << "indexed rope at positions 9..13 (offset 5 ints) should be bit-identical to cpu::partial_rope_neox";
+    EXPECT_EQ(hv::read_status(bs, 4), 0u) << "positions 9..13 are all inside the 4096-row table: the op zeroes the word";
+    EXPECT_EQ(hv::read_status(bs, 0), 0xdeadu) << "the word before the status view must stay untouched";
     ASSERT_TRUE(s.replayable()) << "a one-dispatch rope recording should be replayable";
     // Replays: new positions (the decode step's next ones, a jump, the table's last row), same x0.
     for (const std::vector<std::int32_t>& next : {std::vector<std::int32_t>{14, 15, 16, 17, 18},
@@ -548,14 +554,31 @@ TEST(VkLayer, IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes) {
         EXPECT_TRUE(bitwise(download<float>(bx, x0.size()), cpu_rope(x0, T, nh, hd, hs, rot, theta, next)))
             << "a replay after rewriting the positions to {" << next[0] << ", " << next[1] << ", ...} should rope "
             << "by the new positions, bit-identical to cpu::partial_rope_neox";
+        EXPECT_EQ(hv::read_status(bs, 4), 0u) << "replay at in-table positions {" << next[0] << ", ...}: no status bit";
     }
-    // A position outside [0, rows) leaves only its own token untouched (and reads nothing out of bounds).
+    // A position outside [0, rows) leaves only its own token untouched (and reads nothing out of bounds),
+    // and flags k_status_bad_index: a replay past the recorded table fails loudly (next.md step 4, slice 3).
+    // Each bad position alone first (every kind must flag, not just one of them), then all together.
     const std::vector<std::int32_t> bad{3, -1, 4096, 5, 2147483647};
+    for (std::uint32_t t = 0; t < T; ++t) {
+        std::vector<std::int32_t> one{1, 2, 3, 4, 5};
+        one[t] = bad[t];
+        const bool in = bad[t] >= 0 && bad[t] < static_cast<std::int32_t>(rows);
+        std::copy(one.begin(), one.end(), padded.begin() + 5);
+        bp.upload(std::span<const std::int32_t>(padded));
+        s.replay();
+        s.wait();
+        EXPECT_EQ(hv::read_status(bs, 4), in ? 0u : hv::k_status_bad_index)
+            << "replay with token " << t << " at position " << bad[t] << " (table rows " << rows << ") should "
+            << (in ? "leave the status word 0" : "set k_status_bad_index");
+    }
     std::copy(bad.begin(), bad.end(), padded.begin() + 5);
     bp.upload(std::span<const std::int32_t>(padded));
     bx.upload(std::span<const float>(x0));
     s.replay();
     s.wait();
+    EXPECT_EQ(hv::read_status(bs, 4), hv::k_status_bad_index) << "positions {3, -1, 4096, 5, INT_MAX}: bad index bit";
+    EXPECT_EQ(hv::read_status(bs, 0), 0xdeadu) << "the word before the status view must stay untouched";
     const auto got = download<float>(bx, x0.size());
     const auto want_in = cpu_rope(x0, T, nh, hd, hs, rot, theta, {3, 0, 0, 5, 0});
     const std::size_t row = std::size_t{nh} * hs;
@@ -565,6 +588,37 @@ TEST(VkLayer, IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes) {
         EXPECT_TRUE(std::equal(got.begin() + t * row, got.begin() + (t + 1) * row, want.begin() + t * row))
             << "token " << t << " at position " << bad[t] << " should be " << (in ? "roped" : "left untouched");
     }
+    // The replay after a flagged one starts from a zeroed word again (the recorded fill runs on every replay).
+    std::copy(first.begin(), first.end(), padded.begin() + 5);
+    bp.upload(std::span<const std::int32_t>(padded));
+    s.replay();
+    s.wait();
+    EXPECT_EQ(hv::read_status(bs, 4), 0u) << "a clean replay after a flagged one must read status 0 (word re-zeroed)";
+    // Without a status word (a caller that checked the positions on the host) the op neither zeroes nor flags
+    // anything: same rotation, bad tokens still untouched, the word keeps whatever it held.
+    s.discard();
+    hv::RopeArgs no_status = a;
+    no_status.status = {};
+    std::copy(bad.begin(), bad.end(), padded.begin() + 5);
+    bp.upload(std::span<const std::int32_t>(padded));
+    bx.upload(std::span<const float>(x0));
+    bs.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>{0xdeadu, 0x40u}));
+    ops.partial_rope_neox(s, no_status);
+    s.submit_and_wait();
+    EXPECT_TRUE(bitwise(download<float>(bx, x0.size()), got)) << "indexed rope without a status word over the bad "
+                                                                 "positions should equal the run with one";
+    EXPECT_EQ(hv::read_status(bs, 4), 0x40u) << "indexed rope without a status word must not touch the word";
+    // That call binds the table in the unused status slot: nothing may be ORed into it.
+    EXPECT_TRUE(bitwise(download<float>(bt, std::size_t{rows} * rot), hv::rope_cos_sin_table(all, rot, theta)))
+        << "indexed rope without a status word must leave the cos/sin table (bound in its status slot) unchanged";
+    // The status word must lie apart from x / cos_sin / positions, and only the indexed form takes one.
+    hv::RopeArgs status_in_pos = a;
+    status_in_pos.status = hv::BufferView(bp, 5 * 4, 4);
+    EXPECT_THROW(ops.partial_rope_neox(s, status_in_pos), halo::Error) << "status word inside the positions view";
+    hv::RopeArgs per_token_status = a;
+    per_token_status.table_rows = 0;
+    per_token_status.cos_sin = hv::BufferView(bt, 0, std::uint64_t{T} * rot * 4);
+    EXPECT_THROW(ops.partial_rope_neox(s, per_token_status), halo::Error) << "status word on the per-token form";
     // The table must hold table_rows rows, and positions n_tokens ints.
     hv::RopeArgs short_table = a;
     short_table.table_rows = rows + 1;

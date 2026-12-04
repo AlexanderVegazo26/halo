@@ -27,19 +27,13 @@ using detail::k_f32;
 using detail::operand;
 using detail::Operand;
 using detail::require_disjoint;
+using detail::status_operand;
 using detail::to_u32;
+using detail::zero_status;
 
 namespace {
 
 constexpr std::uint32_t k_rows_wg = 256;
-
-/// Validates the 4-byte status view.
-Operand status_operand(const BufferView& v, std::uint64_t align, std::string_view op) {
-    Operand o = operand(v, 1, k_status_bytes, Access::Floats, align, op, "status");
-    return o;
-}
-
-void zero_status(Stream& stream, const BufferView& v) { stream.fill(*v.buffer, v.offset, k_status_bytes, 0u); }
 
 constexpr std::uint32_t k_max_head_dim = 256;       // attention.comp MAX_HD
 constexpr std::uint32_t k_attn_dims_per_thread = 4;  // attention.comp DIMS
@@ -127,7 +121,7 @@ void check_status(std::uint32_t word, std::string_view op) {
     if (word == 0) return;
     std::string what;
     if ((word & k_status_bad_block) != 0) what += " bad-block (a block-table entry >= n_pool_blocks)";
-    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id outside [0, n_rows))";
+    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table)";
     if ((word & ~(k_status_bad_block | k_status_bad_index)) != 0) what += " unknown bits";
     throw_error(ErrorCode::Kernel, "{}: device status 0x{:x}:{}", op, word, what);
 }

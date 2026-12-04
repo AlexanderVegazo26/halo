@@ -187,7 +187,7 @@ void Ops::top_k(Stream& stream, const TopKArgs& a) {
     const Operand ol = operand(a.logits, a.n_vec, std::uint64_t{a.n} * k_f32, Access::Floats, align, op, "logits");
     const Operand oi = operand(a.ids, a.n_vec, std::uint64_t{a.k} * 4, Access::Floats, align, op, "ids");
     const Operand ov = operand(a.values, a.n_vec, std::uint64_t{a.k} * k_f32, Access::Floats, align, op, "values");
-    const Operand os = operand(a.status, 1, k_status_bytes, Access::Floats, align, op, "status");
+    const Operand os = detail::status_operand(a.status, align, op);
     require_disjoint(oi, "ids", {{&ol, "logits"}, {&ov, "values"}, {&os, "status"}}, op);
     require_disjoint(ov, "values", {{&ol, "logits"}, {&os, "status"}}, op);
     require_disjoint(os, "status", {{&ol, "logits"}}, op);
@@ -224,7 +224,7 @@ void Ops::top_k(Stream& stream, const TopKArgs& a) {
         count = chunks * a.k;
     }
 
-    stream.fill(*a.status.buffer, a.status.offset, k_status_bytes, 0u);
+    detail::zero_status(stream, a.status);
     count = a.n;
     bool first = true;
     std::size_t cur = 0;  // destination region pair: 0 = A, 1 = B

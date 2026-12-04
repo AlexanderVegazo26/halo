@@ -531,7 +531,7 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
                info.max_shared_memory);
     const std::uint64_t ws_bytes = gdn_chunked_workspace_bytes(a, cs);
     const Operand ows = operand(chunked->workspace, 1, ws_bytes, Access::Floats, align, op, "workspace");
-    const Operand ost = operand(chunked->status, 1, k_status_bytes, Access::Floats, align, op, "status");
+    const Operand ost = detail::status_operand(chunked->status, align, op);
     const std::initializer_list<std::pair<const Operand*, std::string_view>> all{
         {&oq, "q"},     {&ok, "k"},           {&ov, "v"},   {&og, "g"}, {&ob, "beta"}, {&oin, "state"},
         {&osout, "state_out"}, {&oo, "out"}, {osl ? &*osl : nullptr, "state_slots"}};
@@ -564,7 +564,7 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
     const std::array bindings{oq.binding,  ok.binding,  ov.binding, og.binding,
                               ob.binding,  oin.binding, osout.binding, oo.binding,
                               ring ? oslab.binding : (osl ? osl->binding : oo.binding), ows.binding, ost.binding};
-    stream.fill(*chunked->status.buffer, chunked->status.offset, k_status_bytes, 0u);
+    detail::zero_status(stream, chunked->status);
     stream.dispatch(kc, check_bindings, check, check_groups, 0b10);  // status written
     stream.dispatch(k, bindings, push, groups, 0b11111000000);  // state_out, out, slots, workspace, status
 }

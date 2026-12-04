@@ -27,7 +27,9 @@ using detail::Operand;
 using detail::overlaps;
 using detail::require_disjoint;
 using detail::require_disjoint_or_exact;
+using detail::status_operand;
 using detail::to_u32;
+using detail::zero_status;
 
 namespace {
 
@@ -159,10 +161,16 @@ void Ops::partial_rope_neox(Stream& stream, const RopeArgs& a) {
     const bool indexed = a.table_rows > 0;
     const Operand oc = operand(a.cos_sin, indexed ? a.table_rows : a.n_tokens, std::uint64_t{a.rot_dims} * k_f32,
                                Access::Floats, align, op, "cos_sin");
-    // The per-token form binds the table again in the (unread) positions slot.
+    // The per-token form binds the table again in the (unused) positions slot, and a call without a
+    // status word binds it in the (unused) status slot.
     const Operand op_pos =
         indexed ? operand(a.positions, 1, std::uint64_t{a.n_tokens} * 4, Access::Floats, align, op, "positions") : oc;
+    HALO_CHECK(indexed || a.status.empty(), ErrorCode::Kernel,
+               "{}: a status word needs the indexed form (table_rows > 0); the per-token form reads no positions", op);
+    const bool flag = !a.status.empty();
+    const Operand os = flag ? status_operand(a.status, align, op) : oc;
     require_disjoint(ox, "x", {{&oc, "cos_sin"}, {&op_pos, "positions"}}, op);
+    if (flag) require_disjoint(os, "status", {{&ox, "x"}, {&oc, "cos_sin"}, {&op_pos, "positions"}}, op);
     if (indexed) {  // the shader indexes cs_off + position * cs_stride in uint
         (void)to_u32(detail::checked_add(checked_mul(std::uint64_t{a.table_rows}, oc.stride, op), oc.off, op),
                      "partial_rope_neox table elements");
@@ -170,14 +178,16 @@ void Ops::partial_rope_neox(Stream& stream, const RopeArgs& a) {
     (void)to_u32(std::uint64_t{a.n_heads} * (a.rot_dims / 2), "partial_rope_neox pairs per token");
     const std::uint32_t wg = k_eltwise_wg;
     struct Push {
-        std::uint32_t n_tokens, n_heads, head_stride, rot, x_off, x_stride, cs_off, cs_stride, cs_rows, pos_off;
+        std::uint32_t n_tokens, n_heads, head_stride, rot, x_off, x_stride, cs_off, cs_stride, cs_rows, pos_off, st_off,
+            flag_bad;
     } push{a.n_tokens, a.n_heads, hs,        a.rot_dims,   ox.off,
-           ox.stride,  oc.off,    oc.stride, a.table_rows, indexed ? op_pos.off : 0u};
-    const Kernel& k = kernel("rope_neox", 3, sizeof(Push), {{0, wg}}, {wg, 1, 1});
-    const std::array bindings{ox.binding, oc.binding, op_pos.binding};
+           ox.stride,  oc.off,    oc.stride, a.table_rows, indexed ? op_pos.off : 0u, flag ? os.off : 0u, flag ? 1u : 0u};
+    const Kernel& k = kernel("rope_neox", 4, sizeof(Push), {{0, wg}}, {wg, 1, 1});
+    const std::array bindings{ox.binding, oc.binding, op_pos.binding, os.binding};
     const DeviceInfo& info = ctx_->info();
+    if (flag) zero_status(stream, a.status);
     stream.dispatch(k, bindings, push, grid_1d(a.n_tokens, info.max_workgroup_count[0], info.max_workgroup_count[1]),
-                    0b01);  // x written in place
+                    flag ? 0b1001ULL : 0b0001ULL);  // x written in place (+ the status word)
 }
 
 void Ops::eltwise(Stream& stream, const EltwiseArgs& a, std::uint32_t op_code, std::string_view op) {

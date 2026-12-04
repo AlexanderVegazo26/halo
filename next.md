@@ -135,9 +135,20 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     device and doesn't check). VulkanBackend.RopeReplayRangeSizesTheIndexedTableUpFront (hand mutants: no up-front
     size, no range check on either backend, off-by-one end, no cap check, all fail it;
     ~/.cache/halo-loop/q65replay/mutants.sh). Slice 3 passes the replay capacity (the block table's token capacity)
-    when it records a replayable forward, and must make a replayed position past the table fail loudly (a status bit
-    from `rope_neox.comp`, like `kStatusBadBlock`): the host checks only the positions seen at record time, and the
-    shader still skips a token past `table_rows` silently. Separately, growth kept outgrown tables until the backend went away (freed since 2026-12-04, below). **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
+    when it records a replayable forward. **Done 2026-12-04, the status bit:** a replayed position past the table now
+    fails loudly. `vulkan::RopeArgs::status` (indexed form, optional) is a 4-byte status word the op zeroes with a
+    recorded fill (so every replay zeroes it again), and `rope_neox.comp` ORs `k_status_bad_index` into it for a
+    position outside [0, table_rows) (the token is still left untouched). The adapter passes one only for a replayable
+    call (`replay_positions` > 0), where it is read at that stream's `wait()`: other calls had every position checked
+    on the host, and status words share chunk buffers, whose per-buffer barrier tracking would otherwise put full
+    barriers between RoPE Q and K on every attention layer. Without a status word the op neither fills nor writes it
+    (VkLayer.IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes: each bad kind alone and together, a
+    clean replay after a flagged one reads 0, the no-status call leaves the word and the table it binds in that slot
+    unchanged; hand mutants: no bit, flag ignored, negatives only, past-table only, flag never set, no zeroing, no
+    overlap check, status on the per-token form, all fail it; the word offset mutant is equivalent on RADV
+    (alignment 4) and fails on lavapipe; ~/.cache/halo-loop/q65status/mutants.sh). **Slice 3 must re-check the
+    words after a backend-level replay:** `VkStream::wait()` forgets its status words, so a replay has to register
+    its rope (and GET_ROWS / KV / attention) words again. Separately, growth kept outgrown tables until the backend went away (freed since 2026-12-04, below). **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
     rows on the host and growth appends cos/sin for positions old_rows..rows-1 only, then copies the whole table
     into the new host-visible buffer; before, each doubling recomputed every row, up to ~16M cos/sin at
     262144 x 64). The old rows are never read back from the device buffer: its mapping is uncached (slow CPU
@@ -324,7 +335,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   cos/sin table or staging buffer per rope call; one extra position read per token on the device).
   Growth past 4096 positions now computes only the new rows (2026-12-04): host time of the first step past each
   power of two, not tok/s.
-  `RopeArgs::replay_positions` (2026-12-04): nothing to measure (no caller sets it until slice 3).
+  `RopeArgs::replay_positions` (2026-12-04): nothing to measure (no caller sets it until slice 3). Its status
+  word (2026-12-04) costs one fill per replayable rope call and nothing on the default path.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

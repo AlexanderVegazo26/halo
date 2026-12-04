@@ -145,4 +145,12 @@ inline std::string weight_shader(std::string_view prefix, DType t) {
     return std::string(prefix) + "_" + std::string(suffix);
 }
 
+/// Validates a 4-byte status view (ops.h "Status words").
+inline Operand status_operand(const BufferView& v, std::uint64_t align, std::string_view op) {
+    return operand(v, 1, k_status_bytes, Access::Floats, align, op, "status");
+}
+
+/// Records the fill that zeroes a status word before the op's dispatch (a replay zeroes it again).
+inline void zero_status(Stream& stream, const BufferView& v) { stream.fill(*v.buffer, v.offset, k_status_bytes, 0u); }
+
 }  // namespace halo::vulkan::detail

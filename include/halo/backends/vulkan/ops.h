@@ -253,11 +253,19 @@ struct GatedNormArgs {
 ///    rows = rope_cos_sin_table(0..table_rows-1) and token t reads row positions[t] (n_tokens
 ///    int32, read on the device), so the recording does not bake in a per-step table: a
 ///    replay (Stream::replay) ropes by the positions buffer's contents at execution time.
-///    The caller keeps positions in [0, table_rows); a token outside it is left untouched.
+///  - status (indexed form only, optional): a 4-byte status word (see "Status words" below),
+///    zeroed by the op before its dispatch (so again by every replay). A position outside
+///    [0, table_rows) sets k_status_bad_index; the token is left untouched either way. A
+///    recording that may be replayed over new positions must pass one, so a position past the
+///    recorded table fails loudly instead of silently skipping the rotation; a caller that
+///    checked every position on the host and never replays may omit it (no fill, no status
+///    write: status words share chunk buffers, so each one costs barriers). Must not overlap
+///    x, cos_sin or positions.
 struct RopeArgs {
     BufferView x{};
     BufferView cos_sin{};
     BufferView positions{};       ///< indexed form only (table_rows > 0)
+    BufferView status{};          ///< indexed form only (table_rows > 0); empty = unchecked
     std::uint32_t table_rows = 0;  ///< 0 = cos_sin has one row per token (row t for token t)
     std::uint32_t n_tokens = 0;
     std::uint32_t n_heads = 0;
@@ -299,8 +307,8 @@ struct GdnGateArgs {
 };
 
 // ---------------------------------------------------------------- paged ops (WS-F2 V2)
-// Status words: GET_ROWS, KV write and ATTENTION detect bad data (an id or block-table entry
-// out of range) on the device. Each call takes its own 4-byte `status` view, which the op
+// Status words: GET_ROWS, KV write, ATTENTION and the indexed PARTIAL_ROPE detect bad data (an
+// id, block-table entry or position out of range) on the device. Each call takes its own 4-byte `status` view, which the op
 // zeroes (a recorded fill) before its dispatch and the kernel ORs bits into. Two calls must
 // not share a word (the second call's fill would erase the first one's bits). After the
 // stream was waited on, read it with read_status() and pass it to check_status(). Bit values

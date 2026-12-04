@@ -816,6 +816,12 @@ public:
             st.hold(t.buf);  // an outgrown table is freed only once no recording binds it
             ra.table_rows = t.rows;
             ra.positions = pos.view;
+            // A replayable recording gets a status word: a replay may rewrite the positions past what the
+            // host checked here, and the shader flags one outside the table (k_status_bad_index) instead of
+            // skipping it silently. Read at this stream's wait() only: VkStream::wait() forgets its status
+            // words, so a backend-level replay (slice 3) must check them again. Other calls had every
+            // position checked above and skip it (status words share chunk buffers: each costs barriers).
+            if (a.replay_positions > 0) ra.status = st.status_word("PARTIAL_ROPE");
         } else {
             const std::vector<float> table = hv::rope_cos_sin_table(p, a.rot_dims, a.theta);
             ra.cos_sin = st.stage(std::as_bytes(std::span(table)));
