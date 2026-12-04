@@ -128,9 +128,15 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     `pos_off` 1 (ci-local runs there). **Before slice 3 replays a forward:** the recorded table only covers the
     positions seen at record time and the shader skips (silently) a token past it, so the replaying model must size
     the table for its replay capacity up front (a backend hook taking the capacity, or a status bit that forces a
-    re-record); and growth recomputes every row on the host (each doubling rebuilds it, up to ~16M cos/sin at
-    262144 x 64) and keeps outgrown tables until the backend goes away: grow only the new rows, and free retired
-    tables once no live recording binds them.
+    re-record); and growth keeps outgrown tables until the backend goes away: free retired tables once no live
+    recording binds them. **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
+    rows on the host and growth appends cos/sin for positions old_rows..rows-1 only, then copies the whole table
+    into the new host-visible buffer; before, each doubling recomputed every row, up to ~16M cos/sin at
+    262144 x 64). The old rows are never read back from the device buffer: its mapping is uncached (slow CPU
+    reads) and, under `force_staging`, a staged download with a fence. Cost: the host copy (1 MiB per
+    (rot_dims 64, theta) at 4096 rows, up to 64 MiB at the cap). Same bits: a row depends only on its position.
+    VulkanBackend.RopeIsBitwiseCpuAcrossTableGrowthAndThePerStepFallback pins it (hand mutants: old rows dropped,
+    new rows computed from position 0, rows count not updated, all fail it; ~/.cache/halo-loop/q65grow/mutants.sh).
     **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
     a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
@@ -298,6 +304,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   lost `ONE_TIME_SUBMIT`, so the default path's baseline is the check that this hint cost nothing.
 - Step 4 slice 2, indexed RoPE table (2026-12-04): default path, so the baseline moves (no per-step host
   cos/sin table or staging buffer per rope call; one extra position read per token on the device).
+  Growth past 4096 positions now computes only the new rows (2026-12-04): host time of the first step past each
+  power of two, not tok/s.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

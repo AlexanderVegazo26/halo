@@ -1026,24 +1026,41 @@ private:
         std::uint32_t theta_bits = 0;
         std::uint32_t rows = 0;
         hv::Buffer buf;
+        /// The same rows on the host, so growing copies them from here: never a read of buf, whose
+        /// host-visible mapping is uncached (slow CPU reads) and, under force_staging, a staged download.
+        std::vector<float> host;
     };
-    /// The (rot_dims, theta) table covering positions [0, need), grown to a power of two of at least
-    /// kRopeTableMinRows rows. An outgrown table is retired, not freed: recordings may still read it.
+    /// The (rot_dims, theta) table covering positions [0, need), need <= the 64 MiB cap's row count,
+    /// grown to a power of two of at least kRopeTableMinRows rows. Growing computes only the new rows
+    /// and keeps the old ones (a row depends only on its own position: the same bits). An outgrown
+    /// table's buffer is retired, not freed: recordings may still read it.
     const RopeTable& rope_table(std::uint32_t rot_dims, float theta, std::uint32_t need) {
         const std::uint32_t bits = std::bit_cast<std::uint32_t>(theta);
         auto it = std::ranges::find_if(rope_tables_, [&](const RopeTable& t) { return t.rot_dims == rot_dims && t.theta_bits == bits; });
         if (it != rope_tables_.end() && it->rows >= need) return *it;
         const std::uint32_t max_rows = static_cast<std::uint32_t>(kRopeTableMaxBytes / (std::uint64_t{rot_dims} * 4));
+        HALO_CHECK(need <= max_rows, ErrorCode::Kernel, "PARTIAL_ROPE: {} table rows past the {}-row cap", need,
+                   max_rows);
         const std::uint32_t rows = std::min(std::bit_ceil(std::max(need, kRopeTableMinRows)), max_rows);
-        std::vector<std::int32_t> all(rows);
-        for (std::uint32_t i = 0; i < rows; ++i) all[i] = static_cast<std::int32_t>(i);
-        const std::vector<float> table = hv::rope_cos_sin_table(all, rot_dims, theta);
+        if (it == rope_tables_.end()) it = rope_tables_.insert(rope_tables_.end(), RopeTable{rot_dims, bits, 0, {}, {}});
+        const std::uint32_t kept = it->rows;  // < rows: need > kept and need <= rows
+        std::vector<std::int32_t> fresh(rows - kept);
+        for (std::uint32_t i = 0; i < rows - kept; ++i) fresh[i] = static_cast<std::int32_t>(kept + i);
+        const std::vector<float> tail = hv::rope_cos_sin_table(fresh, rot_dims, theta);
+        const std::size_t old_len = it->host.size();
+        it->host.insert(it->host.end(), tail.begin(), tail.end());
         // Host-visible like the per-step table it replaces: filled by a memcpy, so building it adds no transfer
         // fence to the step (VulkanBackend.StepReadonlyImportsNeedNoTransferFence).
-        RopeTable t{rot_dims, bits, rows, device_copy(std::as_bytes(std::span(table)), hv::MemoryUsage::HostVisible)};
-        if (it == rope_tables_.end()) return rope_tables_.emplace_back(std::move(t));
-        retired_rope_tables_.push_back(std::move(it->buf));
-        *it = std::move(t);
+        hv::Buffer buf;
+        try {
+            buf = device_copy(std::as_bytes(std::span(it->host)), hv::MemoryUsage::HostVisible);
+        } catch (...) {
+            it->host.resize(old_len);  // host stays rows x rot_dims, so a retry appends the same rows once
+            throw;
+        }
+        if (it->buf.valid()) retired_rope_tables_.push_back(std::move(it->buf));
+        it->buf = std::move(buf);
+        it->rows = rows;
         return *it;
     }
 
