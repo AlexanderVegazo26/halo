@@ -509,6 +509,13 @@ public:
         r.no_overlap(x, pos);
         const std::span<const std::int32_t> positions(reinterpret_cast<const std::int32_t*>(pos.base),
                                                       a.n_tokens);
+        if (a.replay_positions > 0) {
+            for (std::size_t t = 0; t < positions.size(); ++t) {
+                HALO_CHECK(positions[t] >= 0 && std::uint32_t(positions[t]) < a.replay_positions, ErrorCode::Kernel,
+                           "PARTIAL_ROPE: position {} of token {} is outside the replay range [0, {})", positions[t], t,
+                           a.replay_positions);
+            }
+        }
         if (hs == a.head_dim) {
             cpu::partial_rope_neox(wrows(x, a.n_tokens, row_cols), a.n_heads, a.head_dim, positions, a.rot_dims, a.theta, pool_);
             return;

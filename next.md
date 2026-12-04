@@ -128,7 +128,16 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     `pos_off` 1 (ci-local runs there). **Before slice 3 replays a forward:** the recorded table only covers the
     positions seen at record time and the shader skips (silently) a token past it, so the replaying model must size
     the table for its replay capacity up front (a backend hook taking the capacity, or a status bit that forces a
-    re-record); and growth kept outgrown tables until the backend went away (freed since 2026-12-04, below). **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
+    re-record). **Done 2026-12-04, the capacity hook:** `backend::RopeArgs::replay_positions` (0 = no replay) says a
+    replay may rewrite the positions to anything in [0, replay_positions); Vulkan then sizes the indexed table to that
+    many rows at record time (Error(Unsupported) past the 64 MiB cap, since the per-step staged fallback bakes the
+    positions in), and CPU and Vulkan refuse a position outside the range (Error(Kernel); HIP reads positions on the
+    device and doesn't check). VulkanBackend.RopeReplayRangeSizesTheIndexedTableUpFront (hand mutants: no up-front
+    size, no range check on either backend, off-by-one end, no cap check, all fail it;
+    ~/.cache/halo-loop/q65replay/mutants.sh). Slice 3 passes the replay capacity (the block table's token capacity)
+    when it records a replayable forward, and must make a replayed position past the table fail loudly (a status bit
+    from `rope_neox.comp`, like `kStatusBadBlock`): the host checks only the positions seen at record time, and the
+    shader still skips a token past `table_rows` silently. Separately, growth kept outgrown tables until the backend went away (freed since 2026-12-04, below). **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
     rows on the host and growth appends cos/sin for positions old_rows..rows-1 only, then copies the whole table
     into the new host-visible buffer; before, each doubling recomputed every row, up to ~16M cos/sin at
     262144 x 64). The old rows are never read back from the device buffer: its mapping is uncached (slow CPU
@@ -315,6 +324,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   cos/sin table or staging buffer per rope call; one extra position read per token on the device).
   Growth past 4096 positions now computes only the new rows (2026-12-04): host time of the first step past each
   power of two, not tok/s.
+  `RopeArgs::replay_positions` (2026-12-04): nothing to measure (no caller sets it until slice 3).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

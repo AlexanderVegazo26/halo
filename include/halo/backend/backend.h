@@ -386,12 +386,20 @@ struct GatedNormArgs {
 /// PARTIAL_ROPE (cpu::partial_rope_neox), in place on x: n_tokens rows of n_heads heads,
 /// head h starting at element h * head_stride of the row (0 = head_dim, dense). positions:
 /// n_tokens int32. A strided call is decomposed per head into dense single-head calls.
+/// replay_positions (next.md step 4): 0 = the recording runs at these positions only. Otherwise it
+/// may be replayed with the positions buffer rewritten to any values in [0, replay_positions), so
+/// this call's positions must lie there too (else Error(Kernel), on the backends that read them on
+/// the host: CPU, Vulkan) and a backend that bakes position-dependent data into the recording covers
+/// every one of them up front: Vulkan sizes its indexed cos/sin table to at least replay_positions
+/// rows (Error(Unsupported) past its 64 MiB cap) instead of to this call's largest position. HIP
+/// reads the positions on the device and neither checks nor needs the range.
 struct RopeArgs {
     TensorRef x{}, positions{};
     std::uint32_t n_tokens = 0, n_heads = 0, head_dim = 0, rot_dims = 0;
     float theta = 10000.0f;
     std::uint32_t head_stride = 0;
     KernelChoice kernel{};
+    std::uint32_t replay_positions = 0;
 };
 
 /// KV write: n_tokens K and V rows at history rows start .. start + n_tokens - 1 of `layer`

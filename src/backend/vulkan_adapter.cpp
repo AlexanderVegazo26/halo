@@ -791,11 +791,27 @@ public:
         ra.x = x.view;
         // Positions in [0, kRopeTableMaxBytes / row) read their rows on the device from a table of
         // positions 0..rows-1 built once per (rot_dims, theta): nothing per step is baked into the
-        // recording (next.md step 4). Others get a per-step table staged in the stream.
+        // recording (next.md step 4). Others get a per-step table staged in the stream, except a replayable
+        // call (RopeArgs::replay_positions), which never stages: it throws Unsupported past the cap instead.
         const auto [lo, hi] = std::ranges::minmax(p);
         const std::uint64_t row_bytes = std::uint64_t{a.rot_dims} * 4;
-        if (lo >= 0 && (std::uint64_t(hi) + 1) * row_bytes <= kRopeTableMaxBytes) {
-            const RopeTable& t = rope_table(a.rot_dims, a.theta, static_cast<std::uint32_t>(hi) + 1);
+        // A replayable call (RopeArgs::replay_positions) sizes the table for every position a replay may
+        // write into the positions buffer, not just this call's: the shader leaves a token past the
+        // recorded table untouched, and the per-step staged table bakes these positions in.
+        std::uint64_t need = std::uint64_t(std::int64_t{hi} + 1);
+        if (a.replay_positions > 0) {
+            for (std::size_t t = 0; t < p.size(); ++t) {
+                HALO_CHECK(p[t] >= 0 && std::uint32_t(p[t]) < a.replay_positions, ErrorCode::Kernel,
+                           "PARTIAL_ROPE: position {} of token {} is outside the replay range [0, {})", p[t], t,
+                           a.replay_positions);
+            }
+            HALO_CHECK(std::uint64_t{a.replay_positions} * row_bytes <= kRopeTableMaxBytes, ErrorCode::Unsupported,
+                       "PARTIAL_ROPE: replay range of {} positions at rot_dims {} is past the {}-byte indexed table cap",
+                       a.replay_positions, a.rot_dims, kRopeTableMaxBytes);
+            need = a.replay_positions;
+        }
+        if (lo >= 0 && need * row_bytes <= kRopeTableMaxBytes) {
+            const RopeTable& t = rope_table(a.rot_dims, a.theta, static_cast<std::uint32_t>(need));
             ra.cos_sin = *t.buf;
             st.hold(t.buf);  // an outgrown table is freed only once no recording binds it
             ra.table_rows = t.rows;

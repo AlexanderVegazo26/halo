@@ -842,6 +842,63 @@ TEST(VulkanBackend, AbortOnAHungDeviceKeepsTheOutgrownRopeTablesItBinds) {
     EXPECT_EQ(hb::vulkan_rope_table_stats(*p.vk).retired, 1u) << "b's abort kept nothing outgrown";
 }
 
+// RopeArgs::replay_positions: a replayable rope sizes the indexed table for every position a replay
+// may write, up front. Recorded at {0..3} with replay range 10000, a later rope at 9000 must not grow
+// (outgrow) the table the first recording binds; without the range it does. Positions outside the
+// range are refused by both backends, and a range past the table cap by Vulkan.
+TEST(VulkanBackend, RopeReplayRangeSizesTheIndexedTableUpFront) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const std::uint32_t T = 4, nh = 2, hd = 64, rot = 64;
+    const float theta = 1e7f;
+    const std::vector<std::int32_t> low{0, 1, 2, 3}, high{9000, 4, 5, 9999};
+    const auto rope = [&](hb::Backend& be, Dev& d, const std::vector<float>& x0, const std::vector<std::int32_t>& pos,
+                          std::uint32_t replay) {
+        const hb::TensorRef x = d.put(x0);
+        const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+        be.partial_rope(*d.s, hb::RopeArgs{x, rpos, T, nh, hd, rot, theta, 0, {}, replay});
+        return x;
+    };
+    for (const std::uint32_t replay : {0u, 10000u}) {
+        Pair p = make_pair(ctx);
+        const auto x_low = randn(std::size_t{T} * nh * hd, 90), x_high = randn(std::size_t{T} * nh * hd, 91);
+        Dev a(*p.vk);
+        const hb::TensorRef ra = rope(*p.vk, a, x_low, low, replay);
+        a.s->submit();
+        Dev b(*p.vk);
+        const hb::TensorRef rb = rope(*p.vk, b, x_high, high, replay);
+        const auto stats = hb::vulkan_rope_table_stats(*p.vk);
+        if (replay == 0) {
+            EXPECT_EQ(stats.retired, 1u) << "without a replay range the 4096-row table a binds is outgrown by 9999";
+        } else {
+            EXPECT_EQ(stats.retired, 0u) << "replay_positions 10000 at {0..3}: the table must already cover 9999 "
+                                            "(it was outgrown, so a replay of a at 9000 would skip those tokens)";
+        }
+        EXPECT_EQ(stats.live, 1u) << "one (rot_dims, theta) table, replay " << replay;
+        Dev c(*p.cpu);
+        const hb::TensorRef ca = rope(*p.cpu, c, x_low, low, replay);
+        const hb::TensorRef cb = rope(*p.cpu, c, x_high, high, replay);
+        EXPECT_TRUE(bitwise(b.get<float>(rb, x_high.size()), c.get<float>(cb, x_high.size()),
+                            std::format("rope at {{9000, 4, 5, 9999}}, replay {}", replay)));
+        EXPECT_TRUE(bitwise(a.get<float>(ra, x_low.size()), c.get<float>(ca, x_low.size()),
+                            std::format("rope at {{0..3}}, replay {}", replay)));
+    }
+    Pair p = make_pair(ctx);
+    const auto x0 = randn(std::size_t{T} * nh * hd, 92);
+    for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+        const char* name = be == p.cpu.get() ? "cpu" : "vulkan";
+        Dev d(*be);
+        expect_code([&] { (void)rope(*be, d, x0, {0, 1, 10000, 3}, 10000); }, halo::ErrorCode::Kernel,
+                    std::format("{}: position 10000 = the replay range's end", name));
+        expect_code([&] { (void)rope(*be, d, x0, {0, -1, 2, 3}, 10000); }, halo::ErrorCode::Kernel,
+                    std::format("{}: negative position with a replay range", name));
+    }
+    Dev d(*p.vk);
+    expect_code([&] { (void)rope(*p.vk, d, x0, low, 262145); }, halo::ErrorCode::Unsupported,
+                "vulkan: replay range one past the 262144-row cap at rot_dims 64");
+    (void)rope(*p.vk, d, x0, low, 262144);  // exactly the cap is fine
+    EXPECT_EQ(hb::vulkan_rope_table_stats(*p.vk).live, 1u) << "the capped table";
+}
+
 TEST(VulkanBackend, ConvAndGatedDeltaRuleBothFormsMatchCpu) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     Pair p = make_pair(ctx);
