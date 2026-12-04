@@ -1,0 +1,34 @@
+{
+ "authored": true,
+ "created": "2026-12-03",
+ "id": "P-0005",
+ "kind": "script",
+ "risk": "high",
+ "script": {
+  "args": [],
+  "created": "2026-12-03",
+  "guards_errors": [],
+  "intent": "git",
+  "keywords": [
+   "git",
+   "push",
+   "origin"
+  ],
+  "last_verified": "2026-12-03",
+  "name": "git-push-origin",
+  "path": "scripts/git-push-origin.sh",
+  "purpose": "git push -q origin HEAD:main && git fetc",
+  "replaces_patterns": [
+   "P-0005"
+  ],
+  "risk": "high",
+  "usage_count": 0
+ },
+ "targets": [
+  ".ai-ops/tests/scripts/test_git_push_origin.sh",
+  "scripts/git-push-origin.sh"
+ ],
+ "tests": [
+  ".ai-ops/tests/scripts/test_git_push_origin.sh"
+ ]
+}

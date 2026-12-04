@@ -1,0 +1,139 @@
+{
+ "compact_wrapper_candidates": [
+  {
+   "bytes": 221343,
+   "calls": 11,
+   "median_bytes": 27277,
+   "sessions": 11,
+   "sig": "bash:cat <PATH.md>",
+   "tool_output_tokens_est": 55335
+  },
+  {
+   "bytes": 148199,
+   "calls": 9,
+   "median_bytes": 13890,
+   "sessions": 9,
+   "sig": "bash:git diff HEAD",
+   "tool_output_tokens_est": 37049
+  },
+  {
+   "bytes": 89353,
+   "calls": 3,
+   "median_bytes": 29177,
+   "sessions": 3,
+   "sig": "bash:sed -n 23,85p <PATH.md> && sed -n 147,198p <PATH.md>",
+   "tool_output_tokens_est": 22338
+  },
+  {
+   "bytes": 76704,
+   "calls": 3,
+   "median_bytes": 22122,
+   "sessions": 3,
+   "sig": "bash:sed -n <STR> <PATH.md>",
+   "tool_output_tokens_est": 19176
+  }
+ ],
+ "conventions": [],
+ "exploration": {
+  "hot_files": [],
+  "hot_greps": [],
+  "sessions": 211,
+  "top_files": [
+   [
+    "read:next.md",
+    8
+   ],
+   [
+    "read:tests/unit/speculative/test_vulkan_speculative.cpp",
+    3
+   ],
+   [
+    "read:tests/unit/perf/test_decode_budget.cpp",
+    3
+   ]
+  ]
+ },
+ "known_bad_candidates": [],
+ "output_bloat": [
+  {
+   "bytes": 278054,
+   "calls": 8,
+   "median_bytes": 35657,
+   "sessions": 8,
+   "sig": "read:./*.md",
+   "tool_output_tokens_est": 69513
+  },
+  {
+   "bytes": 233046,
+   "calls": 29,
+   "median_bytes": 4558,
+   "sessions": 26,
+   "sig": "read:tests/unit/*.cpp",
+   "tool_output_tokens_est": 58261
+  },
+  {
+   "bytes": 221343,
+   "calls": 11,
+   "median_bytes": 27277,
+   "sessions": 11,
+   "sig": "bash:cat <PATH.md>",
+   "tool_output_tokens_est": 55335
+  },
+  {
+   "bytes": 148199,
+   "calls": 9,
+   "median_bytes": 13890,
+   "sessions": 9,
+   "sig": "bash:git diff HEAD",
+   "tool_output_tokens_est": 37049
+  },
+  {
+   "bytes": 108467,
+   "calls": 22,
+   "median_bytes": 4977,
+   "sessions": 22,
+   "sig": "skill:code-review",
+   "tool_output_tokens_est": 27116
+  },
+  {
+   "bytes": 89353,
+   "calls": 3,
+   "median_bytes": 29177,
+   "sessions": 3,
+   "sig": "bash:sed -n 23,85p <PATH.md> && sed -n 147,198p <PATH.md>",
+   "tool_output_tokens_est": 22338
+  },
+  {
+   "bytes": 76704,
+   "calls": 3,
+   "median_bytes": 22122,
+   "sessions": 3,
+   "sig": "bash:sed -n <STR> <PATH.md>",
+   "tool_output_tokens_est": 19176
+  },
+  {
+   "bytes": 64204,
+   "calls": 2,
+   "median_bytes": 32102,
+   "sessions": 2,
+   "sig": "bash:sed -n 23,197p <PATH.md>",
+   "tool_output_tokens_est": 16051
+  },
+  {
+   "bytes": 58265,
+   "calls": 1,
+   "median_bytes": 58265,
+   "sessions": 1,
+   "sig": "bash:git diff HEAD --stat && git diff HEAD && echo ======= && cat <PATH.h>",
+   "tool_output_tokens_est": 14566
+  },
+  {
+   "bytes": 56032,
+   "calls": 7,
+   "median_bytes": 6604,
+   "sessions": 2,
+   "sig": "read:src/models/*.cpp",
+   "tool_output_tokens_est": 14008
+  }
+ ]
+}

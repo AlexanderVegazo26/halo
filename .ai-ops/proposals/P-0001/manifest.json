@@ -1,0 +1,50 @@
+{
+ "authored": true,
+ "created": "2026-12-03",
+ "folds": [
+  "P-0010"
+ ],
+ "id": "P-0001",
+ "kind": "script",
+ "risk": "low",
+ "script": {
+  "args": [
+   "--lines N",
+   "--log N",
+   "--json",
+   "--dry-run"
+  ],
+  "created": "2026-12-03",
+  "guards_errors": [
+   "KE-003"
+  ],
+  "intent": "git",
+  "keywords": [
+   "status",
+   "context",
+   "orientation",
+   "branch",
+   "upstream",
+   "recent",
+   "commits",
+   "changes"
+  ],
+  "last_verified": "2026-12-03",
+  "name": "repo-context",
+  "path": "scripts/repo-context.sh",
+  "purpose": "Read-only checkout snapshot: branch or detached HEAD, upstream ahead/behind, changes, recent commits",
+  "replaces_patterns": [
+   "P-0001",
+   "P-0010"
+  ],
+  "risk": "low",
+  "usage_count": 0
+ },
+ "targets": [
+  ".ai-ops/tests/scripts/test_repo_context.sh",
+  "scripts/repo-context.sh"
+ ],
+ "tests": [
+  ".ai-ops/tests/scripts/test_repo_context.sh"
+ ]
+}

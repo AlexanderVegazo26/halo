@@ -1,0 +1,2914 @@
+[
+ {
+  "action": "script",
+  "class": "D2",
+  "error_sigs": [
+   "4d64839c19ba"
+  ],
+  "est_tokens_saved_30d": 217864,
+  "exact_variants": 11,
+  "examples": [
+   {
+    "session": "395c5ed7-006d-4930-bcde-13370ff94110",
+    "steps": [
+     "git status --short | head -50; git log --oneline -5; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   },
+   {
+    "session": "41da4d98-269e-4c99-adfb-5640f084cff8",
+    "steps": [
+     "git status --short | head -30; git log --oneline -5; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   },
+   {
+    "session": "55a1c7f6-b345-4563-ab6f-9fd74cc5facd",
+    "steps": [
+     "git status --short | head -30; git log --oneline -3; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   }
+  ],
+  "family": "bash:git status --short && head <N> && git log --oneline <N>",
+  "freq_30d": 8.0,
+  "hash": "ae61e3f147db",
+  "id": "P-0036",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git status --short && head <N> && git log --oneline <N> …(9 variants)",
+  "kind": "hot",
+  "last_ts": 1796295106.158,
+  "median_duration_ms": 308,
+  "median_output_bytes": 900,
+  "median_tokens": 30259,
+  "n_actions": 1,
+  "n_sessions": 16,
+  "n_subs": 4,
+  "occurrences": 16,
+  "priority": 163398,
+  "repeated_errors": [
+   "4d64839c19ba"
+  ],
+  "risk": "low",
+  "sessions": [
+   "395c5ed7-006d-4930-bcde-13370ff94110",
+   "41da4d98-269e-4c99-adfb-5640f084cff8",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "4eb3b5d8-abb1-4823-925f-af6deab149a7",
+   "55a1c7f6-b345-4563-ab6f-9fd74cc5facd",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "6703648e-e6d0-41df-ae84-4c70b78d3e5b",
+   "6f28f5bf-e179-434a-aab3-191e08326add",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "8c7e8b91-1a2d-4701-ad2b-e6e7c2a9b3b0",
+   "95817c9f-746e-4ea3-8706-c9d10c2e2275",
+   "b48a5d89-0389-4d33-b942-92eb1da99035",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "c9681816-0ad0-4264-a983-f51b3ef03716",
+   "cf956a68-2dc6-494a-bf96-a272c1a4779d",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd"
+  ],
+  "sig_variants": 9,
+  "status": "candidate",
+  "steps": [
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1"
+  ],
+  "success_rate": 0.5,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1",
+   "bash:git status --short && head <N> && git log --oneline <N> && git diff @{upstream}...HEAD --stat 2>&1 && tail <N> && git diff HEAD --stat && tail <N>",
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1 && git diff --stat HEAD && git diff --stat @{upstream}...HEAD <PATH>",
+   "bash:git status --short && head <N> && git log --oneline <N> && git diff <PATH> --stat && git diff HEAD --stat",
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1 && head <N>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "-30",
+    "-50"
+   ],
+   "0.1": [
+    "-5",
+    "-3"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [
+   "9eba135dbc32"
+  ],
+  "est_tokens_saved_30d": 71870,
+  "exact_variants": 56,
+  "examples": [
+   {
+    "session": "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+    "steps": [
+     "cat > /tmp/s105-edit.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count:\n        sys.exit(f\"{path}: anchor found {n}x, want {count}: {old[:60]!r}\")\n    p.write_text(s.replace(old, new))\nH = \"include/ha"
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit1.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count: sys.exit(f\"{path}: expected {count} match(es), got {n}: {old[:60]!r}\")\n    p."
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit5.py <<'EOF'\nimport pathlib\np = pathlib.Path(\"docs/cli.md\"); s = p.read_text()\nold = \"\"\"  a second line follows with this request's counts: draft tokens accepted of proposed (and the\n  rate), n-gram hits of lookups (`HALO_NGRAM_DR"
+    ]
+   }
+  ],
+  "family": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat",
+  "freq_30d": 28.0,
+  "hash": "74673a996d6f",
+  "id": "P-0002",
+  "intents": [
+   "git",
+   "test"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat …(24 variants)",
+  "kind": "hot",
+  "last_ts": 1795034320.206,
+  "median_duration_ms": 207,
+  "median_output_bytes": 311,
+  "median_tokens": 2852,
+  "n_actions": 1,
+  "n_sessions": 43,
+  "n_subs": 3,
+  "occurrences": 56,
+  "priority": 38752,
+  "repeated_errors": [
+   "9eba135dbc32"
+  ],
+  "risk": "low",
+  "sessions": [
+   "7c56c889-4810-47fa-9b3f-26da5b6a0edd",
+   "8013cd50-7527-428e-9079-8b00d4485d96",
+   "8d86b8d8-3524-4fb8-81a5-386ec98eb757",
+   "8df8fd3f-fc6c-46b0-a1df-eac351937e89",
+   "94556022-3e80-4b28-8734-0923bed23828",
+   "ad349aad-653f-464e-bd50-72d8aa2e7035",
+   "b087d9ab-cca0-465a-8363-52bf8a117047",
+   "b23cc1a5-5027-4734-899c-0b177d7b93c9",
+   "b283dc6e-4400-456c-869c-27a7504b9b15",
+   "b48a5d89-0389-4d33-b942-92eb1da99035",
+   "b66cf9ce-0646-4db2-9f90-698bed61062c",
+   "c5ca1193-181e-48d6-9606-b8668cd4c2c0",
+   "c648dd1f-bb2a-4307-942d-fa0192c2b233",
+   "d73e84ac-9ed4-448e-958a-65ee23a18c13",
+   "d8cba3f4-0fbd-40de-928b-74208e81823e",
+   "ef5183ce-f187-45bd-85bb-c1cfc9fc723b",
+   "efaaea23-f338-4384-878c-c64f9763a28c",
+   "f1350e47-e49c-48d2-a0fd-72c80f8b191e",
+   "f203993e-1e72-46a2-a17a-b478251bf242",
+   "f6f67fd3-f728-42fd-b5e1-663520ec174e"
+  ],
+  "sig_variants": 24,
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat"
+  ],
+  "success_rate": 0.964,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat && tail <N>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat && grep -n <STR> <PATH.cpp>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat && grep -n <STR> <PATH.cpp> && head <N>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat && awk <STR> <PATH.cpp>… && grep -n ColumnLimit .clang-format"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "/tmp/halo_edit.py",
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py",
+    "/tmp/s100-edit.py"
+   ],
+   "0.1": [
+    "/tmp/halo_edit.py",
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py",
+    "/tmp/s100-edit.py"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "compact-wrapper",
+  "class": "D0",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 20395,
+  "exact_variants": 1,
+  "examples": [
+   {
+    "session": "209c157b-1b13-4af2-8bd6-9d27f1b58035",
+    "steps": [
+     "git diff HEAD"
+    ]
+   },
+   {
+    "session": "4eb3b5d8-abb1-4823-925f-af6deab149a7",
+    "steps": [
+     "git diff HEAD"
+    ]
+   },
+   {
+    "session": "88716a2b-db09-4cc0-8061-fb42d34f506f",
+    "steps": [
+     "git diff HEAD"
+    ]
+   }
+  ],
+  "family": "bash:git diff HEAD",
+  "freq_30d": 4.5,
+  "hash": "ccf8ddc49e68",
+  "id": "P-0003",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git diff HEAD",
+  "kind": "hot",
+  "last_ts": 1796293785.574,
+  "median_duration_ms": 148,
+  "median_output_bytes": 13890,
+  "median_tokens": 5036,
+  "n_actions": 1,
+  "n_sessions": 9,
+  "n_subs": 1,
+  "occurrences": 9,
+  "priority": 20395,
+  "proposal": "proposals/P-0003",
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "209c157b-1b13-4af2-8bd6-9d27f1b58035",
+   "4eb3b5d8-abb1-4823-925f-af6deab149a7",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "8c7e8b91-1a2d-4701-ad2b-e6e7c2a9b3b0",
+   "b283dc6e-4400-456c-869c-27a7504b9b15",
+   "b48a5d89-0389-4d33-b942-92eb1da99035",
+   "cf956a68-2dc6-494a-bf96-a272c1a4779d",
+   "e8274fa9-c2d6-4bcc-9e98-bac84378379c",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd"
+  ],
+  "sig_variants": 1,
+  "status": "proposed",
+  "steps": [
+   "bash:git diff HEAD"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git diff HEAD"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [
+   "bf7d4fd2ba79",
+   "d242fb498a7d"
+  ],
+  "est_tokens_saved_30d": 43186,
+  "exact_variants": 42,
+  "examples": [
+   {
+    "session": "7fce2412-9633-4574-8005-686f73b498de",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; ls; wc -l next.md docs/next.md 2>/dev/null"
+    ]
+   },
+   {
+    "session": "f1350e47-e49c-48d2-a0fd-72c80f8b191e",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -5; ls; wc -l next.md docs/next.md 2>/dev/null"
+    ]
+   },
+   {
+    "session": "00ba9272-2e3f-47c0-a67a-6f26b4fd5aed",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; ls; ls docs | head -30"
+    ]
+   }
+  ],
+  "family": "bash:git fetch -q origin && cd <PATH> && git status --short",
+  "freq_30d": 21.0,
+  "hash": "5a6edfda3544",
+  "id": "P-0037",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git fetch -q origin && cd <PATH> && git status --short …(41 variants)",
+  "kind": "hot",
+  "last_ts": 1796297902.001,
+  "median_duration_ms": 4319,
+  "median_output_bytes": 636,
+  "median_tokens": 2285,
+  "n_actions": 1,
+  "n_sessions": 42,
+  "n_subs": 10,
+  "occurrences": 42,
+  "priority": 12334,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "7fce2412-9633-4574-8005-686f73b498de",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "83f218b6-35d0-413e-ba3e-031ae8af5032",
+   "867288a9-83a5-423f-bea3-7bdfb18ce030",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "8c7e8b91-1a2d-4701-ad2b-e6e7c2a9b3b0",
+   "8d86b8d8-3524-4fb8-81a5-386ec98eb757",
+   "9db53bed-573e-43a0-ab1e-904a1e208b41",
+   "ace9e822-75c8-4cd0-853b-dbd6e14c1f08",
+   "b2179edf-0268-40ef-9fe8-47212ecbca46",
+   "b52072e1-a10e-457e-8e42-98122ac48033",
+   "c599c883-9544-4c61-81db-3d2095d83ca5",
+   "c648dd1f-bb2a-4307-942d-fa0192c2b233",
+   "ce86f0a8-71d4-464e-bf79-82ae57d6cd47",
+   "d07cb208-d64b-45a9-ba7e-6ddfc577aa68",
+   "d73e84ac-9ed4-448e-958a-65ee23a18c13",
+   "dd7f32bc-d08f-4630-8835-1b0725d70043",
+   "e423d57a-b252-4e51-8a04-9cb4f30c815a",
+   "f1350e47-e49c-48d2-a0fd-72c80f8b191e",
+   "f6f67fd3-f728-42fd-b5e1-663520ec174e"
+  ],
+  "sig_variants": 41,
+  "status": "candidate",
+  "steps": [
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls && wc -l <PATH.md>…"
+  ],
+  "success_rate": 0.952,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls && wc -l <PATH.md>…",
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls && ls docs && head <N>",
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls <PATH> && grep -i <STR> && tail && grep -rl <STR> <PATH>… && head <N>",
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && grep -n -i <STR> <PATH.md> && head <N>",
+   "bash:git fetch -q origin && cd <PATH> && git status --short && head && git log --oneline <N> && git rev-parse <PATH> && git diff --stat"
+  ],
+  "varying_slots": {
+   "0.2": [
+    "-3",
+    "-5"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "script",
+  "class": "D1",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 10071,
+  "exact_variants": 2,
+  "examples": [
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short origin/main"
+    ]
+   },
+   {
+    "session": "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short origin/main"
+    ]
+   },
+   {
+    "session": "26bf2847-1e09-428f-a8a5-b7fea15ee44d",
+    "steps": [
+     "git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short origin/main"
+    ]
+   }
+  ],
+  "family": "bash:git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short <PATH>",
+  "freq_30d": 10.0,
+  "hash": "f6b2963a23ad",
+  "id": "P-0005",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short <PATH>",
+  "kind": "hot",
+  "last_ts": 1795033021.513,
+  "median_duration_ms": 4967,
+  "median_output_bytes": 7,
+  "median_tokens": 1119,
+  "n_actions": 1,
+  "n_sessions": 20,
+  "n_subs": 3,
+  "occurrences": 20,
+  "priority": 10071,
+  "proposal": "proposals/P-0005",
+  "repeated_errors": [],
+  "risk": "high",
+  "sessions": [
+   "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+   "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+   "26bf2847-1e09-428f-a8a5-b7fea15ee44d",
+   "36257bba-908f-438c-b4de-337d0b7ab1fa",
+   "395c5ed7-006d-4930-bcde-13370ff94110",
+   "3a820786-0807-4b8a-aa22-7b429b369246",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "57bbc840-62db-4eef-9281-1aaa4a6e4049",
+   "6f28f5bf-e179-434a-aab3-191e08326add",
+   "8d86b8d8-3524-4fb8-81a5-386ec98eb757",
+   "9ebbb92a-c6b0-42d0-ad61-0aa8972ceaaa",
+   "af268b5b-f2f5-43b6-9a80-1e256362db10",
+   "b52072e1-a10e-457e-8e42-98122ac48033",
+   "baf84db8-dc5f-4ec5-a5a0-dba40535a726",
+   "cf4166f4-8eaa-4e4b-bcca-9389803c31d5",
+   "d07cb208-d64b-45a9-ba7e-6ddfc577aa68",
+   "e8274fa9-c2d6-4bcc-9e98-bac84378379c",
+   "ee7f0a39-88cc-43d1-ba67-556520eedc60",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd",
+   "fc331051-70dd-4b26-8780-f53795829427"
+  ],
+  "sig_variants": 1,
+  "status": "proposed",
+  "steps": [
+   "bash:git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short <PATH>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git push -q origin HEAD:main && git fetch -q origin && git rev-parse --short <PATH>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 31298,
+  "exact_variants": 23,
+  "examples": [
+   {
+    "session": "002f1f3f-d4db-43b8-964e-d5034ab67687",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/s122_edit.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\ndef rep(old, new):\n    global s\n    n = s.count(old)\n    assert n == 1, (n, old[:80])\n    s = s.replace(old, new)\n\n# 1. verify embed: runs of adjacent device ids\nrep(\"\"\"   "
+    ]
+   },
+   {
+    "session": "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+    "steps": [
+     "cat > /tmp/edit_kvq.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\ndef rep(old, new):\n    global s\n    assert s.count(old) == 1, old[:80]\n    s = s.replace(old, new)\n\nrep(\"\"\"    Side(std::unique_ptr<hb::Backend> b, const halo::model::NormalizedModel& nm) : be(std::move(b)) {\n        model "
+    ]
+   },
+   {
+    "session": "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/edit_next.py <<'EOF'\nimport sys\np=sys.argv[1]; s=open(p).read()\no=\"(VkKv.*F16* / *Q8* / Quantized*). tok/s and quality vs fp32 at model level not measured (GPU busy) |\"\nassert s.count(o)==1\nn=(\"(VkKv.*F16* / *Q8* / Quantized*). **Model-lev"
+    ]
+   }
+  ],
+  "family": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat",
+  "freq_30d": 11.5,
+  "hash": "dc4314f24ce4",
+  "id": "P-0006",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat …(10 variants)",
+  "kind": "hot",
+  "last_ts": 1794998473.435,
+  "median_duration_ms": 190,
+  "median_output_bytes": 217,
+  "median_tokens": 3024,
+  "n_actions": 1,
+  "n_sessions": 18,
+  "n_subs": 3,
+  "occurrences": 23,
+  "priority": 9389,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "002f1f3f-d4db-43b8-964e-d5034ab67687",
+   "00ba9272-2e3f-47c0-a67a-6f26b4fd5aed",
+   "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+   "13c358d9-02d0-4f50-ad49-904cd2c13e49",
+   "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+   "2f5a5cf2-8896-43e4-9c79-d0a9e76d8d2c",
+   "3f6a9731-9c52-4880-9ad6-6931bc432ae1",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "867288a9-83a5-423f-bea3-7bdfb18ce030",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "9168bccb-57c9-4322-bb56-196e93a31777",
+   "9ebbb92a-c6b0-42d0-ad61-0aa8972ceaaa",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "d27b9508-f014-44a0-8fdf-f76ec094fb91",
+   "e22acef6-849d-45a3-8daf-a91518752328",
+   "fc331051-70dd-4b26-8780-f53795829427"
+  ],
+  "sig_variants": 10,
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat && grep -n <STR> <PATH.cpp> && head <N>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat && grep -n <STR> <PATH.h> && head",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat && git diff <PATH.cpp>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat && git diff && head <N>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "/tmp/s122_edit.py",
+    "/tmp/edit_kvq.py",
+    "/tmp/edit_next.py",
+    "/tmp/edit_tau.py",
+    "~/.cache/loop-tmp/q65/next.py"
+   ],
+   "0.1": [
+    "/tmp/s122_edit.py",
+    "/tmp/edit_kvq.py",
+    "/tmp/edit_next.py",
+    "/tmp/edit_tau.py",
+    "~/.cache/loop-tmp/q65/next.py"
+   ],
+   "0.2": [
+    "next.md",
+    "tests/unit/backend/test_vulkan_forward.cpp",
+    "src/models/qwen35.cpp",
+    "tests/unit/runtime/test_engine.cpp",
+    "tests/unit/vulkan/vk_test_util.h"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "observe",
+  "class": "D1",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 7857,
+  "exact_variants": 2,
+  "examples": [
+   {
+    "session": "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git push -q origin HEAD:main && git rev-parse --short origin/main"
+    ]
+   },
+   {
+    "session": "1105b4e3-b0a6-4913-9980-8174df93f453",
+    "steps": [
+     "git push -q origin HEAD:main && git rev-parse --short origin/main"
+    ]
+   },
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "git push -q origin HEAD:main && git rev-parse --short origin/main"
+    ]
+   }
+  ],
+  "family": "bash:git push -q origin HEAD:main && git rev-parse --short <PATH>",
+  "freq_30d": 7.5,
+  "hash": "2aa4a257bdbe",
+  "id": "P-0007",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git push -q origin HEAD:main && git rev-parse --short <PATH>",
+  "kind": "hot",
+  "last_ts": 1794952226.61,
+  "median_duration_ms": 4220,
+  "median_output_bytes": 7,
+  "median_tokens": 1164,
+  "n_actions": 1,
+  "n_sessions": 15,
+  "n_subs": 2,
+  "occurrences": 15,
+  "priority": 7857,
+  "repeated_errors": [],
+  "risk": "high",
+  "sessions": [
+   "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+   "1105b4e3-b0a6-4913-9980-8174df93f453",
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+   "2605186f-d5bb-4aac-bb65-4a217741690a",
+   "4eb3b5d8-abb1-4823-925f-af6deab149a7",
+   "59c293fd-6556-425d-a97c-e6a2f3ffbd0f",
+   "797789b3-75fe-4026-98c3-28d1bbc1c7ef",
+   "7ef2f05c-b626-41fe-8fd8-1f9df9ae81b6",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "94556022-3e80-4b28-8734-0923bed23828",
+   "b087d9ab-cca0-465a-8363-52bf8a117047",
+   "c3275c7b-9b49-4ed1-890b-5886e772d9e8",
+   "dd7f32bc-d08f-4630-8835-1b0725d70043"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:git push -q origin HEAD:main && git rev-parse --short <PATH>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git push -q origin HEAD:main && git rev-parse --short <PATH>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 25465,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+    "steps": [
+     "cat > /tmp/s105-edit.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count:\n        sys.exit(f\"{path}: anchor found {n}x, want {count}: {old[:60]!r}\")\n    p.write_text(s.replace(old, new))\nH = \"include/ha",
+     "cat > /tmp/s105-test.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/vulkan/test_vk_device.cpp\"); s = p.read_text()\ndef sub(old, new):\n    global s\n    n = s.count(old)\n    if n != 1: sys.exit(f\"anchor {n}x: {old[:70]!r}\")\n    s = s.replace(old, new)\nsub(\"\"\"// and every dependent dispatc"
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit1.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count: sys.exit(f\"{path}: expected {count} match(es), got {n}: {old[:60]!r}\")\n    p.",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit2.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/runtime/test_engine.cpp\"); s = p.read_text()\ni = s.index(\"\\nTEST_F(EngineTest, ZZExploreNgramHits)\")\ns = s[:i] + \"\\n\"  # the probe is the file's last test\ns += r'''\n// "
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit5.py <<'EOF'\nimport pathlib\np = pathlib.Path(\"docs/cli.md\"); s = p.read_text()\nold = \"\"\"  a second line follows with this request's counts: draft tokens accepted of proposed (and the\n  rate), n-gram hits of lookups (`HALO_NGRAM_DR",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit6.py <<'EOF'\nimport pathlib\ndef sub(path, old, new):\n    p = pathlib.Path(path); s = p.read_text()\n    assert s.count(old) == 1, (path, old[:70]); p.write_text(s.replace(old, new))\nsub(\"include/halo/runtime/engine.h\",\n\"\"\"    // Ad"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "7d747a354d98",
+  "id": "P-0008",
+  "intents": [
+   "git",
+   "run"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat ⟶ explore ⟶ bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>",
+  "kind": "sequence",
+  "last_ts": 1794964319.133,
+  "median_duration_ms": 701,
+  "median_tokens": 18863,
+  "n_actions": 2,
+  "n_sessions": 2,
+  "n_subs": 7,
+  "occurrences": 3,
+  "priority": 7639,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+   "0cf0ab34-0478-44c3-aa4a-9b42af884c18"
+  ],
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat",
+   "explore",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py"
+   ],
+   "0.1": [
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py"
+   ],
+   "1.0": [
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit2.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "1.1": [
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit2.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "1.2": [
+    "#include",
+    "#include <vector>"
+   ],
+   "1.3": [
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/runtime/test_engine.cpp",
+    "src/runtime/engine.cpp"
+   ],
+   "1.4": [
+    "-20",
+    "-30",
+    "-2"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 23637,
+  "exact_variants": 14,
+  "examples": [
+   {
+    "session": "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+    "steps": [
+     "cat > /tmp/s105-test.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/vulkan/test_vk_device.cpp\"); s = p.read_text()\ndef sub(old, new):\n    global s\n    n = s.count(old)\n    if n != 1: sys.exit(f\"anchor {n}x: {old[:70]!r}\")\n    s = s.replace(old, new)\nsub(\"\"\"// and every dependent dispatc"
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit2.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/runtime/test_engine.cpp\"); s = p.read_text()\ni = s.index(\"\\nTEST_F(EngineTest, ZZExploreNgramHits)\")\ns = s[:i] + \"\\n\"  # the probe is the file's last test\ns += r'''\n// "
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit6.py <<'EOF'\nimport pathlib\ndef sub(path, old, new):\n    p = pathlib.Path(path); s = p.read_text()\n    assert s.count(old) == 1, (path, old[:70]); p.write_text(s.replace(old, new))\nsub(\"include/halo/runtime/engine.h\",\n\"\"\"    // Ad"
+    ]
+   }
+  ],
+  "family": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp>",
+  "freq_30d": 7.0,
+  "hash": "4ab794bb772f",
+  "id": "P-0009",
+  "intents": [
+   "git",
+   "run"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> …(9 variants)",
+  "kind": "hot",
+  "last_ts": 1795007752.394,
+  "median_duration_ms": 217,
+  "median_output_bytes": 303,
+  "median_tokens": 3752,
+  "n_actions": 1,
+  "n_sessions": 10,
+  "n_subs": 4,
+  "occurrences": 14,
+  "priority": 7091,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+   "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+   "395c5ed7-006d-4930-bcde-13370ff94110",
+   "574f2713-1bdc-4fe6-bb9e-4a51efa136ce",
+   "57bbc840-62db-4eef-9281-1aaa4a6e4049",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "b087d9ab-cca0-465a-8363-52bf8a117047",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "cf4166f4-8eaa-4e4b-bcca-9389803c31d5",
+   "efaaea23-f338-4384-878c-c64f9763a28c"
+  ],
+  "sig_variants": 9,
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N> && grep -n <STR> <PATH.cpp>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && sed -n 1,40p && grep -n <STR> && head",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && git diff --stat"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "/tmp/halo_edit2.py",
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "0.1": [
+    "/tmp/halo_edit2.py",
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "0.2": [
+    "#include",
+    "#include <vector>",
+    "^#include"
+   ],
+   "0.3": [
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/runtime/test_engine.cpp",
+    "src/runtime/engine.cpp",
+    "tests/unit/vulkan/test_vk_ops.cpp"
+   ],
+   "0.4": [
+    "-30",
+    "-20",
+    "-2"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "script",
+  "class": "D2",
+  "error_sigs": [
+   "7a766511ab12"
+  ],
+  "est_tokens_saved_30d": 6490,
+  "exact_variants": 6,
+  "examples": [
+   {
+    "session": "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+    "steps": [
+     "git status --short | head; git log --oneline -1; git -C ~/Documents/repos/personal/halo log --oneline -3 origin/main; cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null; wc -l next.md docs/next.md 2>/dev/null"
+    ]
+   },
+   {
+    "session": "571784d6-0edf-41f1-bdfb-c73545092dc1",
+    "steps": [
+     "git status --short | head; git log --oneline -3; git fetch -q origin && git rev-parse --short origin/main && ls; find . -iname 'next.md' -not -path './node_modules/*' | head; cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null"
+    ]
+   },
+   {
+    "session": "c9681816-0ad0-4264-a983-f51b3ef03716",
+    "steps": [
+     "git status --short | head; git log --oneline -1; git fetch -q origin && git log --oneline -1 origin/main; ls docs | head -30; grep -n \"^#\\|^- \\[ \\]\\|^[0-9]*\\. \" docs/next.md 2>/dev/null | head -60 || find . -name next.md -not -path './build*'"
+    ]
+   }
+  ],
+  "family": "bash:git status --short && head && git log --oneline <N>",
+  "freq_30d": 3.0,
+  "hash": "9a18892fcb52",
+  "id": "P-0010",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git status --short && head && git log --oneline <N> …(6 variants)",
+  "kind": "hot",
+  "last_ts": 1795086464.984,
+  "median_duration_ms": 1022,
+  "median_output_bytes": 394,
+  "median_tokens": 2404,
+  "merged_into": "P-0001",
+  "n_actions": 1,
+  "n_sessions": 6,
+  "n_subs": 6,
+  "occurrences": 6,
+  "priority": 5406,
+  "proposal": "proposals/P-0001",
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+   "571784d6-0edf-41f1-bdfb-c73545092dc1",
+   "c9681816-0ad0-4264-a983-f51b3ef03716",
+   "ca6b9a26-12aa-4bff-8530-e00c40aff6c3",
+   "edd6bf6e-dc19-4eb1-9611-bc352eb7bc86",
+   "f203993e-1e72-46a2-a17a-b478251bf242"
+  ],
+  "sig_variants": 6,
+  "status": "proposed",
+  "steps": [
+   "bash:git status --short && head && git log --oneline <N> && git -C <PATH> log --oneline <N> <PATH> && cat <PATH>… && wc -l <PATH.md>…"
+  ],
+  "success_rate": 0.833,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git status --short && head && git log --oneline <N> && git -C <PATH> log --oneline <N> <PATH> && cat <PATH>… && wc -l <PATH.md>…",
+   "bash:git status --short && head && git log --oneline <N> && git fetch -q origin && git rev-parse --short <PATH> && ls && find . -iname <PATH.md> -not -path <PATH> && head && cat <PATH>…",
+   "bash:git status --short && head && git log --oneline <N> && git fetch -q origin && git log --oneline <N> <PATH> && ls docs && head <N> && grep -n <STR> <PATH.md>… && head <N> && find . -name <PATH.md> -not -path <PATH>",
+   "bash:git status --short && head && git log --oneline <N> && git rev-parse --abbrev-ref HEAD && ls && head <N> && wc -c <PATH.md>… && grep -n <STR> <PATH.md> && head <N>",
+   "bash:git status --short && head && git log --oneline <N> && git -C <PATH> fetch -q origin && git rev-parse --short <PATH> && cat <PATH>… && for f in <PATH> && do echo <STR> && done"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 15677,
+  "exact_variants": 13,
+  "examples": [
+   {
+    "session": "0514b395-449b-4070-a288-83ec54d5b951",
+    "steps": [
+     "edit:tests/unit/speculative/test_vulkan_speculative.cpp",
+     "edit:tests/unit/speculative/test_vulkan_speculative.cpp"
+    ]
+   },
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "edit:tests/unit/vulkan/test_vk_head.cpp",
+     "edit:tests/unit/vulkan/test_vk_head.cpp"
+    ]
+   },
+   {
+    "session": "216d4e19-770b-440e-93de-173538ab0b2b",
+    "steps": [
+     "edit:tests/unit/profiling/test_security_m4.cpp",
+     "edit:tests/unit/profiling/test_security_m4.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 10.5,
+  "hash": "19de70f14f58",
+  "id": "P-0013",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:tests/unit/*.cpp ⟶ edit:tests/unit/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1796293749.007,
+  "median_duration_ms": 4237,
+  "median_tokens": 1659,
+  "n_actions": 2,
+  "n_sessions": 15,
+  "n_subs": 2,
+  "occurrences": 21,
+  "priority": 4703,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0514b395-449b-4070-a288-83ec54d5b951",
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "216d4e19-770b-440e-93de-173538ab0b2b",
+   "2626f508-f1c0-4fea-91de-6eae7e0ca21e",
+   "2c67e7bb-2196-4dd8-b5aa-dbb9d589d26f",
+   "41da4d98-269e-4c99-adfb-5640f084cff8",
+   "6560d8e3-fffc-4aaa-ba69-165d67e62093",
+   "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+   "8c7e8b91-1a2d-4701-ad2b-e6e7c2a9b3b0",
+   "a2c24e39-66e9-4d8b-bb80-84e4fa12ae8f",
+   "ace9e822-75c8-4cd0-853b-dbd6e14c1f08",
+   "ad7ad4dc-be0b-44ab-b00f-2893d392637f",
+   "e423d57a-b252-4e51-8a04-9cb4f30c815a",
+   "f3e98765-45bc-4dcf-a44a-40dc6c4f53a5",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:tests/unit/*.cpp",
+   "edit:tests/unit/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "tests/unit/cli/test_cli.cpp",
+    "tests/unit/speculative/test_vulkan_speculative.cpp",
+    "tests/unit/template/test_template.cpp",
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/vulkan/test_vk_layer.cpp"
+   ],
+   "1.0": [
+    "tests/unit/cli/test_cli.cpp",
+    "tests/unit/speculative/test_vulkan_speculative.cpp",
+    "tests/unit/template/test_template.cpp",
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/vulkan/test_vk_layer.cpp"
+   ]
+  },
+  "view": "gapped"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 15371,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+    "steps": [
+     "cat > /tmp/s105-edit.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count:\n        sys.exit(f\"{path}: anchor found {n}x, want {count}: {old[:60]!r}\")\n    p.write_text(s.replace(old, new))\nH = \"include/ha",
+     "cat > /tmp/s105-test.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/vulkan/test_vk_device.cpp\"); s = p.read_text()\ndef sub(old, new):\n    global s\n    n = s.count(old)\n    if n != 1: sys.exit(f\"anchor {n}x: {old[:70]!r}\")\n    s = s.replace(old, new)\nsub(\"\"\"// and every dependent dispatc"
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit1.py <<'EOF'\nimport sys, pathlib\ndef sub(path, old, new, count=1):\n    p = pathlib.Path(path); s = p.read_text()\n    n = s.count(old)\n    if n != count: sys.exit(f\"{path}: expected {count} match(es), got {n}: {old[:60]!r}\")\n    p.",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit2.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(\"tests/unit/runtime/test_engine.cpp\"); s = p.read_text()\ni = s.index(\"\\nTEST_F(EngineTest, ZZExploreNgramHits)\")\ns = s[:i] + \"\\n\"  # the probe is the file's last test\ns += r'''\n// "
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit5.py <<'EOF'\nimport pathlib\np = pathlib.Path(\"docs/cli.md\"); s = p.read_text()\nold = \"\"\"  a second line follows with this request's counts: draft tokens accepted of proposed (and the\n  rate), n-gram hits of lookups (`HALO_NGRAM_DR",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/halo_edit6.py <<'EOF'\nimport pathlib\ndef sub(path, old, new):\n    p = pathlib.Path(path); s = p.read_text()\n    assert s.count(old) == 1, (path, old[:70]); p.write_text(s.replace(old, new))\nsub(\"include/halo/runtime/engine.h\",\n\"\"\"    // Ad"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "29ce6164fd04",
+  "id": "P-0011",
+  "intents": [
+   "git",
+   "run"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat ⟶ bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>",
+  "kind": "sequence",
+  "last_ts": 1794964319.133,
+  "median_duration_ms": 340,
+  "median_tokens": 11386,
+  "n_actions": 2,
+  "n_sessions": 2,
+  "n_subs": 7,
+  "occurrences": 3,
+  "priority": 4611,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+   "0cf0ab34-0478-44c3-aa4a-9b42af884c18"
+  ],
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && git diff --stat",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> && grep -n <STR> <PATH.cpp> && head <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py"
+   ],
+   "0.1": [
+    "/tmp/s105-edit.py",
+    "/tmp/halo_edit1.py",
+    "/tmp/halo_edit5.py"
+   ],
+   "1.0": [
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit2.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "1.1": [
+    "/tmp/s105-test.py",
+    "/tmp/halo_edit2.py",
+    "/tmp/halo_edit6.py"
+   ],
+   "1.2": [
+    "#include",
+    "#include <vector>"
+   ],
+   "1.3": [
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/runtime/test_engine.cpp",
+    "src/runtime/engine.cpp"
+   ],
+   "1.4": [
+    "-20",
+    "-30",
+    "-2"
+   ]
+  },
+  "view": "gapped"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [
+   "69f1f254b74c"
+  ],
+  "est_tokens_saved_30d": 16310,
+  "exact_variants": 6,
+  "examples": [
+   {
+    "session": "1105b4e3-b0a6-4913-9980-8174df93f453",
+    "steps": [
+     "git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; git remote -v | head -1; ls; ls tests/unit/api | head -50"
+    ]
+   },
+   {
+    "session": "20a1123e-24f7-4c17-a5ad-ed1fe34c14a2",
+    "steps": [
+     "git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; git remote -v | head -1; which clang-tidy clang-tidy-21 run-clang-tidy-21 2>&1; ls .clang-tidy .clang-format 2>&1; ls .github/workflows; ls"
+    ]
+   },
+   {
+    "session": "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+    "steps": [
+     "git status --short | head && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -1 && git cherry-pick 1fa3222 a74766d 2>&1 | tail -3 && git log --oneline -3 && cat CLAUDE.md AGENTS.md 2>/dev/null | head -60"
+    ]
+   }
+  ],
+  "family": "bash:git status --short && head && git reset -q --hard",
+  "freq_30d": 3.0,
+  "hash": "e1c16b0619bb",
+  "id": "P-0012",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git status --short && head && git reset -q --hard …(6 variants)",
+  "kind": "hot",
+  "last_ts": 1794634728.234,
+  "median_duration_ms": 1034,
+  "median_output_bytes": 644,
+  "median_tokens": 6041,
+  "n_actions": 1,
+  "n_sessions": 6,
+  "n_subs": 11,
+  "occurrences": 6,
+  "priority": 4076,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "1105b4e3-b0a6-4913-9980-8174df93f453",
+   "20a1123e-24f7-4c17-a5ad-ed1fe34c14a2",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "94161c15-17ce-487b-bc0f-954863dab1a2",
+   "ad7ad4dc-be0b-44ab-b00f-2893d392637f",
+   "f6a73757-903f-469a-b770-487dd506c195"
+  ],
+  "sig_variants": 6,
+  "status": "candidate",
+  "steps": [
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote -v && head <N> && ls && ls <PATH> && head <N>"
+  ],
+  "success_rate": 0.833,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote -v && head <N> && ls && ls <PATH> && head <N>",
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote -v && head <N> && which clang-tidy clang-tidy-21 run-clang-tidy-21 2>&1 && ls .clang-tidy .clang-format 2>&1 && ls <PATH> && ls",
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git cherry-pick <ID> <ID> 2>&1 && tail <N> && git log --oneline <N> && cat <PATH.md>… && head <N>",
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log <N> --oneline && git remote -v && head <N> && which clang-tidy clang-tidy-21 run-clang-tidy-21 2>&1 && ls && cat <PATH.md>… && head <N>",
+   "bash:git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote get-url origin && ls && which clang-tidy clang-tidy-21 run-clang-tidy-21 2>&1"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 13320,
+  "exact_variants": 10,
+  "examples": [
+   {
+    "session": "209c157b-1b13-4af2-8bd6-9d27f1b58035",
+    "steps": [
+     "cat > ~/.cache/halo-loop/s94/edit_host.py <<'EOF'\n# usage: python3 edit_host.py <halo root>  -- host side of the on-the-fly fused norm (no LDS cap)\nimport pathlib, sys\nr = pathlib.Path(sys.argv[1])\nedits = {\n \"backends/vulkan/src/ops.cpp\": [\n  (\"#include <initializer_list>\\n\", \"#include <initializer"
+    ]
+   },
+   {
+    "session": "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+    "steps": [
+     "cat > /tmp/halo-fix2.py <<'PYEOF'\nimport pathlib, sys\nroot = pathlib.Path(sys.argv[1])\ndef sub(path, old, new, count=1):\n    p = root / path; s = p.read_text()\n    assert s.count(old) == count, (path, old[:70], s.count(old))\n    p.write_text(s.replace(old, new))\nsub(\"tools/halo/bench.cpp\", \"runtime:"
+    ]
+   },
+   {
+    "session": "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > ~/.cache/halo-loop/s102/docs2.py <<'EOF'\n# Usage: python3 docs2.py <halo worktree>: marks the next.md step-4 import_ro item done.\nimport sys, pathlib\np = pathlib.Path(sys.argv[1]) / \"next.md\"; s = p.read_text()\nold = \"Give the interface a strea"
+    ]
+   }
+  ],
+  "family": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat",
+  "freq_30d": 5.0,
+  "hash": "f69f87159c12",
+  "id": "P-0015",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat …(6 variants)",
+  "kind": "hot",
+  "last_ts": 1796298001.516,
+  "median_duration_ms": 200,
+  "median_output_bytes": 595,
+  "median_tokens": 2960,
+  "n_actions": 1,
+  "n_sessions": 7,
+  "n_subs": 3,
+  "occurrences": 10,
+  "priority": 3996,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "209c157b-1b13-4af2-8bd6-9d27f1b58035",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "78bf21a8-5095-4493-bafc-1368b5067085",
+   "9db53bed-573e-43a0-ab1e-904a1e208b41",
+   "ebae39c1-fbe6-403d-ba98-4827859976e8",
+   "fc331051-70dd-4b26-8780-f53795829427"
+  ],
+  "sig_variants": 6,
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat && grep -rn -cpu.tar|cpu build|cpu archive <PATH.md> docs .github && head",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat && grep -n <STR> <PATH.cpp> && sed -n 1,5p",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat && sed -n 76,100p <PATH>",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py> . && git diff --stat && git diff -- src backends include && head <N>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "~/.cache/halo-loop/s94/edit_host.py",
+    "/tmp/halo-fix2.py",
+    "~/.cache/halo-loop/s102/docs2.py",
+    "~/.cache/halo-loop/s102/review_fix.py",
+    "/tmp/halo_cm_edit.py"
+   ],
+   "0.1": [
+    "~/.cache/halo-loop/s94/edit_host.py",
+    "/tmp/halo-fix2.py",
+    "~/.cache/halo-loop/s102/docs2.py",
+    "~/.cache/halo-loop/s102/review_fix.py",
+    "/tmp/halo_cm_edit.py"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 12842,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+    "steps": [
+     "edit:tests/unit/runtime/test_engine.cpp",
+     "cat > /tmp/q65s22_edit.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\nold1 = \"    std::vector<GenerateResult> con(2);\\n    std::barrier start(2);\\n\"\nassert s.count(old1) == 1, s.count(old1)\ns = s.replace(old1, \"    const halo::runtime::EngineStats sb0 = e->stats();\\n\" + old1)\nold2 = \"    t"
+    ]
+   },
+   {
+    "session": "83b1f571-350d-4334-bb3c-4d7f7786f941",
+    "steps": [
+     "edit:tests/unit/vulkan/test_vk_kv.cpp",
+     "cat > /tmp/halo_q8fix.py <<'EOF'\nimport sys, pathlib\nroot = pathlib.Path(sys.argv[1])\nedits = [\n (\"backends/vulkan/shaders/common/kv_write_quant_main.glsl\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -127, 127) (all zero when max|x| = 0).\\n\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -1"
+    ]
+   },
+   {
+    "session": "fc331051-70dd-4b26-8780-f53795829427",
+    "steps": [
+     "edit:tests/unit/vulkan/test_vk_kv.cpp",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/edit_kv.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\nold1 = \"\"\"    const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.hd));\n    std::vector<const float*> kt, vt;\n    const hc::PagedRows kp = f"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "c469e1ccc291",
+  "id": "P-0014",
+  "intents": [
+   "edit",
+   "git"
+  ],
+  "key": "edit:tests/unit/*.cpp ⟶ explore ⟶ bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat",
+  "kind": "sequence",
+  "last_ts": 1794697841.87,
+  "median_duration_ms": 1311,
+  "median_tokens": 9513,
+  "n_actions": 2,
+  "n_sessions": 3,
+  "n_subs": 4,
+  "occurrences": 3,
+  "priority": 3852,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "fc331051-70dd-4b26-8780-f53795829427"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:tests/unit/*.cpp",
+   "explore",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "tests/unit/vulkan/test_vk_kv.cpp",
+    "tests/unit/runtime/test_engine.cpp"
+   ],
+   "1.0": [
+    "/tmp/q65s22_edit.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/edit_kv.py"
+   ],
+   "1.1": [
+    "/tmp/q65s22_edit.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/edit_kv.py"
+   ],
+   "1.2": [
+    "tests/unit/runtime/test_engine.cpp",
+    "~/Documents/repos/personal/.repo-loop/wt/halo",
+    "tests/unit/vulkan/test_vk_kv.cpp"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 11435,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/models/test_backend_gate.cpp"
+    ]
+   },
+   {
+    "session": "ebae39c1-fbe6-403d-ba98-4827859976e8",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/backend/test_vulkan_backend.cpp"
+    ]
+   },
+   {
+    "session": "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/speculative/test_vulkan_speculative.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "7d9ad8b8c4fb",
+  "id": "P-0016",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:src/models/*.cpp ⟶ explore ⟶ edit:tests/unit/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1794678091.012,
+  "median_duration_ms": 2061,
+  "median_tokens": 8471,
+  "n_actions": 2,
+  "n_sessions": 3,
+  "n_subs": 2,
+  "occurrences": 3,
+  "priority": 3430,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+   "ebae39c1-fbe6-403d-ba98-4827859976e8",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:src/models/*.cpp",
+   "explore",
+   "edit:tests/unit/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "1.0": [
+    "tests/unit/models/test_backend_gate.cpp",
+    "tests/unit/backend/test_vulkan_backend.cpp",
+    "tests/unit/speculative/test_vulkan_speculative.cpp"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 10157,
+  "exact_variants": 9,
+  "examples": [
+   {
+    "session": "1743824e-b1a0-4c62-808f-bb62d809a7cf",
+    "steps": [
+     "python3 - <<'EOF'\ndef edit(p, pairs):\n    s=open(p).read()\n    for a,b in pairs:\n        assert s.count(a)==1, (p,a[:60])\n        s=s.replace(a,b)\n    open(p,'w').write(s)\n\nedit('backends/vulkan/src/ops_head.cpp', [(\n'''    HALO_CHECK(g.gate_n_v == 0, ErrorCode::Unsupported, \"{}: the GDN gates epilo"
+    ]
+   },
+   {
+    "session": "1743824e-b1a0-4c62-808f-bb62d809a7cf",
+    "steps": [
+     "python3 - <<'EOF'\ndef edit(p, pairs):\n    s=open(p).read()\n    for a,b in pairs:\n        assert s.count(a)==1, (p,a[:70])\n        s=s.replace(a,b)\n    open(p,'w').write(s)\nedit('include/halo/backends/vulkan/ops.h', [(\n'''    [[nodiscard]] std::uint32_t fused_norm_max_cols() const noexcept;''',\n'''  "
+    ]
+   },
+   {
+    "session": "20a1123e-24f7-4c17-a5ad-ed1fe34c14a2",
+    "steps": [
+     "python3 - <<'EOF'\np='tests/unit/perf/test_decode_budget.cpp'\ns=open(p).read()\ns=s.replace('''// Single-threaded, one sequence, no MTP.\nstd::unique_ptr<halo::runtime::Engine> make_engine(const std::filesystem::path& path, bool prefix_cache,\n                                                   const hal"
+    ]
+   }
+  ],
+  "family": "bash:python3 - <<<HEREDOC> && grep -n <STR> <PATH.cpp>",
+  "freq_30d": 4.5,
+  "hash": "f90bc4f31b5a",
+  "id": "P-0024",
+  "intents": [
+   "run"
+  ],
+  "key": "bash:python3 - <<<HEREDOC> && grep -n <STR> <PATH.cpp>",
+  "kind": "hot",
+  "last_ts": 1796297030.572,
+  "median_duration_ms": 267,
+  "median_output_bytes": 265,
+  "median_tokens": 2508,
+  "n_actions": 1,
+  "n_sessions": 7,
+  "n_subs": 2,
+  "occurrences": 9,
+  "priority": 3047,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "1743824e-b1a0-4c62-808f-bb62d809a7cf",
+   "20a1123e-24f7-4c17-a5ad-ed1fe34c14a2",
+   "62580c77-a979-4049-aba2-dc89b930f467",
+   "b0020f22-4ac4-4dd0-a54f-23e21789ed86",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "ed4bee06-d1c9-484e-9e1c-f7c846620160",
+   "efaaea23-f338-4384-878c-c64f9763a28c"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:python3 - <<<HEREDOC> && grep -n <STR> <PATH.cpp>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:python3 - <<<HEREDOC> && grep -n <STR> <PATH.cpp>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "LM_HEAD: the GDN",
+    "bool has_plain_ffn = false",
+    "max_sequences",
+    "^#include",
+    "conversation"
+   ],
+   "0.1": [
+    "tests/unit/perf/test_decode_budget.cpp",
+    "tests/fuzz/fuzz_chat_template.cpp",
+    "src/backend/*.cpp",
+    "src/models/qwen35.cpp",
+    "tests/unit/backend/test_vulkan_forward.cpp"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "observe",
+  "class": "D1",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 2937,
+  "exact_variants": 2,
+  "examples": [
+   {
+    "session": "0f39c251-1891-4bec-a344-317e1111ff8c",
+    "steps": [
+     "git push -q origin HEAD:main && git log --oneline -1 origin/main"
+    ]
+   },
+   {
+    "session": "210d8e38-49d3-40f4-b32d-778a4c1f9901",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git push -q origin HEAD:main && git log --oneline -1 origin/main"
+    ]
+   },
+   {
+    "session": "30a9e71a-a3be-4836-a436-4d5082b3c878",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git push -q origin HEAD:main && git log --oneline -1 origin/main"
+    ]
+   }
+  ],
+  "family": "bash:git push -q origin HEAD:main && git log --oneline <N> <PATH>",
+  "freq_30d": 3.0,
+  "hash": "1701d2e715f0",
+  "id": "P-0017",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git push -q origin HEAD:main && git log --oneline <N> <PATH>",
+  "kind": "hot",
+  "last_ts": 1794978957.373,
+  "median_duration_ms": 6014,
+  "median_output_bytes": 85,
+  "median_tokens": 1088,
+  "n_actions": 1,
+  "n_sessions": 6,
+  "n_subs": 2,
+  "occurrences": 6,
+  "priority": 2937,
+  "repeated_errors": [],
+  "risk": "high",
+  "sessions": [
+   "0f39c251-1891-4bec-a344-317e1111ff8c",
+   "210d8e38-49d3-40f4-b32d-778a4c1f9901",
+   "30a9e71a-a3be-4836-a436-4d5082b3c878",
+   "574f2713-1bdc-4fe6-bb9e-4a51efa136ce",
+   "7fce2412-9633-4574-8005-686f73b498de",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:git push -q origin HEAD:main && git log --oneline <N> <PATH>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git push -q origin HEAD:main && git log --oneline <N> <PATH>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 9067,
+  "exact_variants": 10,
+  "examples": [
+   {
+    "session": "210d8e38-49d3-40f4-b32d-778a4c1f9901",
+    "steps": [
+     "git fetch -q origin && git remote -v | head -1; cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; ls; sed -n 918,977p ~/Documents/repos/personal/.repo-loop/state.md | cut -c1-600"
+    ]
+   },
+   {
+    "session": "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+    "steps": [
+     "git fetch -q origin && git remote -v | head -1 && git log --oneline -3 origin/main; cd ~/Documents/repos/personal/halo-gpu && git status --short | head; git log --oneline -4 feat/vulkan-default-backend; git diff --stat origin/main...feat/vulkan-default-backend"
+    ]
+   },
+   {
+    "session": "57bbc840-62db-4eef-9281-1aaa4a6e4049",
+    "steps": [
+     "git fetch -q origin && git remote -v | head -1; cd ~/Documents/repos/personal/.repo-loop/wt/halo && git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -1; grep -n 'draft_tokens\\|accepted_draft' src/api/generation.cpp | head -"
+    ]
+   }
+  ],
+  "family": "bash:git fetch -q origin && git remote -v && head <N>",
+  "freq_30d": 5.0,
+  "hash": "9dce7eb04487",
+  "id": "P-0018",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git fetch -q origin && git remote -v && head <N> …(10 variants)",
+  "kind": "hot",
+  "last_ts": 1794969523.503,
+  "median_duration_ms": 4332,
+  "median_output_bytes": 665,
+  "median_tokens": 2015,
+  "n_actions": 1,
+  "n_sessions": 10,
+  "n_subs": 11,
+  "occurrences": 10,
+  "priority": 2720,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "210d8e38-49d3-40f4-b32d-778a4c1f9901",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "57bbc840-62db-4eef-9281-1aaa4a6e4049",
+   "6f28f5bf-e179-434a-aab3-191e08326add",
+   "90258ded-c671-4689-88a7-10d60c8ceba2",
+   "af268b5b-f2f5-43b6-9a80-1e256362db10",
+   "b087d9ab-cca0-465a-8363-52bf8a117047",
+   "b98ca0ce-3f4d-4839-8426-566149923dd3",
+   "f72f1542-7699-41bd-8f1a-bae39b52a9b4",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "sig_variants": 10,
+  "status": "candidate",
+  "steps": [
+   "bash:git fetch -q origin && git remote -v && head <N> && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls && sed -n 918,977p <PATH.md> && cut -c1-600"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git fetch -q origin && git remote -v && head <N> && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls && sed -n 918,977p <PATH.md> && cut -c1-600",
+   "bash:git fetch -q origin && git remote -v && head <N> && git log --oneline <N> <PATH> && cd <PATH> && git status --short && head && git log --oneline <N> <PATH> && git diff --stat <PATH>",
+   "bash:git fetch -q origin && git remote -v && head <N> && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && grep -n <STR> <PATH.cpp> && head <N>",
+   "bash:git fetch -q origin && git remote -v && head <N> && cd <PATH> && git status --short && head && git log --oneline <N> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N>",
+   "bash:git fetch -q origin && git remote -v && head <N> && cd <PATH> && git status --short && head && git log --oneline <N> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && sed -n <STR> <PATH.yml> && grep -n -A12 <STR>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 8748,
+  "exact_variants": 12,
+  "examples": [
+   {
+    "session": "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+    "steps": [
+     "git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -1 && grep -n -i -E 'query|timing|split|8192|4096|# wait' backends/vulkan/src/stream.cpp | head -80; wc -l backends/vulkan/src/stream.cpp"
+    ]
+   },
+   {
+    "session": "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+    "steps": [
+     "git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -1 && git remote -v | head -1; grep -rn 'HALO_KV_FP16\\|HALO_KV_TYPE' --include=*.cpp --include=*.h . | grep -v '^./build' | head -30"
+    ]
+   },
+   {
+    "session": "26bf2847-1e09-428f-a8a5-b7fea15ee44d",
+    "steps": [
+     "git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -1 && sed -n 10,30p tests/unit/tensor/test_dtype.cpp && echo ---- && sed -n 50,70p tests/unit/hardware/test_discovery.cpp && echo ---- && sed -n 220,236p tests/unit/tokenizer/test_tokenizer.cpp && echo"
+    ]
+   }
+  ],
+  "family": "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH>",
+  "freq_30d": 6.0,
+  "hash": "aac8452e30d3",
+  "id": "P-0019",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> …(12 variants)",
+  "kind": "hot",
+  "last_ts": 1794974931.594,
+  "median_duration_ms": 1266,
+  "median_output_bytes": 2801,
+  "median_tokens": 1620,
+  "n_actions": 1,
+  "n_sessions": 12,
+  "n_subs": 7,
+  "occurrences": 12,
+  "priority": 2624,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "02f9868f-a5f7-4192-b116-dc18ca3ed7a8",
+   "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+   "26bf2847-1e09-428f-a8a5-b7fea15ee44d",
+   "3440911c-ace0-44b2-8549-41e9e66d77c2",
+   "59c293fd-6556-425d-a97c-e6a2f3ffbd0f",
+   "86bc82c2-fc79-44db-8a9b-a933b412219d",
+   "8a891ce2-d0d0-4c39-90a5-c8b184d5005f",
+   "d87f3eda-c2ee-45ac-843b-e59dfcd59246",
+   "e2258961-5bce-49b0-b1e3-b47bee2ff4b8",
+   "e8274fa9-c2d6-4bcc-9e98-bac84378379c",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd",
+   "faa8b205-cc11-489b-b8bb-ecb74a33d6fa"
+  ],
+  "sig_variants": 12,
+  "status": "candidate",
+  "steps": [
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && grep -n -i -E <STR> <PATH.cpp> && head <N> && wc -l <PATH.cpp>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && grep -n -i -E <STR> <PATH.cpp> && head <N> && wc -l <PATH.cpp>",
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote -v && head <N> && grep -rn <STR> --include=*.cpp --include=*.h . && grep -v <PATH> && head <N>",
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && sed -n 10,30p <PATH.cpp> && echo ---- && sed -n 50,70p <PATH.cpp> && echo ---- && sed -n 220,236p <PATH.cpp> && echo ---- && sed -n 420,440p <PATH.cpp>",
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote get-url origin && grep -n -B2 -A8 -i httplib <PATH> && gh release view v0.64.0 -R <PATH> --json body -q .body && head <N>",
+   "bash:git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log <N> --oneline && git remote -v && head <N> && cat <PATH.md>… && head <N> && ls && ls <PATH>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "observe",
+  "class": "D0",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 2443,
+  "exact_variants": 1,
+  "examples": [
+   {
+    "session": "2626f508-f1c0-4fea-91de-6eae7e0ca21e",
+    "steps": [
+     "git push -q origin HEAD:main && git ls-remote origin main"
+    ]
+   },
+   {
+    "session": "6277aea7-bfac-40e8-b4c1-f54cfe06cf57",
+    "steps": [
+     "git push -q origin HEAD:main && git ls-remote origin main"
+    ]
+   },
+   {
+    "session": "6f5f3961-f241-49e8-910b-3ec3f69c6ab8",
+    "steps": [
+     "git push -q origin HEAD:main && git ls-remote origin main"
+    ]
+   }
+  ],
+  "family": "bash:git push -q origin HEAD:main && git ls-remote origin main",
+  "freq_30d": 3.0,
+  "hash": "1e4f95267c37",
+  "id": "P-0020",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git push -q origin HEAD:main && git ls-remote origin main",
+  "kind": "hot",
+  "last_ts": 1794993537.432,
+  "median_duration_ms": 4321,
+  "median_output_bytes": 56,
+  "median_tokens": 905,
+  "n_actions": 1,
+  "n_sessions": 6,
+  "n_subs": 2,
+  "occurrences": 6,
+  "priority": 2443,
+  "repeated_errors": [],
+  "risk": "high",
+  "sessions": [
+   "2626f508-f1c0-4fea-91de-6eae7e0ca21e",
+   "6277aea7-bfac-40e8-b4c1-f54cfe06cf57",
+   "6f5f3961-f241-49e8-910b-3ec3f69c6ab8",
+   "7021f2ad-19c5-47b8-aaf4-e46535d588bd",
+   "e854d496-c192-4a49-a89f-b08ade082824",
+   "f6a73757-903f-469a-b770-487dd506c195"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:git push -q origin HEAD:main && git ls-remote origin main"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git push -q origin HEAD:main && git ls-remote origin main"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 7878,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+    "steps": [
+     "edit:tests/unit/runtime/test_engine.cpp",
+     "cat > /tmp/q65s22_edit.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\nold1 = \"    std::vector<GenerateResult> con(2);\\n    std::barrier start(2);\\n\"\nassert s.count(old1) == 1, s.count(old1)\ns = s.replace(old1, \"    const halo::runtime::EngineStats sb0 = e->stats();\\n\" + old1)\nold2 = \"    t"
+    ]
+   },
+   {
+    "session": "83b1f571-350d-4334-bb3c-4d7f7786f941",
+    "steps": [
+     "edit:tests/unit/vulkan/test_vk_kv.cpp",
+     "cat > /tmp/halo_q8fix.py <<'EOF'\nimport sys, pathlib\nroot = pathlib.Path(sys.argv[1])\nedits = [\n (\"backends/vulkan/shaders/common/kv_write_quant_main.glsl\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -127, 127) (all zero when max|x| = 0).\\n\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -1"
+    ]
+   },
+   {
+    "session": "fc331051-70dd-4b26-8780-f53795829427",
+    "steps": [
+     "edit:tests/unit/vulkan/test_vk_kv.cpp",
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; cat > /tmp/edit_kv.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\nold1 = \"\"\"    const float scale = c.scale != 0.0f ? c.scale : 1.0f / std::sqrt(static_cast<float>(c.hd));\n    std::vector<const float*> kt, vt;\n    const hc::PagedRows kp = f"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "3f706e159481",
+  "id": "P-0021",
+  "intents": [
+   "edit",
+   "git"
+  ],
+  "key": "edit:tests/unit/*.cpp ⟶ bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat",
+  "kind": "sequence",
+  "last_ts": 1794697841.87,
+  "median_duration_ms": 1130,
+  "median_tokens": 5836,
+  "n_actions": 2,
+  "n_sessions": 3,
+  "n_subs": 4,
+  "occurrences": 3,
+  "priority": 2363,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "22e84c37-914e-4186-9e74-0c9ff6fa5805",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "fc331051-70dd-4b26-8780-f53795829427"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:tests/unit/*.cpp",
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "tests/unit/vulkan/test_vk_kv.cpp",
+    "tests/unit/runtime/test_engine.cpp"
+   ],
+   "1.0": [
+    "/tmp/q65s22_edit.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/edit_kv.py"
+   ],
+   "1.1": [
+    "/tmp/q65s22_edit.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/edit_kv.py"
+   ],
+   "1.2": [
+    "tests/unit/runtime/test_engine.cpp",
+    "~/Documents/repos/personal/.repo-loop/wt/halo",
+    "tests/unit/vulkan/test_vk_kv.cpp"
+   ]
+  },
+  "view": "gapped"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 7585,
+  "exact_variants": 8,
+  "examples": [
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; python3 - <<'EOF'\np='next.md'\ns=open(p).read()\nold=\"| 1 batched matvec | shared-tree fusion (default); `HALO_SUBGROUP_REDUCE=1` subgroupAdd + unrolled NV variants (q4_k/q5_k/q6_k/iq4_xs) |\"\nnew=(\"| 1 batched matvec | shared-tree fusion (default); `HA"
+    ]
+   },
+   {
+    "session": "59c293fd-6556-425d-a97c-e6a2f3ffbd0f",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; python3 - <<'EOF'\nfrom pathlib import Path\np=Path('load/load.js'); s=p.read_text()\nold_hdr=\"\"\"// (2 ms per token makes a generation take ~90 ms, so the queue really fills.)\nimport http from 'k6/http';\nimport { check } from 'k6';\n\"\"\"\nnew_hdr=\"\"\"// (2 "
+    ]
+   },
+   {
+    "session": "6f28f5bf-e179-434a-aab3-191e08326add",
+    "steps": [
+     "python3 - <<'EOF'\nfrom pathlib import Path\np=Path('backends/vulkan/shaders/common/matvec_normed.glsl'); s=p.read_text()\nold=\"// (y = W * (rms_norm(x) * nw), decode n_vec == 1 only). Include it after the shader's bindings\\n// and push block and before\"\nnew=\"// (y = W * (rms_norm(x) * nw), decode n_ve"
+    ]
+   }
+  ],
+  "family": "bash:python3 - <<<HEREDOC> && git diff --stat",
+  "freq_30d": 4.0,
+  "hash": "d44f66a1a7aa",
+  "id": "P-0025",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:python3 - <<<HEREDOC> && git diff --stat",
+  "kind": "hot",
+  "last_ts": 1796293774.241,
+  "median_duration_ms": 201,
+  "median_output_bytes": 241,
+  "median_tokens": 2107,
+  "n_actions": 1,
+  "n_sessions": 8,
+  "n_subs": 2,
+  "occurrences": 8,
+  "priority": 2275,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "59c293fd-6556-425d-a97c-e6a2f3ffbd0f",
+   "6f28f5bf-e179-434a-aab3-191e08326add",
+   "8c7e8b91-1a2d-4701-ad2b-e6e7c2a9b3b0",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "e2258961-5bce-49b0-b1e3-b47bee2ff4b8",
+   "f6a73757-903f-469a-b770-487dd506c195",
+   "fd9a6f85-975f-40f3-acb7-8482cbec893a"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:python3 - <<<HEREDOC> && git diff --stat"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:python3 - <<<HEREDOC> && git diff --stat"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 7383,
+  "exact_variants": 4,
+  "examples": [
+   {
+    "session": "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+    "steps": [
+     "cat > /tmp/edit_kvq.py <<'EOF'\nimport sys\np = sys.argv[1]\ns = open(p).read()\ndef rep(old, new):\n    global s\n    assert s.count(old) == 1, old[:80]\n    s = s.replace(old, new)\n\nrep(\"\"\"    Side(std::unique_ptr<hb::Backend> b, const halo::model::NormalizedModel& nm) : be(std::move(b)) {\n        model ",
+     "edit:tests/unit/backend/test_vulkan_forward.cpp"
+    ]
+   },
+   {
+    "session": "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+    "steps": [
+     "cat > /tmp/s114_helper.py <<'EOF'\nimport sys, pathlib\np = pathlib.Path(sys.argv[1]); s = p.read_text()\ndef rep(old, new):\n    global s\n    assert s.count(old) == 1, (s.count(old), old[:60])\n    s = s.replace(old, new)\nrep('''/// Runs `body` with HALO_VK_OP_TIMINGS pointed at a fresh file named after",
+     "edit:tests/unit/vulkan/test_vk_device.cpp"
+    ]
+   },
+   {
+    "session": "83b1f571-350d-4334-bb3c-4d7f7786f941",
+    "steps": [
+     "cat > /tmp/halo_q8fix.py <<'EOF'\nimport sys, pathlib\nroot = pathlib.Path(sys.argv[1])\nedits = [\n (\"backends/vulkan/shaders/common/kv_write_quant_main.glsl\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -127, 127) (all zero when max|x| = 0).\\n\",\n  \"//     q = clamp(roundEven(x * 127 / max|x|), -1",
+     "edit:tests/unit/vulkan/test_vk_kv.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 2.0,
+  "hash": "2dfcbc28a144",
+  "id": "P-0022",
+  "intents": [
+   "edit",
+   "git"
+  ],
+  "key": "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat ⟶ edit:tests/unit/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1794980404.774,
+  "median_duration_ms": 3494,
+  "median_tokens": 4102,
+  "n_actions": 2,
+  "n_sessions": 4,
+  "n_subs": 4,
+  "occurrences": 4,
+  "priority": 2215,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0dd275b4-ca68-4190-9941-ee0b7f5f74de",
+   "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+   "83b1f571-350d-4334-bb3c-4d7f7786f941",
+   "867288a9-83a5-423f-bea3-7bdfb18ce030"
+  ],
+  "status": "candidate",
+  "steps": [
+   "bash:cat > <PATH.py> <<<HEREDOC> && python3 <PATH.py>… && git diff --stat",
+   "edit:tests/unit/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "/tmp/edit_kvq.py",
+    "/tmp/s114_helper.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/halo_edit_cm.py"
+   ],
+   "0.1": [
+    "/tmp/edit_kvq.py",
+    "/tmp/s114_helper.py",
+    "/tmp/halo_q8fix.py",
+    "/tmp/halo_edit_cm.py"
+   ],
+   "0.2": [
+    "tests/unit/backend/test_vulkan_forward.cpp",
+    "tests/unit/vulkan/vk_test_util.h",
+    "~/Documents/repos/personal/.repo-loop/wt/halo"
+   ],
+   "1.0": [
+    "tests/unit/backend/test_vulkan_forward.cpp",
+    "tests/unit/vulkan/test_vk_device.cpp",
+    "tests/unit/vulkan/test_vk_kv.cpp"
+   ]
+  },
+  "view": "gapped"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 6698,
+  "exact_variants": 8,
+  "examples": [
+   {
+    "session": "1fc80340-95f7-4750-8a04-d8958041fb68",
+    "steps": [
+     "git fetch -q origin && git remote get-url origin; cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3 && git status --short | head"
+    ]
+   },
+   {
+    "session": "48d885b9-601e-4a7f-99ca-8238f1fd9188",
+    "steps": [
+     "git fetch -q origin && git remote get-url origin; cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3 && git status --short | head"
+    ]
+   },
+   {
+    "session": "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+    "steps": [
+     "git fetch -q origin && git remote get-url origin; cd ~/Documents/repos/personal/.repo-loop/wt/halo && git status --short | head; git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3; ls"
+    ]
+   }
+  ],
+  "family": "bash:git fetch -q origin && git remote get-url origin && cd <PATH>",
+  "freq_30d": 4.5,
+  "hash": "96e66375e8a9",
+  "id": "P-0023",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git fetch -q origin && git remote get-url origin && cd <PATH> …(8 variants)",
+  "kind": "hot",
+  "last_ts": 1795007295.401,
+  "median_duration_ms": 2312,
+  "median_output_bytes": 502,
+  "median_tokens": 1654,
+  "n_actions": 1,
+  "n_sessions": 9,
+  "n_subs": 9,
+  "occurrences": 9,
+  "priority": 2009,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0cf0ab34-0478-44c3-aa4a-9b42af884c18",
+   "1fc80340-95f7-4750-8a04-d8958041fb68",
+   "48d885b9-601e-4a7f-99ca-8238f1fd9188",
+   "505f34b1-5098-43ff-8683-ebcda8edeecc",
+   "568ffe3d-24ce-4df2-9717-4a715cffbbc6",
+   "62580c77-a979-4049-aba2-dc89b930f467",
+   "a2c24e39-66e9-4d8b-bb80-84e4fa12ae8f",
+   "b48a5d89-0389-4d33-b942-92eb1da99035",
+   "efaaea23-f338-4384-878c-c64f9763a28c"
+  ],
+  "sig_variants": 8,
+  "status": "candidate",
+  "steps": [
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git status --short && head"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git status --short && head",
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls",
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git apply --check <PATH> && echo APPLIES && git apply --stat <PATH>",
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git status --short && head && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && ls <PATH> && head <N> && grep -n <PATH>… && head <N> && cut -c1-400",
+   "bash:git fetch -q origin && git remote get-url origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git status --short && head && ls <PATH>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "observe",
+  "class": "D1",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 1865,
+  "exact_variants": 2,
+  "examples": [
+   {
+    "session": "2605186f-d5bb-4aac-bb65-4a217741690a",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git diff"
+    ]
+   },
+   {
+    "session": "47aff384-0c89-4e4c-a238-80b0c6df9963",
+    "steps": [
+     "git diff"
+    ]
+   },
+   {
+    "session": "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+    "steps": [
+     "git diff"
+    ]
+   }
+  ],
+  "family": "bash:git diff",
+  "freq_30d": 3.0,
+  "hash": "ac8dc698b4f5",
+  "id": "P-0026",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git diff",
+  "kind": "hot",
+  "last_ts": 1794980445.805,
+  "median_duration_ms": 229,
+  "median_output_bytes": 4287,
+  "median_tokens": 691,
+  "n_actions": 1,
+  "n_sessions": 6,
+  "n_subs": 1,
+  "occurrences": 6,
+  "priority": 1865,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "2605186f-d5bb-4aac-bb65-4a217741690a",
+   "47aff384-0c89-4e4c-a238-80b0c6df9963",
+   "6a0ce7c7-29a9-4d4e-9234-a9083e05b973",
+   "7211401a-5c73-46af-b82c-1fe15e074e8f",
+   "7514cdc3-85e2-4105-beeb-1edd8aeaafdd",
+   "9c7510f2-91a7-4af1-b092-55962ba669dc"
+  ],
+  "sig_variants": 1,
+  "status": "candidate",
+  "steps": [
+   "bash:git diff"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git diff"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 5880,
+  "exact_variants": 11,
+  "examples": [
+   {
+    "session": "2626f508-f1c0-4fea-91de-6eae7e0ca21e",
+    "steps": [
+     "git add tests/unit/hardware/test_parse.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntests: clang-tidy clean test_parse.cpp (11 findings -> 0)\n\n- unchecked-optional-access x11: ASSERT_TRUE on the parsed optionals is\n  opaque to the check, "
+    ]
+   },
+   {
+    "session": "47aff384-0c89-4e4c-a238-80b0c6df9963",
+    "steps": [
+     "git add tests/unit/api/test_api_security.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntests: clang-tidy clean test_api_security.cpp (5 findings -> 0)\n\n- unchecked optional access (2): GTEST_FAIL guards naming what is missing\n  (the forwar"
+    ]
+   },
+   {
+    "session": "7ef2f05c-b626-41fe-8fd8-1f9df9ae81b6",
+    "steps": [
+     "git add tests/unit/profiling/test_timer_counters.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntests: clang-tidy clean test_timer_counters.cpp (5 findings -> 0)\n\nRead mtp_acceptance_rate/effective_bandwidth_gbps through a value()\nhelper (v"
+    ]
+   }
+  ],
+  "family": "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH>",
+  "freq_30d": 5.5,
+  "hash": "e13c03f82edd",
+  "id": "P-0027",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> …(7 variants)",
+  "kind": "hot",
+  "last_ts": 1794908538.379,
+  "median_duration_ms": 2830,
+  "median_output_bytes": 226,
+  "median_tokens": 1188,
+  "n_actions": 1,
+  "n_sessions": 11,
+  "n_subs": 7,
+  "occurrences": 11,
+  "priority": 1764,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "2626f508-f1c0-4fea-91de-6eae7e0ca21e",
+   "348ca588-5a9a-4bab-8cfc-ba86013893e0",
+   "35b39c4b-39d9-44f1-b53e-e215d5e1923b",
+   "3f6a9731-9c52-4880-9ad6-6931bc432ae1",
+   "47aff384-0c89-4e4c-a238-80b0c6df9963",
+   "62580c77-a979-4049-aba2-dc89b930f467",
+   "7211401a-5c73-46af-b82c-1fe15e074e8f",
+   "79a725b7-7037-4c05-93a1-d181fca0db4b",
+   "7ef2f05c-b626-41fe-8fd8-1f9df9ae81b6",
+   "ad7ad4dc-be0b-44ab-b00f-2893d392637f",
+   "b23cc1a5-5027-4734-899c-0b177d7b93c9"
+  ],
+  "sig_variants": 7,
+  "status": "candidate",
+  "steps": [
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N>",
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N>",
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && [ <STR> = <STR> ] && git push origin HEAD:main 2>&1 && tail <N> && git log --oneline <N>",
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && [ <STR> = <STR> ] && git push origin HEAD:main 2>&1 && tail <N> && git rev-parse --short HEAD",
+   "bash:new=<V> old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && [ <STR> = <STR> ] && git push -q origin HEAD:main && git log --oneline <N> && git status --short && head"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "tests/unit/hardware/test_parse.cpp",
+    "tests/unit/api/test_api_security.cpp",
+    "tests/unit/profiling/test_timer_counters.cpp"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 5225,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+    "steps": [
+     "edit:backends/vulkan/src/context.cpp",
+     "edit:backends/vulkan/src/context.cpp"
+    ]
+   },
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "edit:backends/vulkan/src/ops.cpp",
+     "edit:backends/vulkan/src/ops.cpp"
+    ]
+   },
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "edit:backends/vulkan/src/ops.cpp",
+     "edit:backends/vulkan/src/ops.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 3.5,
+  "hash": "42bb7bcc7617",
+  "id": "P-0028",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:backends/vulkan/*.cpp ⟶ edit:backends/vulkan/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1794955207.924,
+  "median_duration_ms": 6196,
+  "median_tokens": 1659,
+  "n_actions": 2,
+  "n_sessions": 4,
+  "n_subs": 2,
+  "occurrences": 7,
+  "priority": 1567,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "2f5a5cf2-8896-43e4-9c79-d0a9e76d8d2c",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:backends/vulkan/*.cpp",
+   "edit:backends/vulkan/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "backends/vulkan/src/context.cpp",
+    "backends/vulkan/src/ops.cpp"
+   ],
+   "1.0": [
+    "backends/vulkan/src/context.cpp",
+    "backends/vulkan/src/ops.cpp",
+    "backends/vulkan/src/kernel.cpp"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 5076,
+  "exact_variants": 4,
+  "examples": [
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "edit:include/halo/backends/vulkan/ops.h",
+     "edit:include/halo/backends/vulkan/ops.h"
+    ]
+   },
+   {
+    "session": "b283dc6e-4400-456c-869c-27a7504b9b15",
+    "steps": [
+     "edit:include/halo/backends/vulkan/kernel.h",
+     "edit:include/halo/backends/vulkan/kernel.h"
+    ]
+   },
+   {
+    "session": "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+    "steps": [
+     "edit:include/halo/backends/vulkan/context.h",
+     "edit:include/halo/backends/vulkan/context.h"
+    ]
+   }
+  ],
+  "freq_30d": 2.0,
+  "hash": "e87c7c20570f",
+  "id": "P-0029",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:include/halo/*.h ⟶ edit:include/halo/*.h",
+  "kind": "sequence",
+  "last_ts": 1794960727.133,
+  "median_duration_ms": 5837,
+  "median_tokens": 2820,
+  "n_actions": 2,
+  "n_sessions": 4,
+  "n_subs": 2,
+  "occurrences": 4,
+  "priority": 1522,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "b283dc6e-4400-456c-869c-27a7504b9b15",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:include/halo/*.h",
+   "edit:include/halo/*.h"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "include/halo/backends/vulkan/ops.h",
+    "include/halo/backends/vulkan/kernel.h",
+    "include/halo/backends/vulkan/context.h",
+    "include/halo/models/qwen35.h"
+   ],
+   "1.0": [
+    "include/halo/backends/vulkan/ops.h",
+    "include/halo/backends/vulkan/kernel.h",
+    "include/halo/backends/vulkan/context.h",
+    "include/halo/models/qwen35.h"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 4421,
+  "exact_variants": 1,
+  "examples": [
+   {
+    "session": "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+    "steps": [
+     "edit:scripts/bench_decode.py",
+     "edit:scripts/bench_decode.py"
+    ]
+   },
+   {
+    "session": "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+    "steps": [
+     "edit:scripts/bench_decode.py",
+     "edit:scripts/bench_decode.py"
+    ]
+   },
+   {
+    "session": "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+    "steps": [
+     "edit:scripts/bench_decode.py",
+     "edit:scripts/bench_decode.py"
+    ]
+   }
+  ],
+  "freq_30d": 2.5,
+  "hash": "5c98caece00c",
+  "id": "P-0030",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:scripts/*.py ⟶ edit:scripts/*.py",
+  "kind": "sequence",
+  "last_ts": 1794924689.418,
+  "median_duration_ms": 4476,
+  "median_tokens": 1965,
+  "n_actions": 2,
+  "n_sessions": 2,
+  "n_subs": 2,
+  "occurrences": 5,
+  "priority": 1326,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "2990a00c-b57c-4c3b-b438-13cae4add8f4",
+   "ee7f0a39-88cc-43d1-ba67-556520eedc60"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:scripts/*.py",
+   "edit:scripts/*.py"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {},
+  "view": "full"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 4233,
+  "exact_variants": 3,
+  "examples": [
+   {
+    "session": "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/models/test_backend_gate.cpp"
+    ]
+   },
+   {
+    "session": "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/models/test_backend_gate.cpp"
+    ]
+   },
+   {
+    "session": "ebae39c1-fbe6-403d-ba98-4827859976e8",
+    "steps": [
+     "edit:src/models/qwen35.cpp",
+     "edit:tests/unit/backend/test_vulkan_backend.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 2.0,
+  "hash": "6ac7c39d3723",
+  "id": "P-0031",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:src/models/*.cpp ⟶ edit:tests/unit/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1794958842.534,
+  "median_duration_ms": 1633,
+  "median_tokens": 2352,
+  "n_actions": 2,
+  "n_sessions": 4,
+  "n_subs": 2,
+  "occurrences": 4,
+  "priority": 1270,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0d172e53-fb00-40c3-8348-e6d8b98f7fa0",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "ebae39c1-fbe6-403d-ba98-4827859976e8",
+   "f9e5f1af-a7e2-4511-8f6d-ad7c170efed6"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:src/models/*.cpp",
+   "edit:tests/unit/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "1.0": [
+    "tests/unit/models/test_backend_gate.cpp",
+    "tests/unit/backend/test_vulkan_backend.cpp",
+    "tests/unit/speculative/test_vulkan_speculative.cpp"
+   ]
+  },
+  "view": "gapped"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 4236,
+  "exact_variants": 9,
+  "examples": [
+   {
+    "session": "ace9e822-75c8-4cd0-853b-dbd6e14c1f08",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; old=$(git rev-parse origin/main); git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main; new=$(git rev-parse origin/main); echo \"old=$old new=$new\"; [ \"$old\" = \"$new\" ] && git push origin HEAD:main "
+    ]
+   },
+   {
+    "session": "f3e98765-45bc-4dcf-a44a-40dc6c4f53a5",
+    "steps": [
+     "old=$(git rev-parse origin/main) && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && new=$(git rev-parse origin/main) && echo \"old=$old new=$new\" && [ \"$old\" = \"$new\" ] && git push origin HEAD:main 2>&1 | tail -2 && git log --oneline -1"
+    ]
+   },
+   {
+    "session": "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; old=$(git rev-parse origin/main); git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && new=$(git rev-parse origin/main) && echo \"old=$old new=$new\" && if [ \"$old\" = \"$new\" ]; then git push -q or"
+    ]
+   }
+  ],
+  "family": "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH>",
+  "freq_30d": 4.5,
+  "hash": "32117e566f16",
+  "id": "P-0032",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> …(8 variants)",
+  "kind": "hot",
+  "last_ts": 1794959442.275,
+  "median_duration_ms": 4408,
+  "median_output_bytes": 250,
+  "median_tokens": 1046,
+  "n_actions": 1,
+  "n_sessions": 9,
+  "n_subs": 8,
+  "occurrences": 9,
+  "priority": 1270,
+  "repeated_errors": [],
+  "risk": "high",
+  "sessions": [
+   "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+   "216d4e19-770b-440e-93de-173538ab0b2b",
+   "2c67e7bb-2196-4dd8-b5aa-dbb9d589d26f",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "4834792c-253f-4490-8814-752f55b40eb1",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "78bf21a8-5095-4493-bafc-1368b5067085",
+   "ace9e822-75c8-4cd0-853b-dbd6e14c1f08",
+   "f3e98765-45bc-4dcf-a44a-40dc6c4f53a5"
+  ],
+  "sig_variants": 8,
+  "status": "candidate",
+  "steps": [
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && [ <STR> = <STR> ] && git push origin HEAD:main 2>&1 && tail <N> && git log --oneline <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && [ <STR> = <STR> ] && git push origin HEAD:main 2>&1 && tail <N> && git log --oneline <N>",
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && if [ <STR> = <STR> ] && then git push -q origin HEAD:main && echo pushed <SUBST> rev-parse --short HEAD) && else echo <STR> && fi",
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N> && git status --short && head <N>",
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N> && git push origin HEAD:main 2>&1 && tail <N>",
+   "bash:new=<V> old=<V> rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && rev-parse <PATH> && echo old=<V> && git log --oneline <N>"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [
+   "811fc57a60d1"
+  ],
+  "est_tokens_saved_30d": 4677,
+  "exact_variants": 9,
+  "examples": [
+   {
+    "session": "002f1f3f-d4db-43b8-964e-d5034ab67687",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3 && git remote get-url origin && ls && grep -n 'halo' ~/Documents/repos/personal/.repo-loop/state.md | grep -n '^\\S*:### hal"
+    ]
+   },
+   {
+    "session": "16c780a2-d171-4ae1-af53-c3379577d8bd",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3 && git status --short | head; cat ~/.cache/halo-loop/s67-verify.sh"
+    ]
+   },
+   {
+    "session": "41da4d98-269e-4c99-adfb-5640f084cff8",
+    "steps": [
+     "git fetch -q origin && cd ~/Documents/repos/personal/.repo-loop/wt/halo && git reset -q --hard && git clean -fdq && git checkout -q --detach origin/main && git log --oneline -3 && git status --short | head; git remote -v | head -1; grep -n 'fence\\|step 4\\|one wait' next.md | head -40"
+    ]
+   }
+  ],
+  "family": "bash:git fetch -q origin && cd <PATH> && git reset -q --hard",
+  "freq_30d": 4.5,
+  "hash": "4505d5a25dec",
+  "id": "P-0033",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git fetch -q origin && cd <PATH> && git reset -q --hard …(9 variants)",
+  "kind": "hot",
+  "last_ts": 1794998336.519,
+  "median_duration_ms": 3286,
+  "median_output_bytes": 777,
+  "median_tokens": 1155,
+  "n_actions": 1,
+  "n_sessions": 9,
+  "n_subs": 11,
+  "occurrences": 9,
+  "priority": 1247,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "002f1f3f-d4db-43b8-964e-d5034ab67687",
+   "16c780a2-d171-4ae1-af53-c3379577d8bd",
+   "41da4d98-269e-4c99-adfb-5640f084cff8",
+   "5ad06e35-b4e7-4206-bf52-f3882cb0bfc9",
+   "8cac6dba-3334-4eb7-9d78-7cd2cbe2761b",
+   "9168bccb-57c9-4322-bb56-196e93a31777",
+   "94556022-3e80-4b28-8734-0923bed23828",
+   "c3275c7b-9b49-4ed1-890b-5886e772d9e8",
+   "c5ca1193-181e-48d6-9606-b8668cd4c2c0"
+  ],
+  "sig_variants": 9,
+  "status": "candidate",
+  "steps": [
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote get-url origin && ls && grep -n <STR> <PATH.md> && grep -n <STR> && head"
+  ],
+  "success_rate": 0.889,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git remote get-url origin && ls && grep -n <STR> <PATH.md> && grep -n <STR> && head",
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git status --short && head && cat <PATH.sh>",
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git status --short && head && git remote -v && head <N> && grep -n <STR> <PATH.md> && head <N>",
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git apply --check <PATH> && git apply <PATH> && git diff --stat && grep -n -i <STR> <PATH.sh> && head",
+   "bash:git fetch -q origin && cd <PATH> && git reset -q --hard && git clean -fdq && git checkout -q --detach <PATH> && git log --oneline <N> && git apply --check <PATH> && git apply <PATH> && git diff --stat && cat <PATH>…"
+  ],
+  "varying_slots": {},
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 3387,
+  "exact_variants": 8,
+  "examples": [
+   {
+    "session": "1105b4e3-b0a6-4913-9980-8174df93f453",
+    "steps": [
+     "git add tests/unit/api/test_api_server.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntest(api): streamed multibyte characters arrive whole on every endpoint\n\nThe synthetic tokenizer is byte-level, so each multibyte character reaches\nthe AP"
+    ]
+   },
+   {
+    "session": "f7695a12-f706-4b7b-8014-e652cfe784f1",
+    "steps": [
+     "cd ~/Documents/repos/personal/.repo-loop/wt/halo; git add tests/unit/template/test_template.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntest(template): pin U+FFFD per maximal subpart in tool-call arguments\n\nIll-formed UTF-8 in a tool par"
+    ]
+   },
+   {
+    "session": "214f9458-9e06-4676-9e61-bc3e0fe1ea21",
+    "steps": [
+     "git add tests/unit/autotune/test_tuner.cpp && git -c user.name=\"Alexander Vegazo\" -c user.email=avegazorodriguez@gmail.com commit -q -F - <<'EOF'\ntests: clang-tidy clean test_tuner.cpp (18 findings -> 0)\n\n16 bugprone-unchecked-optional-access: optional winners/candidates are\ncompared through text(),"
+    ]
+   }
+  ],
+  "family": "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH>",
+  "freq_30d": 4.0,
+  "hash": "332bcb01ec43",
+  "id": "P-0034",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> …(6 variants)",
+  "kind": "hot",
+  "last_ts": 1794878126.182,
+  "median_duration_ms": 1510,
+  "median_output_bytes": 208,
+  "median_tokens": 941,
+  "n_actions": 1,
+  "n_sessions": 8,
+  "n_subs": 6,
+  "occurrences": 8,
+  "priority": 1016,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "1105b4e3-b0a6-4913-9980-8174df93f453",
+   "214f9458-9e06-4676-9e61-bc3e0fe1ea21",
+   "3a820786-0807-4b8a-aa22-7b429b369246",
+   "90258ded-c671-4689-88a7-10d60c8ceba2",
+   "ad349aad-653f-464e-bd50-72d8aa2e7035",
+   "c0c51959-26e2-42f8-b72d-8a47614f3bc4",
+   "dceee8af-04da-4ee1-bcdd-f084376cd8f3",
+   "f7695a12-f706-4b7b-8014-e652cfe784f1"
+  ],
+  "sig_variants": 6,
+  "status": "candidate",
+  "steps": [
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && echo <STR> rev-parse <STR> && git log --oneline <N>"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && echo <STR> rev-parse <STR> && git log --oneline <N>",
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git pull -q --rebase origin main && echo old=<V> && git log --oneline <N>",
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && echo old=<V> && git log --oneline <N> && git remote get-url origin",
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && echo <STR> rev-parse <STR> && git log --oneline <N>",
+   "bash:old=<V> git add <PATH.cpp> && git -c <STR> -c user.email=avegazorodriguez@gmail.com commit -q -F - <<<HEREDOC> && rev-parse <PATH> && git -c <STR> -c user.email=avegazorodriguez@gmail.com pull -q --rebase origin main && echo new=<V> && git push origin HEAD:main 2>&1 && tail <N> && git log --oneline <N>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "tests/unit/api/test_api_server.cpp",
+    "tests/unit/template/test_template.cpp"
+   ]
+  },
+  "view": "single"
+ },
+ {
+  "action": "skill",
+  "class": "J",
+  "error_sigs": [],
+  "est_tokens_saved_30d": 2789,
+  "exact_variants": 2,
+  "examples": [
+   {
+    "session": "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+    "steps": [
+     "edit:include/halo/backends/vulkan/context.h",
+     "edit:backends/vulkan/src/context.cpp",
+     "edit:backends/vulkan/src/context.cpp"
+    ]
+   },
+   {
+    "session": "170bf255-1e87-44f6-83cb-e1391a8f7add",
+    "steps": [
+     "edit:include/halo/backends/vulkan/ops.h",
+     "edit:backends/vulkan/src/ops.cpp",
+     "edit:backends/vulkan/src/ops.cpp"
+    ]
+   },
+   {
+    "session": "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+    "steps": [
+     "edit:include/halo/backends/vulkan/context.h",
+     "edit:backends/vulkan/src/context.cpp",
+     "edit:backends/vulkan/src/context.cpp"
+    ]
+   }
+  ],
+  "freq_30d": 1.5,
+  "hash": "2d69cbc9cef9",
+  "id": "P-0035",
+  "intents": [
+   "edit"
+  ],
+  "key": "edit:include/halo/*.h ⟶ edit:backends/vulkan/*.cpp ⟶ edit:backends/vulkan/*.cpp",
+  "kind": "sequence",
+  "last_ts": 1794955207.924,
+  "median_duration_ms": 13853,
+  "median_tokens": 2066,
+  "n_actions": 3,
+  "n_sessions": 3,
+  "n_subs": 3,
+  "occurrences": 3,
+  "priority": 836,
+  "repeated_errors": [],
+  "risk": "low",
+  "sessions": [
+   "0ef72c7d-dbac-4fbb-897e-6ce57f5caaa7",
+   "170bf255-1e87-44f6-83cb-e1391a8f7add",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd"
+  ],
+  "status": "candidate",
+  "steps": [
+   "edit:include/halo/*.h",
+   "edit:backends/vulkan/*.cpp",
+   "edit:backends/vulkan/*.cpp"
+  ],
+  "success_rate": 1.0,
+  "updated": "2026-12-03",
+  "varying_slots": {
+   "0.0": [
+    "include/halo/backends/vulkan/context.h",
+    "include/halo/backends/vulkan/ops.h"
+   ],
+   "1.0": [
+    "backends/vulkan/src/context.cpp",
+    "backends/vulkan/src/ops.cpp"
+   ],
+   "2.0": [
+    "backends/vulkan/src/context.cpp",
+    "backends/vulkan/src/ops.cpp"
+   ]
+  },
+  "view": "full"
+ },
+ {
+  "action": "script",
+  "class": "D2",
+  "error_sigs": [
+   "4d64839c19ba"
+  ],
+  "est_tokens_saved_30d": 191072,
+  "exact_variants": 9,
+  "examples": [
+   {
+    "session": "395c5ed7-006d-4930-bcde-13370ff94110",
+    "steps": [
+     "git status --short | head -50; git log --oneline -5; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   },
+   {
+    "session": "41da4d98-269e-4c99-adfb-5640f084cff8",
+    "steps": [
+     "git status --short | head -30; git log --oneline -5; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   },
+   {
+    "session": "55a1c7f6-b345-4563-ab6f-9fd74cc5facd",
+    "steps": [
+     "git status --short | head -30; git log --oneline -3; git rev-parse --abbrev-ref @{upstream} 2>&1"
+    ]
+   }
+  ],
+  "family": "bash:git status --short && head <N> && git log --oneline <N>",
+  "freq_30d": 7.0,
+  "hash": "0b6adc203854",
+  "id": "P-0001",
+  "intents": [
+   "git"
+  ],
+  "key": "bash:git status --short && head <N> && git log --oneline <N> …(7 variants)",
+  "kind": "hot",
+  "last_ts": 1794989815.428,
+  "median_duration_ms": 301,
+  "median_output_bytes": 835,
+  "median_tokens": 30329,
+  "n_actions": 1,
+  "n_sessions": 14,
+  "n_subs": 4,
+  "occurrences": 14,
+  "priority": 129738,
+  "proposal": "proposals/P-0001",
+  "repeated_errors": [
+   "4d64839c19ba"
+  ],
+  "risk": "low",
+  "seen_in_window": false,
+  "sessions": [
+   "395c5ed7-006d-4930-bcde-13370ff94110",
+   "41da4d98-269e-4c99-adfb-5640f084cff8",
+   "425b7aea-f4c2-435b-b787-2e1e1b0abf29",
+   "4eb3b5d8-abb1-4823-925f-af6deab149a7",
+   "55a1c7f6-b345-4563-ab6f-9fd74cc5facd",
+   "5a6cb051-f9e9-42a3-86fb-a234f5670d99",
+   "6703648e-e6d0-41df-ae84-4c70b78d3e5b",
+   "6f28f5bf-e179-434a-aab3-191e08326add",
+   "88716a2b-db09-4cc0-8061-fb42d34f506f",
+   "b48a5d89-0389-4d33-b942-92eb1da99035",
+   "c9563fd2-1cdc-4d15-a6c9-bf4af906fafd",
+   "c9681816-0ad0-4264-a983-f51b3ef03716",
+   "cf956a68-2dc6-494a-bf96-a272c1a4779d",
+   "f0f8f718-9001-4902-bc89-39e7e254c8cd"
+  ],
+  "sig_variants": 7,
+  "status": "proposed",
+  "steps": [
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1"
+  ],
+  "success_rate": 0.429,
+  "updated": "2026-12-03",
+  "variants": [
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1",
+   "bash:git status --short && head <N> && git log --oneline <N> && git diff @{upstream}...HEAD --stat 2>&1 && tail <N> && git diff HEAD --stat && tail <N>",
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1 && git diff --stat HEAD && git diff --stat @{upstream}...HEAD <PATH>",
+   "bash:git status --short && head <N> && git log --oneline <N> && git diff <PATH> --stat && git diff HEAD --stat",
+   "bash:git status --short && head <N> && git log --oneline <N> && git rev-parse --abbrev-ref @{upstream} 2>&1 && head <N>"
+  ],
+  "varying_slots": {
+   "0.0": [
+    "-30",
+    "-50"
+   ],
+   "0.1": [
+    "-5",
+    "-3"
+   ]
+  },
+  "view": "single"
+ }
+]

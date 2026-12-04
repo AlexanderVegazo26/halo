@@ -1,0 +1,34 @@
+{
+ "authored": true,
+ "created": "2026-12-03",
+ "id": "P-0003",
+ "kind": "script",
+ "risk": "low",
+ "script": {
+  "args": [],
+  "created": "2026-12-03",
+  "guards_errors": [],
+  "intent": "git",
+  "keywords": [
+   "git",
+   "diff",
+   "head"
+  ],
+  "last_verified": "2026-12-03",
+  "name": "git-diff-head",
+  "path": "scripts/git-diff-head.sh",
+  "purpose": "git diff HEAD",
+  "replaces_patterns": [
+   "P-0003"
+  ],
+  "risk": "low",
+  "usage_count": 0
+ },
+ "targets": [
+  ".ai-ops/tests/scripts/test_git_diff_head.sh",
+  "scripts/git-diff-head.sh"
+ ],
+ "tests": [
+  ".ai-ops/tests/scripts/test_git_diff_head.sh"
+ ]
+}

@@ -1,0 +1,1 @@
+{"session_id": "test-sess", "transcript_path": "/tmp/x.jsonl", "cwd": "/tmp", "permission_mode": "default", "hook_event_name": "PostToolUse", "tool_name": "Read", "tool_use_id": "t4", "tool_input": {"file_path": "/tmp/.env"}, "tool_response": {"content": "SECRET=@SECRET3@"}}

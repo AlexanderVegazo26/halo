@@ -1,0 +1,30 @@
+{
+ "authored": false,
+ "created": "2026-12-03",
+ "documents_errors": [
+  "KE-001",
+  "KE-003",
+  "KE-002",
+  "KE-004",
+  "KE-005",
+  "KE-006",
+  "KE-007"
+ ],
+ "id": "KE-gotchas",
+ "kind": "skill",
+ "risk": "low",
+ "skill": {
+  "keywords": [
+   "error",
+   "fails",
+   "failed",
+   "gotcha"
+  ],
+  "kind": "gotchas",
+  "name": "repo-gotchas",
+  "path": ".claude/skills/repo-gotchas/SKILL.md"
+ },
+ "targets": [
+  ".claude/skills/repo-gotchas/SKILL.md"
+ ]
+}
