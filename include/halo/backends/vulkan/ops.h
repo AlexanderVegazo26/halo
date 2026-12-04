@@ -368,6 +368,12 @@ enum class KvType : std::uint32_t { F32 = 0, F16 = 1, Q8 = 2 };
 ///  - k, v: n_tokens rows of [kv_dim]; must not overlap kv_pool.
 ///  - block_table: must have an entry for every block the rows fall into.
 ///  - status: a table entry >= n_pool_blocks sets k_status_bad_block; that row is not written.
+///  - start_row (optional, replayable form; next.md step 4): one uint32 word holding `start`,
+///    read on the device when the dispatch runs, so a replayed recording writes at whatever row
+///    the caller stored there since. Needs rows_cap > 0 and start == 0; block_table must then
+///    cover rows_cap rows. A token whose row start_row + t is not below rows_cap (or wraps
+///    past 2^32) sets k_status_bad_index and is not written; rows below rows_cap are written
+///    as usual. Must not overlap kv_pool or status. Empty (default) = the push-constant start.
 struct KvWriteArgs {
     BufferView kv_pool{};
     std::uint32_t n_pool_blocks = 0;
@@ -381,6 +387,8 @@ struct KvWriteArgs {
     BufferView k{}, v{};
     BufferView status{};
     KvType kv_type = KvType::F32;  ///< pool element format; k and v are always fp32
+    BufferView start_row{};        ///< replayable form: the start row on the device (see above)
+    std::uint32_t rows_cap = 0;    ///< replayable form: history rows block_table covers (> 0)
 };
 
 /// [ATTENTION] causal GQA softmax attention over the paged K/V history (cpu::attention_gqa).

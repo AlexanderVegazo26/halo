@@ -208,8 +208,21 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     pinned, drop never unpins, CPU accepts any buffer) all fail them; ~/.cache/halo-loop/q65refresh/mutants.py).
     Slice 3 records its replayable forward with `replay_positions`. Nothing calls it yet; tok/s not measured
     (default path unchanged).
-    **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
-    a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Done 2026-12-04, slice 2's KV write start (Vulkan op level):** `vulkan::KvWriteArgs::start_row` (one uint32 word)
+    with `rows_cap` makes `kv_write` (fp32, fp16 and Q8 pools) read its start row on the device when the dispatch
+    runs, so a replayed recording writes at whatever row the caller stored there since; the block table is bound for
+    `rows_cap` rows, and a token whose row is at or past `rows_cap` (or wraps past 2^32) sets `k_status_bad_index` and
+    is not written. Host checks: start_row and rows_cap go together, `start` must be 0 then, the table must cover
+    rows_cap rows, start_row must not overlap the pool or status (Error(Kernel)). Without start_row nothing changes
+    (the table is bound again in the unread slot; two more push words). One recording replayed over seven rewritten
+    start words equals push-constant writes at the same starts, word for word, in all three formats
+    (VkKv.KvWriteReadsItsStartRowOnTheDeviceAndReplaysAtNewRows, VkKv.KvWriteDeviceStartRowValidation; 13 hand
+    mutants (device start ignored per shader, no cap / no wrap check per shader, cap off by one, wrong status bit,
+    start_off 0, table sized for push rows, each host check dropped) all fail them; start_off 0 is equivalent on RADV
+    (offset alignment 4) and fails on lavapipe; ~/.cache/halo-loop/q65kvstart/mutants.py). Not yet exposed through
+    `backend::KvWriteArgs`; nothing passes it yet; tok/s not measured (default path unchanged).
+    **Next slices:** (2, rest) expose the device KV start through the backend adapter; the attention length and the
+    GDN/conv ring `live` index come from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 

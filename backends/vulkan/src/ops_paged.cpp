@@ -121,7 +121,7 @@ void check_status(std::uint32_t word, std::string_view op) {
     if (word == 0) return;
     std::string what;
     if ((word & k_status_bad_block) != 0) what += " bad-block (a block-table entry >= n_pool_blocks)";
-    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table)";
+    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table, or a KV write row at or past rows_cap)";
     if ((word & ~(k_status_bad_block | k_status_bad_index)) != 0) what += " unknown bits";
     throw_error(ErrorCode::Kernel, "{}: device status 0x{:x}:{}", op, word, what);
 }
@@ -181,7 +181,16 @@ void Ops::kv_write(Stream& stream, const KvWriteArgs& a) {
     const PoolGeometry g = pool_geometry(a.n_layers, a.layer, a.block_tokens, a.kv_dim, a.kv_type, op);
     const DeviceInfo& info = ctx_->info();
     const std::uint64_t align = info.min_storage_buffer_offset_alignment;
-    const std::uint64_t rows_end = checked_add(std::uint64_t{a.start}, a.n_tokens, op);
+    // Replayable form: the start row is read on the device and the table covers rows_cap rows;
+    // the shader flags (k_status_bad_index) a row at or past rows_cap instead of reading past it.
+    const bool device_start = !a.start_row.empty();
+    HALO_CHECK(device_start == (a.rows_cap > 0), ErrorCode::Kernel,
+               "{}: start_row and rows_cap go together (start_row {}, rows_cap {})", op,
+               device_start ? "set" : "empty", a.rows_cap);
+    HALO_CHECK(!device_start || a.start == 0, ErrorCode::Kernel,
+               "{}: with start_row the start is read on the device; start must be 0, got {}", op, a.start);
+    const std::uint64_t rows_end =
+        device_start ? std::uint64_t{a.rows_cap} : checked_add(std::uint64_t{a.start}, a.n_tokens, op);
     (void)to_u32(rows_end, "kv_write history row");
     const Operand op_pool = pool_operand(a.kv_pool, a.n_pool_blocks, g.block_floats, align, info, op);
     const Operand ot = table_operand(a.block_table, rows_end, a.block_tokens, align, op);
@@ -189,17 +198,22 @@ void Ops::kv_write(Stream& stream, const KvWriteArgs& a) {
     const Operand ok = operand(a.k, a.n_tokens, row, Access::Floats, align, op, "k");
     const Operand ov = operand(a.v, a.n_tokens, row, Access::Floats, align, op, "v");
     const Operand os = status_operand(a.status, align, op);
+    // Without start_row the table is bound again in the (unread) start slot.
+    const Operand ost = device_start ? operand(a.start_row, 1, 4, Access::Floats, align, op, "start_row") : ot;
     require_disjoint(op_pool, "kv_pool", {{&ot, "block_table"}, {&ok, "k"}, {&ov, "v"}, {&os, "status"}}, op);
     require_disjoint(os, "status", {{&ot, "block_table"}, {&ok, "k"}, {&ov, "v"}}, op);
+    if (device_start) require_disjoint(ost, "start_row", {{&op_pool, "kv_pool"}, {&os, "status"}}, op);
+    const std::uint32_t start_off = device_start ? ost.off : 0u;
     if (a.kv_type != KvType::F32) {
         // Quantized pool (fp16 / Q8): its own shader; the push block carries row_words.
         struct QPush {
             std::uint32_t n_pool_blocks, block_words, layer_off, bt, kv_dim, row_words, start, n_tokens, pool_off, tab_off,
-                k_off, k_stride, v_off, v_stride, st_off;
+                k_off, k_stride, v_off, v_stride, st_off, start_off, rows_cap;
         } qpush{a.n_pool_blocks, g.block_floats, g.layer_off, a.block_tokens, a.kv_dim,   g.row_words, a.start, a.n_tokens,
-                op_pool.off,     ot.off,         ok.off,      ok.stride,      ov.off,     ov.stride,   os.off};
-        const Kernel& qk = kernel(kv_shader("kv_write", a.kv_type), 5, sizeof(QPush), {{0, k_rows_wg}}, {k_rows_wg, 1, 1});
-        const std::array qbindings{op_pool.binding, ot.binding, ok.binding, ov.binding, os.binding};
+                op_pool.off,     ot.off,         ok.off,      ok.stride,      ov.off,     ov.stride,   os.off,  start_off,
+                a.rows_cap};
+        const Kernel& qk = kernel(kv_shader("kv_write", a.kv_type), 6, sizeof(QPush), {{0, k_rows_wg}}, {k_rows_wg, 1, 1});
+        const std::array qbindings{op_pool.binding, ot.binding, ok.binding, ov.binding, os.binding, ost.binding};
         const GroupCount qgroups = grid_1d(a.n_tokens, info.max_workgroup_count[0], info.max_workgroup_count[1]);
         zero_status(stream, a.status);
         stream.dispatch(qk, qbindings, qpush, qgroups, 0b10001);  // pool + status written
@@ -207,11 +221,12 @@ void Ops::kv_write(Stream& stream, const KvWriteArgs& a) {
     }
     struct Push {
         std::uint32_t n_pool_blocks, block_floats, layer_off, bt, kv_dim, start, n_tokens, pool_off, tab_off, k_off,
-            k_stride, v_off, v_stride, st_off;
-    } push{a.n_pool_blocks, g.block_floats, g.layer_off, a.block_tokens, a.kv_dim, a.start, a.n_tokens,
-           op_pool.off,     ot.off,         ok.off,      ok.stride,      ov.off,   ov.stride, os.off};
-    const Kernel& k = kernel("kv_write", 5, sizeof(Push), {{0, k_rows_wg}}, {k_rows_wg, 1, 1});
-    const std::array bindings{op_pool.binding, ot.binding, ok.binding, ov.binding, os.binding};
+            k_stride, v_off, v_stride, st_off, start_off, rows_cap;
+    } push{a.n_pool_blocks, g.block_floats, g.layer_off, a.block_tokens, a.kv_dim,  a.start, a.n_tokens,
+           op_pool.off,     ot.off,         ok.off,      ok.stride,      ov.off,    ov.stride, os.off,
+           start_off,       a.rows_cap};
+    const Kernel& k = kernel("kv_write", 6, sizeof(Push), {{0, k_rows_wg}}, {k_rows_wg, 1, 1});
+    const std::array bindings{op_pool.binding, ot.binding, ok.binding, ov.binding, os.binding, ost.binding};
     const GroupCount groups = grid_1d(a.n_tokens, info.max_workgroup_count[0], info.max_workgroup_count[1]);
     zero_status(stream, a.status);
     stream.dispatch(k, bindings, push, groups, 0b10001);  // pool + status written

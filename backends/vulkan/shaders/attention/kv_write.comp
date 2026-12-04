@@ -3,19 +3,22 @@
 // pool block[layer][K|V][token][kv_dim] (ops.h "The paged KV pool"). One workgroup per token:
 // history row s = start + t lives in block table[s / bt], token s % bt. A table entry >=
 // n_pool_blocks sets status bit 4 (k_status_bad_block; the host zeroed the word) and that row
-// is not written. Pure copies: bit-identical.
+// is not written. Pure copies: bit-identical. Replayable form (rows_cap > 0): start is read from
+// start_w on the device, and a row >= rows_cap (or one that wraps) sets status bit 8 and is skipped.
 #include "halo_common.glsl"
 
 layout(constant_id = 0) const uint WG = 256;
 layout(local_size_x_id = 0) in;
 
 const uint STATUS_BAD_BLOCK = 4u;
+const uint STATUS_BAD_INDEX = 8u;
 
 layout(std430, binding = 0) writeonly buffer Pool { float pool[]; };
 layout(std430, binding = 1) readonly buffer Tab { uint tab[]; };
 layout(std430, binding = 2) readonly buffer K { float k[]; };
 layout(std430, binding = 3) readonly buffer V { float v[]; };
 layout(std430, binding = 4) buffer St { uint st[]; };
+layout(std430, binding = 5) readonly buffer StartW { uint start_w[]; };  // replayable form only
 
 layout(push_constant) uniform Push {
     uint n_pool_blocks;
@@ -26,12 +29,21 @@ layout(push_constant) uniform Push {
     uint start;
     uint n_tokens;
     uint pool_off, tab_off, k_off, k_stride, v_off, v_stride, st_off;
+    uint start_off;  // replayable form: start = start_w[start_off]
+    uint rows_cap;   // 0 = push-constant start; else rows the table covers
 } pc;
 
 void main() {
     const uint t = halo_group_id();
     if (t >= pc.n_tokens) return;
-    const uint s = pc.start + t;
+    // Replayable form: the start row is read on the device, and a row the table doesn't cover
+    // (or one that wraps past 2^32) is flagged instead of read out of bounds.
+    const uint start = pc.rows_cap == 0u ? pc.start : start_w[pc.start_off];
+    const uint s = start + t;
+    if (pc.rows_cap != 0u && (s < start || s >= pc.rows_cap)) {
+        if (gl_LocalInvocationID.x == 0u) atomicOr(st[pc.st_off], STATUS_BAD_INDEX);
+        return;
+    }
     const uint id = tab[pc.tab_off + s / pc.bt];
     if (id >= pc.n_pool_blocks) {
         if (gl_LocalInvocationID.x == 0u) atomicOr(st[pc.st_off], STATUS_BAD_BLOCK);

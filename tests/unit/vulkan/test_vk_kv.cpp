@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -1183,4 +1184,152 @@ TEST(VkKv, QuantizedPoolsRejectHeadsOffTheirWordOrGroupBoundary) {
     unsupported("f16 kv_write, odd kv_dim 21", [&] { write(hv::KvType::F16, 21); });
     unsupported("q8 kv_write, kv_dim 80", [&] { write(hv::KvType::Q8, 80); });
     s.submit_and_wait();
+}
+
+// ---- replayable KV write: the start row read on the device (next.md step 4, slice 2) -------
+// One recording with KvWriteArgs::start_row, replayed over rewritten start words, must write
+// exactly what a push-constant kv_write at each start writes, in every pool format; a row at or
+// past rows_cap (or wrapping past 2^32) is flagged k_status_bad_index and not written.
+TEST(VkKv, KvWriteReadsItsStartRowOnTheDeviceAndReplaysAtNewRows) {
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            GTEST_SKIP() << name << " is set: no recording is replayable";
+    }
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    constexpr std::size_t kv_dim = 96, bt = 4, S = 24, written = 3, T = 2;
+    constexpr std::uint32_t cap = 22;  // below the table's 24 rows: the cap, not the table, decides
+    struct Step {
+        std::uint32_t start;
+        std::uint32_t valid;  // leading tokens below cap that must be written
+    };
+    // In-block, across a block boundary, the last rows under the cap, one row past it, all past
+    // it, and a start whose second row wraps to 0 (must not write row 0).
+    const Step steps[] = {{3, 2}, {7, 2}, {12, 2}, {20, 2}, {21, 1}, {22, 0}, {0xFFFFFFFFu, 0}};
+    for (const hv::KvType t : {hv::KvType::F32, hv::KvType::F16, hv::KvType::Q8}) {
+        SCOPED_TRACE(std::string("kv ") + kv_name(t));
+        std::mt19937 rng(static_cast<unsigned>(31 + static_cast<unsigned>(t)));
+        PoolFixture f(kv_dim, bt, S, written, rng);
+        const std::vector<std::uint32_t> before = encode_pool(t, f.pool_bytes(), kv_dim);
+        const std::vector<float> k = uniform(rng, T * kv_dim, -3.0f, 3.0f), v = uniform(rng, T * kv_dim, -1.0f, 1.0f);
+        const std::vector<std::uint32_t> table = f.table();
+        ASSERT_GE(table.size() * bt, std::size_t{cap});
+        hv::Ops ops(ctx);
+        const Placed bt_ = place(ctx, std::span<const std::uint32_t>(table), 4);
+        const Placed bk = place(ctx, std::span<const float>(k), 8), bv = place(ctx, std::span<const float>(v), 12);
+        const Placed ref = place(ctx, std::span<const std::uint32_t>(before), 12);  // push-constant writes
+        const Placed dev = place(ctx, std::span<const std::uint32_t>(before), 12);  // one recording, replayed
+        const Placed ref_st = place_status(ctx), dev_st = place_status(ctx);
+        const std::vector<std::uint32_t> first{steps[0].start};
+        Placed start_w = place(ctx, std::span<const std::uint32_t>(first), 8);
+        ASSERT_TRUE(start_w.buf.host_visible()) << "the test rewrites the start word through a mapped buffer";
+        auto args = [&](const Placed& pool, const Placed& st) {
+            hv::KvWriteArgs a;
+            a.kv_pool = pool.view();
+            a.n_pool_blocks = static_cast<std::uint32_t>(f.pool->total_blocks());
+            a.n_layers = k_layers;
+            a.layer = k_layer;
+            a.block_tokens = bt;
+            a.kv_dim = kv_dim;
+            a.block_table = bt_.view();
+            a.n_tokens = T;
+            a.k = bk.view();
+            a.v = bv.view();
+            a.status = st.view();
+            a.kv_type = t;
+            return a;
+        };
+        hv::KvWriteArgs d = args(dev, dev_st);
+        d.start_row = start_w.view();
+        d.rows_cap = cap;
+        hv::Stream ds(ctx);
+        for (std::size_t i = 0; i < std::size(steps); ++i) {
+            const Step& st = steps[i];
+            SCOPED_TRACE("step " + std::to_string(i) + " start " + std::to_string(st.start));
+            if (i == 0) {
+                ops.kv_write(ds, d);
+                ds.submit_and_wait();
+                ASSERT_TRUE(ds.replayable()) << "a lone kv_write recording should be replayable";
+            } else {
+                start_w.buf.upload(std::span<const std::uint32_t>(&st.start, 1), start_w.lead);
+                ds.replay();
+                ds.wait();
+            }
+            if (st.valid > 0) {  // the reference: a push-constant write of the rows below the cap
+                hv::KvWriteArgs r = args(ref, ref_st);
+                r.start = st.start;
+                r.n_tokens = st.valid;
+                hv::Stream rs(ctx);
+                ops.kv_write(rs, r);
+                rs.submit_and_wait();
+                ASSERT_EQ(hv::read_status(ref_st.buf, ref_st.lead), 0u) << "reference kv_write status";
+            }
+            const std::uint32_t want_status = st.valid < T ? hv::k_status_bad_index : 0u;
+            EXPECT_EQ(hv::read_status(dev_st.buf, dev_st.lead), want_status)
+                << "device-start kv_write status: " << T - st.valid << " of " << T << " rows at or past rows_cap "
+                << cap << " should " << (want_status != 0 ? "set k_status_bad_index" : "leave it 0");
+            const std::vector<std::uint32_t> want = ref.read<std::uint32_t>(before.size());
+            const std::vector<std::uint32_t> got = dev.read<std::uint32_t>(before.size());
+            std::size_t bad = 0, first_bad = 0;
+            for (std::size_t w = 0; w < want.size(); ++w)
+                if (got[w] != want[w] && bad++ == 0) first_bad = w;
+            EXPECT_EQ(bad, 0u) << bad << " pool words differ from push-constant kv_writes at the same starts (first: word "
+                               << first_bad << ", image row " << first_bad / row_words(t, kv_dim) << ")";
+        }
+    }
+}
+
+TEST(VkKv, KvWriteDeviceStartRowValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops ops(ctx);
+    hv::Buffer pool = hv::Buffer::create(ctx, 1 << 16, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer tab = hv::Buffer::create(ctx, 64, hv::MemoryUsage::DeviceLocal);  // 16 entries = 64 rows at bt 4
+    hv::Buffer kv = hv::Buffer::create(ctx, 1 << 12, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer st = hv::Buffer::create(ctx, 16, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer sw = hv::Buffer::create(ctx, 16, hv::MemoryUsage::DeviceLocal);
+    // The accepted call really runs: start row 0, every table entry block 0 (a valid block).
+    tab.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(16, 0u)));
+    sw.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(4, 0u)));
+    hv::KvWriteArgs w;
+    w.kv_pool = pool;
+    w.n_pool_blocks = 4;
+    w.n_layers = 1;
+    w.block_tokens = 4;
+    w.kv_dim = 32;
+    w.block_table = tab;
+    w.n_tokens = 2;
+    w.k = hv::BufferView(kv, 0, 2 * 32 * 4);
+    w.v = hv::BufferView(kv, 2048, 2 * 32 * 4);
+    w.status = hv::BufferView(st, 0, 4);
+    w.start_row = hv::BufferView(sw, 0, 4);
+    w.rows_cap = 64;
+    hv::Stream s(ctx);
+    EXPECT_NO_THROW(ops.kv_write(s, w)) << "start_row + rows_cap 64 over a 16-entry table";
+    auto rejects = [&](const char* what, const hv::KvWriteArgs& a) {
+        try {
+            ops.kv_write(s, a);
+            ADD_FAILURE() << what << " accepted";
+        } catch (const halo::Error& e) {
+            EXPECT_EQ(e.code(), halo::ErrorCode::Kernel) << what << ": " << e.what();
+        }
+    };
+    hv::KvWriteArgs a = w;
+    a.rows_cap = 0;
+    rejects("start_row without rows_cap", a);
+    a = w;
+    a.start_row = {};
+    rejects("rows_cap without start_row", a);
+    a = w;
+    a.start = 1;
+    rejects("a push start beside start_row", a);
+    a = w;
+    a.rows_cap = 65;
+    rejects("rows_cap past the table's 64 rows", a);
+    a = w;
+    a.start_row = hv::BufferView(st, 0, 4);
+    rejects("start_row overlapping status", a);
+    a = w;
+    a.start_row = hv::BufferView(pool, 0, 4);
+    rejects("start_row overlapping kv_pool", a);
+    s.submit_and_wait();
+    EXPECT_EQ(hv::read_status(st, 0), 0u) << "the accepted device-start kv_write (rows 0..1, cap 64) flagged its rows";
 }
