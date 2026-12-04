@@ -128,8 +128,7 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     `pos_off` 1 (ci-local runs there). **Before slice 3 replays a forward:** the recorded table only covers the
     positions seen at record time and the shader skips (silently) a token past it, so the replaying model must size
     the table for its replay capacity up front (a backend hook taking the capacity, or a status bit that forces a
-    re-record); and growth keeps outgrown tables until the backend goes away: free retired tables once no live
-    recording binds them. **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
+    re-record); and growth kept outgrown tables until the backend went away (freed since 2026-12-04, below). **Done 2026-12-04: growth computes only the new rows** (`RopeTable::host` keeps the
     rows on the host and growth appends cos/sin for positions old_rows..rows-1 only, then copies the whole table
     into the new host-visible buffer; before, each doubling recomputed every row, up to ~16M cos/sin at
     262144 x 64). The old rows are never read back from the device buffer: its mapping is uncached (slow CPU
@@ -137,6 +136,16 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     (rot_dims 64, theta) at 4096 rows, up to 64 MiB at the cap). Same bits: a row depends only on its position.
     VulkanBackend.RopeIsBitwiseCpuAcrossTableGrowthAndThePerStepFallback pins it (hand mutants: old rows dropped,
     new rows computed from position 0, rows count not updated, all fail it; ~/.cache/halo-loop/q65grow/mutants.sh).
+    **Done 2026-12-04: outgrown tables are freed once no recording binds them.** A table's buffer is shared:
+    each stream whose recording binds it holds a reference (`VkStream::hold`) until its `wait()`, `abort()` or
+    destruction, and the backend keeps only a weak reference to an outgrown one, so a growth nothing binds frees it at
+    once and a submitted recording still reads its table after another stream grows it. On a hung device `abort()`
+    hands the held tables to the backend instead (kept until it goes away; a freed buffer goes to the context's
+    recycle cache, and the GPU may still read it: VulkanBackend.AbortOnAHungDeviceKeepsTheOutgrownRopeTablesItBinds).
+    `vulkan_rope_table_stats(backend)` (src/backend/vulkan_adapter.h) counts live and retired tables
+    (VulkanBackend.OutgrownRopeTablesAreFreedOnceNoRecordingBindsThem; hand mutants: no hold, hold never released,
+    retired kept forever, expired counted, hung tables recycled, all fail them; ~/.cache/halo-loop/q65free/mutants.sh). **Slice 3 must move
+    the hold to the recording's lifetime:** a backend-level replay after `wait()` would otherwise bind a freed table.
     **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
     a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's

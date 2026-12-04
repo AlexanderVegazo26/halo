@@ -14,6 +14,8 @@
 #include <deque>
 #include <format>
 #include <limits>
+#include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -163,6 +165,7 @@ public:
             for (const VkBuf* b : zeroed_) b->remark_zero();
         }
         s_.discard();
+        release_held();
         clear();
     }
     /// Records the deferred zero-fill of an allocate()d buffer (see VkBuf::remark_zero),
@@ -195,6 +198,11 @@ public:
         if (!bytes.empty()) keep_.back().upload(bytes);
         return keep_.back();
     }
+    /// Keeps `b` alive until the next wait()/abort(): a buffer this recording binds that its owner
+    /// may drop meanwhile (an outgrown RoPE table, VulkanBackend::rope_table).
+    void hold(const std::shared_ptr<const hv::Buffer>& b) {
+        if (std::ranges::find(held_, b) == held_.end()) held_.push_back(b);
+    }
     /// Records src -> a host-cached staging buffer; `dst` is filled at wait().
     void add_download(const hv::Buffer& src, std::uint64_t offset, std::span<std::byte> dst) {
         hv::Buffer staging = hv::Buffer::create(ctx_, std::max<std::uint64_t>(round_up4(dst.size()), 4), hv::MemoryUsage::HostCached);
@@ -203,12 +211,16 @@ public:
     }
 
 private:
+    /// Drops held_, except on a hung device: the GPU may still run this recording, and a freed buffer
+    /// goes to the context's recycle cache for reuse, so the backend keeps them until it goes away.
+    void release_held() noexcept;
     struct Pending {
         hv::Buffer staging;
         std::span<std::byte> dst;
     };
     void clear() noexcept {
         keep_.clear();
+        held_.clear();
         downloads_.clear();
         status_ops_.clear();
         zeroed_.clear();
@@ -219,6 +231,7 @@ private:
     std::shared_ptr<hv::Context> ctx_;
     hv::Stream s_;
     std::deque<hv::Buffer> keep_;  // deque: references stay valid as it grows
+    std::vector<std::shared_ptr<const hv::Buffer>> held_;  // shared buffers this recording binds (hold())
     std::vector<Pending> downloads_;
     std::deque<hv::Buffer> status_chunks_;  // reused across waits
     std::vector<std::string> status_ops_;
@@ -783,7 +796,8 @@ public:
         const std::uint64_t row_bytes = std::uint64_t{a.rot_dims} * 4;
         if (lo >= 0 && (std::uint64_t(hi) + 1) * row_bytes <= kRopeTableMaxBytes) {
             const RopeTable& t = rope_table(a.rot_dims, a.theta, static_cast<std::uint32_t>(hi) + 1);
-            ra.cos_sin = t.buf;
+            ra.cos_sin = *t.buf;
+            st.hold(t.buf);  // an outgrown table is freed only once no recording binds it
             ra.table_rows = t.rows;
             ra.positions = pos.view;
         } else {
@@ -1001,6 +1015,24 @@ public:
 
     // ---- adapter internals ------------------------------------------------------------------
 
+    /// Keeps `held` until the backend goes away (VkStream::release_held on a hung device).
+    void keep_for_hung_device(std::vector<std::shared_ptr<const hv::Buffer>>& held) {
+        hung_held_.insert(hung_held_.end(), std::make_move_iterator(held.begin()), std::make_move_iterator(held.end()));
+    }
+
+    /// vulkan_rope_table_stats (vulkan_adapter.h).
+    [[nodiscard]] VulkanRopeTableStats rope_table_stats() const noexcept {
+        VulkanRopeTableStats r;
+        r.live = rope_tables_.size();
+        for (const auto& w : retired_rope_tables_) {
+            if (const auto b = w.lock()) {
+                ++r.retired;
+                r.retired_bytes += b->size();
+            }
+        }
+        return r;
+    }
+
     void register_import(VkBuf* b) { imports_.push_back(b); }
     void unregister_import(const VkBuf* b) noexcept { std::erase(imports_, b); }
     /// After a successful wait: the device-written (dirty) ranges of every live writable
@@ -1025,7 +1057,7 @@ private:
         std::uint32_t rot_dims = 0;
         std::uint32_t theta_bits = 0;
         std::uint32_t rows = 0;
-        hv::Buffer buf;
+        std::shared_ptr<const hv::Buffer> buf;  // shared with the streams whose recordings bind it
         /// The same rows on the host, so growing copies them from here: never a read of buf, whose
         /// host-visible mapping is uncached (slow CPU reads) and, under force_staging, a staged download.
         std::vector<float> host;
@@ -1033,7 +1065,8 @@ private:
     /// The (rot_dims, theta) table covering positions [0, need), need <= the 64 MiB cap's row count,
     /// grown to a power of two of at least kRopeTableMinRows rows. Growing computes only the new rows
     /// and keeps the old ones (a row depends only on its own position: the same bits). An outgrown
-    /// table's buffer is retired, not freed: recordings may still read it.
+    /// table's buffer is retired: freed as soon as no stream's recording binds it (VkStream::hold;
+    /// a recording lives until its stream's wait() or abort()).
     const RopeTable& rope_table(std::uint32_t rot_dims, float theta, std::uint32_t need) {
         const std::uint32_t bits = std::bit_cast<std::uint32_t>(theta);
         auto it = std::ranges::find_if(rope_tables_, [&](const RopeTable& t) { return t.rot_dims == rot_dims && t.theta_bits == bits; });
@@ -1047,18 +1080,20 @@ private:
         std::vector<std::int32_t> fresh(rows - kept);
         for (std::uint32_t i = 0; i < rows - kept; ++i) fresh[i] = static_cast<std::int32_t>(kept + i);
         const std::vector<float> tail = hv::rope_cos_sin_table(fresh, rot_dims, theta);
+        std::erase_if(retired_rope_tables_, [](const auto& w) { return w.expired(); });
+        retired_rope_tables_.reserve(retired_rope_tables_.size() + 1);  // the push_back below can't throw
         const std::size_t old_len = it->host.size();
         it->host.insert(it->host.end(), tail.begin(), tail.end());
         // Host-visible like the per-step table it replaces: filled by a memcpy, so building it adds no transfer
         // fence to the step (VulkanBackend.StepReadonlyImportsNeedNoTransferFence).
-        hv::Buffer buf;
+        std::shared_ptr<const hv::Buffer> buf;
         try {
-            buf = device_copy(std::as_bytes(std::span(it->host)), hv::MemoryUsage::HostVisible);
+            buf = std::make_shared<const hv::Buffer>(device_copy(std::as_bytes(std::span(it->host)), hv::MemoryUsage::HostVisible));
         } catch (...) {
             it->host.resize(old_len);  // host stays rows x rot_dims, so a retry appends the same rows once
             throw;
         }
-        if (it->buf.valid()) retired_rope_tables_.push_back(std::move(it->buf));
+        if (it->buf) retired_rope_tables_.push_back(it->buf);  // weak: the holding streams own it
         it->buf = std::move(buf);
         it->rows = rows;
         return *it;
@@ -1138,7 +1173,8 @@ private:
     hv::Ops ops_;
     std::vector<VkBuf*> imports_;  // live writable imports (write-back at wait)
     std::deque<RopeTable> rope_tables_;              // deque: references stay valid as it grows
-    std::vector<hv::Buffer> retired_rope_tables_;   // outgrown, kept for recordings that bind them
+    std::vector<std::shared_ptr<const hv::Buffer>> hung_held_;  // VkStream::release_held on a hung device
+    std::vector<std::weak_ptr<const hv::Buffer>> retired_rope_tables_;  // outgrown; alive while a recording binds one
 };
 
 // ---------------------------------------------------------------------------------------
@@ -1155,6 +1191,18 @@ VkBuf::~VkBuf() {
 }
 
 const Backend* VkBuf::backend() const noexcept { return owner_; }
+
+void VkStream::release_held() noexcept {
+    if (ctx_->hung() && !held_.empty()) {
+        try {
+            owner_->keep_for_hung_device(held_);
+        } catch (...) {
+            // Out of memory: leak them rather than recycle memory the device may still read.
+            for (auto& b : held_) static_cast<void>(new (std::nothrow) std::shared_ptr<const hv::Buffer>(std::move(b)));
+        }
+    }
+    held_.clear();
+}
 
 void VkStream::wait() {
     try {
@@ -1183,6 +1231,12 @@ void VkStream::wait() {
 }
 
 }  // namespace
+
+VulkanRopeTableStats vulkan_rope_table_stats(const Backend& be) {
+    const auto* vb = dynamic_cast<const VulkanBackend*>(&be);
+    HALO_CHECK(vb != nullptr, ErrorCode::Api, "vulkan_rope_table_stats: not a vulkan backend");
+    return vb->rope_table_stats();
+}
 
 std::unique_ptr<Backend> make_vulkan_backend(std::shared_ptr<vulkan::Context> ctx, const VulkanBackendOptions& options) {
     HALO_CHECK(ctx != nullptr, ErrorCode::Kernel, "make_vulkan_backend: null context");

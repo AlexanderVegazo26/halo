@@ -736,6 +736,112 @@ TEST(VulkanBackend, RopeIsBitwiseCpuAcrossTableGrowthAndThePerStepFallback) {
     }
 }
 
+// An outgrown indexed RoPE table stays alive exactly while a stream's recording binds it: a
+// recording submitted before the growth still reads the old table (same bits as the CPU op), and
+// its stream's wait(), abort() or destruction frees it. A growth nothing binds frees it at once.
+TEST(VulkanBackend, OutgrownRopeTablesAreFreedOnceNoRecordingBindsThem) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    const std::uint32_t T = 4, nh = 2, hd = 64, rot = 64;
+    const float theta = 1e7f;
+    const auto stats = [&] { return hb::vulkan_rope_table_stats(*p.vk); };
+    // One rope call recorded (not waited) into d's stream at `pos`; returns the rotated tensor.
+    struct Call {
+        hb::TensorRef x;
+        std::vector<float> x0;
+    };
+    const auto record = [&](Dev& d, const std::vector<std::int32_t>& pos, std::uint32_t seed) {
+        Call c{{}, randn(std::size_t{T} * nh * hd, seed)};
+        c.x = d.put(c.x0);
+        const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+        p.vk->partial_rope(*d.s, hb::RopeArgs{c.x, rpos, T, nh, hd, rot, theta, 0, {}});
+        return c;
+    };
+    const auto cpu_rope = [&](const Call& c, const std::vector<std::int32_t>& pos) {
+        Dev d(*p.cpu);
+        const hb::TensorRef rx = d.put(c.x0);
+        const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+        p.cpu->partial_rope(*d.s, hb::RopeArgs{rx, rpos, T, nh, hd, rot, theta, 0, {}});
+        return d.get<float>(rx, c.x0.size());
+    };
+    const std::vector<std::int32_t> low{0, 1, 2, 3}, mid{4096, 5, 6, 7}, high{20000, 8, 9, 10}, top{40000, 1, 2, 3};
+
+    // wait(): a recording submitted against the 4096-row table, then a growth (16384 rows) from another stream.
+    {
+        Dev a(*p.vk);
+        const Call ca = record(a, low, 70);
+        a.s->submit();
+        EXPECT_EQ(stats().live, 1u) << "one (rot_dims, theta) table after the first rope";
+        EXPECT_EQ(stats().retired, 0u) << "nothing outgrown yet";
+        {
+            Dev b(*p.vk);
+            const Call cb = record(b, mid, 71);
+            EXPECT_EQ(stats().retired, 1u) << "the 4096-row table is outgrown but a's submitted recording binds it";
+            EXPECT_EQ(stats().retired_bytes, std::uint64_t{4096} * rot * 4) << "the retired table is the 4096-row one";
+            EXPECT_TRUE(bitwise(b.get<float>(cb.x, cb.x0.size()), cpu_rope(cb, mid), "rope at {4096, 5, 6, 7} after growth"));
+        }
+        EXPECT_EQ(stats().retired, 1u) << "b's wait() released the new table only; a still binds the old one";
+        EXPECT_TRUE(bitwise(a.get<float>(ca.x, ca.x0.size()), cpu_rope(ca, low),
+                            "rope recorded on the outgrown table, executed after the growth"));
+        EXPECT_EQ(stats().retired, 0u) << "a's wait() released the last recording binding the outgrown table";
+    }
+    // A growth no recording binds frees the outgrown table at once.
+    {
+        Dev d(*p.vk);
+        const Call c = record(d, high, 72);  // 16384 -> 32768 rows; the old table is bound by nobody
+        EXPECT_EQ(stats().retired, 0u) << "the 16384-row table had no recording left: freed at the growth";
+        EXPECT_TRUE(bitwise(d.get<float>(c.x, c.x0.size()), cpu_rope(c, high), "rope at {20000, 8, 9, 10}"));
+    }
+    // abort() and stream destruction release too.
+    {
+        Dev a(*p.vk);
+        (void)record(a, low, 73);  // binds the 32768-row table
+        Dev b(*p.vk);
+        (void)record(b, top, 74);  // grows to 65536 rows
+        EXPECT_EQ(stats().retired, 1u) << "a's unsubmitted recording binds the 32768-row table";
+        a.s->abort();
+        EXPECT_EQ(stats().retired, 0u) << "abort() discarded the recording binding the outgrown table";
+        EXPECT_EQ(stats().live, 1u) << "growth replaces the (rot_dims, theta) table, it doesn't add one";
+    }
+    {
+        Dev a(*p.vk);
+        (void)record(a, low, 76);
+        {
+            Dev b(*p.vk);
+            (void)record(b, std::vector<std::int32_t>{70000, 0, 1, 2}, 77);  // 131072 rows
+            EXPECT_EQ(stats().retired, 1u) << "a binds the 65536-row table";
+        }
+        a.s.reset();
+        EXPECT_EQ(stats().retired, 0u) << "destroying a's stream released the outgrown table";
+    }
+    expect_code([&] { (void)hb::vulkan_rope_table_stats(*p.cpu); }, halo::ErrorCode::Api, "stats of the CPU backend");
+}
+
+// On a hung device the GPU may still run a recording its stream gave up on: abort() then keeps the
+// outgrown tables it binds (until the backend goes away) instead of returning their memory to the
+// context's recycle cache for reuse.
+TEST(VulkanBackend, AbortOnAHungDeviceKeepsTheOutgrownRopeTablesItBinds) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    const std::uint32_t T = 4, nh = 2, hd = 64, rot = 64;
+    const auto record = [&](Dev& d, const std::vector<std::int32_t>& pos, std::uint32_t seed) {
+        const hb::TensorRef x = d.put(randn(std::size_t{T} * nh * hd, seed));
+        const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+        p.vk->partial_rope(*d.s, hb::RopeArgs{x, rpos, T, nh, hd, rot, 1e7f, 0, {}});
+    };
+    Dev a(*p.vk);
+    record(a, {0, 1, 2, 3}, 80);  // binds the 4096-row table
+    Dev b(*p.vk);
+    record(b, {9000, 0, 1, 2}, 81);  // grows it to 16384 rows
+    ASSERT_EQ(hb::vulkan_rope_table_stats(*p.vk).retired, 1u) << "a binds the outgrown 4096-row table";
+    ctx->mark_hung();
+    a.s->abort();
+    EXPECT_EQ(hb::vulkan_rope_table_stats(*p.vk).retired, 1u)
+        << "abort() on a hung device freed (recycled) a table the device may still read";
+    b.s->abort();
+    EXPECT_EQ(hb::vulkan_rope_table_stats(*p.vk).retired, 1u) << "b's abort kept nothing outgrown";
+}
+
 TEST(VulkanBackend, ConvAndGatedDeltaRuleBothFormsMatchCpu) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     Pair p = make_pair(ctx);

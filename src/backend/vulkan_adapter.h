@@ -40,6 +40,8 @@
 ///
 /// Threading: one thread drives the backend and its streams (vulkan::Ops is not thread-safe).
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "halo/backend/backend.h"
@@ -54,6 +56,17 @@ namespace halo::backend {
 struct VulkanBackendOptions {
     vulkan::OpsOptions ops{};
 };
+
+/// PARTIAL_ROPE's indexed cos/sin tables in a Vulkan backend (next.md step 4): `live` tables (one
+/// per (rot_dims, theta)) and the outgrown ones still alive because a stream's recording binds them
+/// (freed at that stream's wait() or abort(), or when the stream goes away).
+struct VulkanRopeTableStats {
+    std::size_t live = 0;
+    std::size_t retired = 0;
+    std::uint64_t retired_bytes = 0;
+};
+/// The stats of `be`, which must be a make_vulkan_backend backend (else Error(Api)).
+[[nodiscard]] VulkanRopeTableStats vulkan_rope_table_stats(const Backend& be);
 
 /// The Vulkan backend over `ctx` (which it keeps alive).
 [[nodiscard]] std::unique_ptr<Backend> make_vulkan_backend(std::shared_ptr<vulkan::Context> ctx,
