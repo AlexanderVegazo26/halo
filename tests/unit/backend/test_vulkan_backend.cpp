@@ -984,6 +984,171 @@ TEST(VulkanBackend, StreamReplayWritesImportsBackAgain) {
     EXPECT_TRUE(bitwise(host, second, "replayed copy into the import: written back at the replay's wait()"));
 }
 
+// next.md step 4, slice 3's host-writable step inputs: a replayed forward reads its next ids and
+// positions from the same import_step_readonly buffers. The caller rewrites its host bytes in place
+// and calls refresh_step_input; the replay then gathers by the new ids and ropes by the new
+// positions, bit for bit the CPU ops at the new values.
+TEST(VulkanBackend, RefreshedStepInputsFeedAReplayTheRewrittenIdsAndPositions) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    hb::Backend& be = *p.vk;
+    constexpr std::uint32_t kRows = 9, kCols = 128, T = 3, nh = 1, hd = 128, rot = 64;
+    constexpr float theta = 1e7f;
+    const std::vector<float> table = randn(std::size_t{kRows} * kCols, 130);
+    std::vector<std::int32_t> ids{4, 0, 8}, pos{0, 1, 2};
+    Dev d(be);
+    const hb::TensorRef tb = d.put(table);
+    const hb::TensorRef x = d.zeros(std::size_t{T} * kCols * sizeof(float));
+    const hb::TensorRef rids = d.import_step(std::as_bytes(std::span(ids)));
+    const hb::TensorRef rpos = d.import_step(std::as_bytes(std::span(pos)));
+    be.copy(*d.s, hb::CopyArgs{tb, x, std::size_t{T} * kCols * sizeof(float), {}});  // x's zero-fill runs here
+    d.sync();
+
+    std::vector<float> got(std::size_t{T} * kCols, -1.0f);
+    be.get_rows(*d.s, hb::GetRowsArgs{halo::DType::F32, tb, rids, x, kRows, kCols, T, {}, {}});
+    be.partial_rope(*d.s, hb::RopeArgs{x, rpos, T, nh, hd, rot, theta, 0, {}, 4096});
+    be.download(*d.s, x, std::as_writable_bytes(std::span(got)));
+    d.sync();
+    ASSERT_TRUE(d.s->replayable()) << "GET_ROWS + RoPE over filled buffers, completed through wait()";
+
+    const auto cpu_step = [&](const std::vector<std::int32_t>& i, const std::vector<std::int32_t>& q) {
+        Dev c(*p.cpu);
+        const hb::TensorRef ctb = c.put(table);
+        const hb::TensorRef cx = c.zeros(std::size_t{T} * kCols * sizeof(float));
+        p.cpu->get_rows(*c.s, hb::GetRowsArgs{halo::DType::F32, ctb, c.import_step(std::as_bytes(std::span(i))), cx,
+                                              kRows, kCols, T, {}, {}});
+        p.cpu->partial_rope(*c.s, hb::RopeArgs{cx, c.import_step(std::as_bytes(std::span(q))), T, nh, hd, rot, theta, 0,
+                                               {}, 4096});
+        return c.get<float>(cx, std::size_t{T} * kCols);
+    };
+    ASSERT_TRUE(bitwise(got, cpu_step(ids, pos), "recorded step at ids {4, 0, 8}, positions {0, 1, 2}"));
+
+    for (const auto& [ni, np] : {std::pair{std::vector<std::int32_t>{1, 1, 7}, std::vector<std::int32_t>{3, 4, 5}},
+                                 std::pair{std::vector<std::int32_t>{8, 2, 3}, std::vector<std::int32_t>{4000, 6, 4095}}}) {
+        std::ranges::copy(ni, ids.begin());
+        std::ranges::copy(np, pos.begin());
+        be.refresh_step_input(*rids.buffer);
+        be.refresh_step_input(*rpos.buffer);
+        std::ranges::fill(got, -1.0f);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(bitwise(got, cpu_step(ids, pos),
+                            std::format("replay after refreshing ids {{{}, {}, {}}} and positions {{{}, {}, {}}}", ids[0],
+                                        ids[1], ids[2], pos[0], pos[1], pos[2])));
+        EXPECT_TRUE(d.s->replayable()) << "refreshing step inputs between replays keeps the recording";
+    }
+}
+
+// refresh_step_input runs only between recordings: never while an op that reads the buffer is
+// recorded, submitted or replaying (the device may read the old copy, and ops may have read the
+// host bytes at record time), on any stream; and only on step imports.
+TEST(VulkanBackend, RefreshStepInputRefusesWhileARecordingReadsIt) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    hb::Backend& be = *p.vk;
+    std::vector<std::int32_t> host(8, 1);
+    Dev d(be);
+    const hb::TensorRef in = d.import_step(std::as_bytes(std::span(host)));
+    const hb::TensorRef out = d.zeros(32);
+    be.copy(*d.s, hb::CopyArgs{in, out, 32, {}});  // out's zero-fill runs here
+    d.sync();
+    const auto copy = [&](Dev& s) { be.copy(*s.s, hb::CopyArgs{in, out, 32, {}}); };
+    const auto refused = [&](const std::string& what) {
+        expect_code([&] { be.refresh_step_input(*in.buffer); }, halo::ErrorCode::Kernel, what);
+    };
+    be.refresh_step_input(*in.buffer);  // idle: fine
+
+    copy(d);
+    refused("an op that reads it is recorded, not submitted");
+    d.s->submit();
+    refused("submitted, not waited");
+    d.s->wait();
+    be.refresh_step_input(*in.buffer);
+    ASSERT_TRUE(d.s->replayable());
+    d.s->replay();
+    refused("a replay is in flight");
+    d.s->wait();
+    be.refresh_step_input(*in.buffer);
+
+    {
+        Dev o(be);  // another stream reading it blocks the refresh too
+        copy(o);
+        refused("another stream recorded a read of it");
+        o.s->abort();
+        be.refresh_step_input(*in.buffer);
+        copy(o);
+        refused("another stream, recorded again");
+    }  // the stream's end releases it
+    be.refresh_step_input(*in.buffer);
+
+    {
+        // A stream that outlives the step input releases it safely (Step's arena may go first).
+        std::vector<std::int32_t> tmp(8, 2);
+        auto s = be.create_stream();
+        {
+            auto b = be.import_step_readonly(std::as_bytes(std::span(tmp)));
+            be.copy(*s, hb::CopyArgs{hb::TensorRef::of(*b), out, 32, {}});
+            expect_code([&] { be.refresh_step_input(*b); }, halo::ErrorCode::Kernel, "fresh import, recorded read");
+        }  // the import goes first, its read still recorded
+        s->abort();  // discards the recording (never runs) and releases the dead import's mark
+    }
+
+    {
+        // An op that fails validation after resolving the step input records nothing: it blocks a
+        // refresh until wait()/abort(), but the kept recording stays replayable.
+        expect_code([&] { be.copy(*d.s, hb::CopyArgs{in, in, 32, {}}); }, halo::ErrorCode::Kernel,
+                    "copy into the read-only step input");
+        refused("a failed op resolved it");
+        EXPECT_TRUE(d.s->replayable()) << "an op that recorded nothing must not drop the kept recording";
+        d.s->replay();
+        d.s->wait();
+        be.refresh_step_input(*in.buffer);
+    }
+
+    {
+        // A kept recording whose RoPE baked the positions in on the host (no replay range) pins them:
+        // a replay would rope by the old positions (or skip a token past the recorded table).
+        std::vector<std::int32_t> pos{0, 1};
+        Dev r(be);
+        const hb::TensorRef x = r.put(randn(2 * 64, 131));
+        const hb::TensorRef rp = r.import_step(std::as_bytes(std::span(pos)));
+        r.sync();
+        for (const std::uint32_t replay : {0u, 64u}) {
+            be.partial_rope(*r.s, hb::RopeArgs{x, rp, 2, 1, 64, 64, 1e4f, 0, {}, replay});
+            r.sync();
+            ASSERT_TRUE(r.s->replayable()) << "replay range " << replay;
+            if (replay == 0) {
+                expect_code([&] { be.refresh_step_input(*rp.buffer); }, halo::ErrorCode::Kernel,
+                            "kept RoPE recording without a replay range baked the positions in");
+                r.s->replay();
+                expect_code([&] { be.refresh_step_input(*rp.buffer); }, halo::ErrorCode::Kernel,
+                            "while its replay runs");
+                r.s->wait();
+                expect_code([&] { be.refresh_step_input(*rp.buffer); }, halo::ErrorCode::Kernel,
+                            "kept again after the replay's wait()");
+            } else {
+                be.refresh_step_input(*rp.buffer);  // the new recording replaced the pinning one
+            }
+        }
+        be.partial_rope(*r.s, hb::RopeArgs{x, rp, 2, 1, 64, 64, 1e4f, 0, {}, 0});
+        r.sync();
+        expect_code([&] { be.refresh_step_input(*rp.buffer); }, halo::ErrorCode::Kernel, "pinned again");
+        r.s->abort();
+        be.refresh_step_input(*rp.buffer);  // abort() drops the kept recording
+    }
+
+    expect_code([&] { be.refresh_step_input(*out.buffer); }, halo::ErrorCode::Api, "vulkan: an allocate()d buffer");
+    const hb::TensorRef ro = d.import_ro(std::as_bytes(std::span(host)));
+    expect_code([&] { be.refresh_step_input(*ro.buffer); }, halo::ErrorCode::Api,
+                "vulkan: an import_host_readonly copy (device-local)");
+    Dev c(*p.cpu);
+    const hb::TensorRef cin = c.import_step(std::as_bytes(std::span(host)));
+    p.cpu->refresh_step_input(*cin.buffer);  // zero-copy: a check only
+    expect_code([&] { p.cpu->refresh_step_input(*c.zeros(32).buffer); }, halo::ErrorCode::Api, "cpu: an allocate()d buffer");
+    expect_code([&] { be.refresh_step_input(*cin.buffer); }, halo::ErrorCode::Api, "vulkan: the CPU backend's import");
+    expect_code([&] { p.cpu->refresh_step_input(*in.buffer); }, halo::ErrorCode::Api, "cpu: the Vulkan backend's import");
+}
+
 // What is not replayable at the backend level, and what ends a kept recording.
 TEST(VulkanBackend, StreamReplayRefusesWhatItCannotRunAgainWhole) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);

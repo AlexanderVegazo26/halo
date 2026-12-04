@@ -477,6 +477,7 @@ public:
     std::unique_ptr<hb::Buffer> import_step_readonly(std::span<const std::byte> b) override {
         return in_.import_step_readonly(b);
     }
+    void refresh_step_input(const hb::Buffer& b) override { in_.refresh_step_input(b); }
     std::unique_ptr<hb::Stream> create_stream() override { return in_.create_stream(); }
     void upload(hb::Stream& s, hb::TensorRef d, std::span<const std::byte> b) override { in_.upload(s, d, b); }
     void download(hb::Stream& s, hb::TensorRef d, std::span<std::byte> b) override { in_.download(s, d, b); }

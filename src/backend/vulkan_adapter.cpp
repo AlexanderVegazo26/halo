@@ -96,6 +96,15 @@ public:
     [[nodiscard]] bool take_needs_zero() const { return std::exchange(needs_zero_, false); }
     void remark_zero() const { needs_zero_ = true; }
 
+    /// An import_step_readonly buffer (refresh_step_input may rewrite it): what blocks a refresh,
+    /// else null. Shared, so a stream that outlives the buffer still releases it safely.
+    struct StepMarks {
+        std::uint32_t busy = 0;    // streams whose current recording or run reads it
+        std::uint32_t pinned = 0;  // kept replayable recordings that baked its host bytes in
+    };
+    void make_step_input() { step_ = std::make_shared<StepMarks>(); }
+    [[nodiscard]] const std::shared_ptr<StepMarks>& step_marks() const noexcept { return step_; }
+
     /// Records a device-written byte range of a writable import (merged, sorted). Only the
     /// union of these ranges, clamped to `wb_limit_`, is written back at Stream::wait().
     void dirty_add(std::uint64_t lo, std::uint64_t hi) const {
@@ -139,6 +148,7 @@ private:
     std::uint64_t wb_limit_ = std::numeric_limits<std::uint64_t>::max();
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty_;
     mutable bool needs_zero_ = false;
+    std::shared_ptr<StepMarks> step_;  // make_step_input()
 };
 
 // ---------------------------------------------------------------------------------------
@@ -215,6 +225,21 @@ public:
     void note_import_write(const VkBuf& b, std::uint64_t lo, std::uint64_t hi) {
         if (!b.rw_host().empty()) import_writes_.push_back(ImportWrite{&b, lo, hi});
     }
+    /// This recording reads step input `b` (refresh_step_input refuses it until wait()/abort(); a
+    /// replay of the recording marks it busy again).
+    void note_step_input(const VkBuf& b) {
+        const auto& m = b.step_marks();
+        if (!m || std::ranges::find(step_uses_, m) != step_uses_.end()) return;
+        step_uses_.push_back(m);
+        ++m->busy;
+    }
+    /// This recording baked step input `b`'s host bytes in at record time (RoPE without a replay
+    /// range): while it is kept for replay(), refresh_step_input refuses `b` (a replay would not
+    /// see the new bytes).
+    void note_host_read(const VkBuf& b) {
+        const auto& m = b.step_marks();
+        if (m && std::ranges::find(host_reads_, m) == host_reads_.end()) host_reads_.push_back(m);
+    }
     /// Records src -> a host-cached staging buffer; `dst` is filled at wait().
     void add_download(const hv::Buffer& src, std::uint64_t offset, std::span<std::byte> dst) {
         hv::Buffer staging = hv::Buffer::create(ctx_, std::max<std::uint64_t>(round_up4(dst.size()), 4), hv::MemoryUsage::HostCached);
@@ -244,8 +269,20 @@ private:
         std::vector<Pending> downloads;
         std::vector<std::string> status_ops;
         std::vector<ImportWrite> import_writes;
+        std::vector<std::shared_ptr<VkBuf::StepMarks>> step_inputs;  // not counted busy while kept
+        std::vector<std::shared_ptr<VkBuf::StepMarks>> host_reads;   // counted pinned while kept
     };
+    /// Moves a recording's host reads in / out of the kept recording, pinning them while kept.
+    void keep_host_reads(std::vector<std::shared_ptr<VkBuf::StepMarks>> v) noexcept {
+        for (const auto& m : v) ++m->pinned;
+        replay_.host_reads = std::move(v);
+    }
+    [[nodiscard]] std::vector<std::shared_ptr<VkBuf::StepMarks>> take_host_reads() noexcept {
+        for (const auto& m : replay_.host_reads) --m->pinned;
+        return std::exchange(replay_.host_reads, {});
+    }
     void drop_replay() noexcept {
+        static_cast<void>(take_host_reads());
         release_held(replay_.held);
         replay_ = Recorded{};
     }
@@ -260,6 +297,9 @@ private:
         status_ops_.clear();
         zeroed_.clear();
         import_writes_.clear();
+        for (const auto& m : step_uses_) --m->busy;
+        step_uses_.clear();
+        host_reads_.clear();
         submitted_ = false;
         replaying_ = false;
         window_first_id_ = s_.recording_id();
@@ -275,6 +315,8 @@ private:
     std::vector<std::string> status_ops_;
     std::vector<const VkBuf*> zeroed_;      // deferred zero-fills recorded in this recording
     std::vector<ImportWrite> import_writes_;  // this recording's writes to writable imports (replay())
+    std::vector<std::shared_ptr<VkBuf::StepMarks>> step_uses_;   // step inputs it reads, each counted busy once
+    std::vector<std::shared_ptr<VkBuf::StepMarks>> host_reads_;  // step inputs it baked in (note_host_read)
     bool submitted_ = false;                // the current recording was (at least once) submitted
     Recorded replay_;                       // the last completed recording, while replayable (replay())
     bool replaying_ = false;                // the current run is replay() of replay_'s recording
@@ -329,6 +371,8 @@ public:
         o.view = hv::BufferView(b->dev(), ref.offset, limit, rows > 1 ? o.stride : 0);
         // The deferred zero-fill of an allocate()d buffer, stream-ordered before this op.
         if (b->take_needs_zero()) st_->zero_fill(*b);
+        // A step input this recording reads may not be refreshed until it completes.
+        st_->note_step_input(*b);
         // Writable imports are mirrored to the caller's memory at wait(): track what ops write.
         if (track && access == Access::Write) {
             b->dirty_add(o.begin, o.extent);
@@ -495,8 +539,28 @@ public:
         // be read over PCIe in every attention layer: a stream-recorded staged copy is the
         // alternative there (state.md halo backlog).
         hv::Buffer d = device_copy(bytes, hv::MemoryUsage::HostVisible);
-        return std::make_unique<VkBuf>(this, std::move(d), bytes.size(), Tier::Gtt, false, bytes.data(),
-                                       std::span<std::byte>());
+        auto b = std::make_unique<VkBuf>(this, std::move(d), bytes.size(), Tier::Gtt, false, bytes.data(),
+                                         std::span<std::byte>());
+        b->make_step_input();
+        return b;
+    }
+    void refresh_step_input(const Buffer& buf) override {
+        const auto* b = dynamic_cast<const VkBuf*>(&buf);
+        HALO_CHECK(b != nullptr && b->backend() == this && b->step_marks() != nullptr, ErrorCode::Api,
+                   "refresh_step_input: not an import_step_readonly buffer of this backend");
+        HALO_CHECK(!lost(), ErrorCode::Backend, "refresh_step_input: the device is lost");
+        const VkBuf::StepMarks& m = *b->step_marks();
+        HALO_CHECK(m.busy == 0, ErrorCode::Kernel,
+                   "refresh_step_input: {} stream(s) recorded an op that reads this step input and have not "
+                   "completed it; wait() or abort() first",
+                   m.busy);
+        HALO_CHECK(m.pinned == 0, ErrorCode::Kernel,
+                   "refresh_step_input: {} stream(s) keep a replayable recording that read this step input on the "
+                   "host (PARTIAL_ROPE without replay_positions), so a replay would not see new bytes; record it "
+                   "with replay_positions, or abort() that stream",
+                   m.pinned);
+        // Host-visible memory: a memcpy (staged behind the transfer fence only under force_staging).
+        if (b->bytes() != 0) const_cast<hv::Buffer&>(b->dev()).upload(std::span(b->ro_host(), b->bytes()));
     }
     std::unique_ptr<Stream> create_stream() override { return std::make_unique<VkStream>(this, ctx_); }
 
@@ -832,6 +896,9 @@ public:
                    "read-only host import (import_host_readonly or import_step_readonly)");
         std::vector<std::int32_t> p(a.n_tokens);
         std::memcpy(p.data(), pos.buf->ro_host() + pos.begin, p.size() * 4);
+        // Without a replay range the recording bakes these positions in (the table's size, or a staged
+        // per-step table, and no status word): a refreshed positions buffer would be silently wrong.
+        if (a.replay_positions == 0) st.note_host_read(*pos.buf);
         hv::RopeArgs ra;
         ra.x = x.view;
         // Positions in [0, kRopeTableMaxBytes / row) read their rows on the device from a table of
@@ -1291,6 +1358,14 @@ void VkStream::replay() {
     downloads_ = std::move(replay_.downloads);
     status_ops_ = std::move(replay_.status_ops);
     import_writes_ = std::move(replay_.import_writes);
+    // Merged: an op that failed validation since the last wait() may already have marked some.
+    for (const auto& m : replay_.step_inputs) {
+        if (std::ranges::find(step_uses_, m) == step_uses_.end()) {
+            step_uses_.push_back(m);
+            ++m->busy;
+        }
+    }
+    host_reads_ = take_host_reads();
     // Its writes to writable imports are mirrored back at wait() again (imports the caller has
     // released since are skipped: owner_ no longer tracks them).
     for (const ImportWrite& w : import_writes_) owner_->dirty_again(w.buf, w.lo, w.hi);
@@ -1340,7 +1415,10 @@ void VkStream::wait() {
                            .held = std::move(held_),
                            .downloads = std::move(downloads_),
                            .status_ops = std::move(status_ops_),
-                           .import_writes = std::move(import_writes_)};
+                           .import_writes = std::move(import_writes_),
+                           .step_inputs = step_uses_,
+                           .host_reads = {}};
+        keep_host_reads(std::move(host_reads_));
     }
     clear();
     if (!errors.empty()) {

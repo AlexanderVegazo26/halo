@@ -187,6 +187,27 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     slice 3 needs host-writable step inputs (positions, ids, block tables, lengths) before `Qwen35` can replay. The
     caller keeps every operand buffer alive while a recording is replayable (the backend holds only its own staging
     and tables).
+    **Done 2026-12-04, host-writable step inputs:** `Backend::refresh_step_input(buf)` makes an
+    `import_step_readonly` buffer read the caller's bytes again after the caller rewrote them in place (same memory,
+    same size), so a replay gathers by the new ids and ropes by the new positions (RoPE with `replay_positions`;
+    the host-side checks at record time saw the old values, the device status word catches a bad new one). Vulkan:
+    a memcpy into the host-visible copy; CPU: zero-copy, a check only; other backends Error(Unsupported). Refused
+    (Error(Kernel)) while any stream of the backend has recorded an op that reads the buffer and not completed it
+    through `wait()`/`abort()`, a replay included (a shared busy counter per step import: `VkStream::note_step_input`
+    in operand resolution, released in `clear()`, marked again by `replay()`; a stream that outlives the import
+    releases it safely; an op that failed validation after resolving it counts until wait()/abort() but doesn't drop
+    the kept recording). Also refused while a stream keeps a replayable recording whose PARTIAL_ROPE had no
+    `replay_positions` and so baked the positions in on the host (table size or staged table, no status word): a
+    replay would rope by the old positions or skip a token silently; `VkStream::note_host_read` pins such inputs while
+    the recording is kept (unpinned by a new recording, `abort()` or the stream's end). Error(Api) for anything but
+    a step import of that backend (the CPU backend accepts any read-only import of its own)
+    (VulkanBackend.RefreshedStepInputsFeedAReplayTheRewrittenIdsAndPositions: GET_ROWS + RoPE replays bit for bit the
+    CPU ops at two rewritten id/position sets; VulkanBackend.RefreshStepInputRefusesWhileARecordingReadsIt; 13 hand
+    mutants (no upload, no busy check, replay not re-marked, replay overwrites a failed op's marks, never released,
+    never noted, kept recording loses the list, no pin check, host read never / always noted, kept recording not
+    pinned, drop never unpins, CPU accepts any buffer) all fail them; ~/.cache/halo-loop/q65refresh/mutants.py).
+    Slice 3 records its replayable forward with `replay_positions`. Nothing calls it yet; tok/s not measured
+    (default path unchanged).
     **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
     a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's

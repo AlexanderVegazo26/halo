@@ -589,6 +589,22 @@ public:
     [[nodiscard]] virtual std::unique_ptr<Buffer> import_step_readonly(std::span<const std::byte> bytes) {
         return import_host_readonly(bytes);
     }
+    /// Makes an import_step_readonly buffer read the caller's bytes again after the caller
+    /// rewrote them in place (same memory, same size): the per-step inputs of a replayed
+    /// recording (Stream::replay(), next.md step 4), e.g. the next decode step's ids and
+    /// positions. Only between recordings: Error(Kernel) while any stream of this backend has
+    /// recorded an op that reads `b` and not yet completed it through wait() or abort() (ops may
+    /// also have read the bytes on the host at record time, e.g. RoPE's positions, and the device
+    /// may be reading the old copy; an op whose validation then failed counts too), and while a
+    /// stream keeps a replayable recording that baked `b`'s bytes in on the host (Vulkan
+    /// PARTIAL_ROPE positions without RopeArgs::replay_positions). Error(Api) if `b` is not a
+    /// read-only step import of this backend; Error(Backend) once the device is lost. Ops recorded
+    /// afterwards, and replays, read the new bytes. The CPU backend is zero-copy and accepts any
+    /// read-only import of its own (a check only). The default is Error(Unsupported).
+    virtual void refresh_step_input(const Buffer& b) {
+        (void)b;
+        throw_error(ErrorCode::Unsupported, "Backend::refresh_step_input: this backend cannot refresh a step input");
+    }
     [[nodiscard]] virtual std::unique_ptr<Stream> create_stream() = 0;
     /// Ordered in the stream; `src` must stay valid until wait() returns.
     virtual void upload(Stream& s, TensorRef dst, std::span<const std::byte> src) = 0;

@@ -16,6 +16,8 @@
 ///    unchanged while the Buffer lives (they are also read on the host, e.g. RoPE positions).
 ///  - import_step_readonly: the same contract, but host-visible memory filled by a memcpy (no
 ///    staged copy behind the context's transfer fence): a forward's ids, positions, block tables.
+///    refresh_step_input copies the caller's rewritten bytes in again (a memcpy) for a replay,
+///    refused while a recording that reads the buffer has not completed (wait()/abort()).
 ///  - import_host (writable): a device mirror of the caller's memory. The bytes are copied in
 ///    at import time; after every successful Stream::wait() of this backend the device copy
 ///    is written back to the caller's memory (for every live writable import). The caller

@@ -258,6 +258,11 @@ public:
     std::unique_ptr<Buffer> import_host_readonly(std::span<const std::byte> bytes) override {
         return std::make_unique<CpuBuffer>(this, bytes);
     }
+    void refresh_step_input(const Buffer& b) override {
+        // Zero-copy: ops already read the caller's memory, and ops run eagerly (nothing in flight).
+        HALO_CHECK(b.backend() == this && !b.writable(), ErrorCode::Api,
+                   "refresh_step_input: not a read-only import of this backend");
+    }
     std::unique_ptr<Stream> create_stream() override { return std::make_unique<CpuStream>(this); }
 
     void upload(Stream& s, TensorRef dst, std::span<const std::byte> src) override {
