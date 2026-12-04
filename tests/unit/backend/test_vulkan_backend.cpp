@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -677,6 +678,62 @@ TEST(VulkanBackend, RopeKvWriteAttentionMatchCpu) {
     const hb::TensorRef dev_pos = d.put(pos), x = d.put(kin);
     expect_code([&] { p.vk->partial_rope(*d.s, hb::RopeArgs{x, dev_pos, T, nkv, hd, rot, 1e7f, 0, {}}); },
                 halo::ErrorCode::Unsupported, "device-resident positions");
+}
+
+// PARTIAL_ROPE reads positions in [0, 64 MiB / row) from a table built once per (rot_dims, theta),
+// grown as positions climb past it; negative positions and positions past that cap take the per-step
+// host table. Every form is bit-identical to the CPU backend, and so is each step after a growth.
+TEST(VulkanBackend, RopeIsBitwiseCpuAcrossTableGrowthAndThePerStepFallback) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    const std::uint32_t T = 4, nh = 3, hd = 128;
+    // Q in place inside [Q | gate] rows (head stride 2 * hd) and a second theta / rot_dims in the
+    // same backend: tables are per (rot_dims, theta).
+    struct Case {
+        std::uint32_t rot;
+        float theta;
+        std::uint32_t head_stride;
+    };
+    for (const Case c : {Case{64, 1e7f, 2 * hd}, Case{64, 10000.0f, 0}, Case{32, 1e7f, 0}}) {
+        const std::uint32_t hs = c.head_stride == 0 ? hd : c.head_stride;
+        const auto cap = static_cast<std::int32_t>((std::uint64_t{64} << 20) / (std::uint64_t{c.rot} * 4));
+        const std::vector<std::vector<std::int32_t>> steps{
+            {0, 1, 2, 3},              // first table (4096 rows)
+            {4092, 4093, 4094, 4095},  // its last rows
+            {4095, 4096, 4097, 9000},  // grows it (16384 rows)
+            {5, 6, 7, 8},              // the grown table, low rows
+            {-3, 0, 1, 2},             // negative: per-step table
+            {cap - 1, 1, 2, 3},        // the last position under the 64 MiB cap
+            {cap, 0, 1, 2},            // past the cap: per-step table
+            {2147483647, 0, 1, 2},
+        };
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            const auto& pos = steps[i];
+            const auto x0 = randn(std::size_t{T} * nh * hs, 40 + static_cast<std::uint32_t>(i));
+            auto run = [&](hb::Backend& be) {
+                Dev d(be);
+                const hb::TensorRef rx = d.put(x0);
+                const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+                be.partial_rope(*d.s, hb::RopeArgs{rx.with_stride(std::uint64_t{nh} * hs * 4), rpos, T, nh, hd,
+                                                   c.rot, c.theta, c.head_stride, {}});
+                return d.get<float>(rx, x0.size());
+            };
+            const auto want = run(*p.cpu);
+            const auto got = run(*p.vk);
+            EXPECT_TRUE(bitwise(got, want,
+                                std::format("rope rot {} theta {} head stride {} at positions {{{}, {}, {}, {}}}", c.rot,
+                                            c.theta, c.head_stride, pos[0], pos[1], pos[2], pos[3])));
+        }
+    }
+    // A bad rot_dims is an error before any table is built (it used to divide by zero sizing one).
+    Dev d(*p.vk);
+    const std::vector<std::int32_t> pos{0, 1, 2, 3};
+    const hb::TensorRef x = d.put(randn(std::size_t{T} * nh * hd, 49));
+    const hb::TensorRef rpos = d.import_ro(std::as_bytes(std::span(pos)));
+    for (const std::uint32_t bad_rot : {0u, 3u, hd + 2}) {
+        expect_code([&] { p.vk->partial_rope(*d.s, hb::RopeArgs{x, rpos, T, nh, hd, bad_rot, 1e7f, 0, {}}); },
+                    halo::ErrorCode::Kernel, std::format("rot_dims {} with head_dim {}", bad_rot, hd));
+    }
 }
 
 TEST(VulkanBackend, ConvAndGatedDeltaRuleBothFormsMatchCpu) {

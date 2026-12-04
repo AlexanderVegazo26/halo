@@ -249,9 +249,16 @@ struct GatedNormArgs {
 ///    the kernel is the CPU op's two products and one add per element, uncontracted:
 ///    bit-identical to halo::cpu.
 ///  - x's row_stride should be explicit when head_stride > head_dim.
+///  - positions / table_rows (indexed form): with table_rows > 0, cos_sin holds table_rows
+///    rows = rope_cos_sin_table(0..table_rows-1) and token t reads row positions[t] (n_tokens
+///    int32, read on the device), so the recording does not bake in a per-step table: a
+///    replay (Stream::replay) ropes by the positions buffer's contents at execution time.
+///    The caller keeps positions in [0, table_rows); a token outside it is left untouched.
 struct RopeArgs {
     BufferView x{};
     BufferView cos_sin{};
+    BufferView positions{};       ///< indexed form only (table_rows > 0)
+    std::uint32_t table_rows = 0;  ///< 0 = cos_sin has one row per token (row t for token t)
     std::uint32_t n_tokens = 0;
     std::uint32_t n_heads = 0;
     std::uint32_t head_dim = 0;

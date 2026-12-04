@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -481,6 +482,97 @@ TEST(VkLayer, RopeTableEqualsCpuInvFreqAngles) {
             EXPECT_EQ(t[p * 64 + 32 + i], static_cast<float>(std::sin(static_cast<double>(angle))));
         }
     EXPECT_THROW((void)hv::rope_cos_sin_table(pos, 63, 1e7f), halo::Error);
+}
+
+namespace {
+
+/// x0 roped on the CPU at `pos` (head by head, as rope_case).
+std::vector<float> cpu_rope(std::vector<float> x, std::uint32_t T, std::uint32_t nh, std::uint32_t hd, std::uint32_t hs,
+                            std::uint32_t rot, float theta, const std::vector<std::int32_t>& pos) {
+    for (std::uint32_t h = 0; h < nh; ++h) {
+        hc::partial_rope_neox(hc::Rows(x.data() + h * hs, T, hd, std::size_t{nh} * hs), 1, hd, pos, rot, theta);
+    }
+    return x;
+}
+
+}  // namespace
+
+// The indexed form reads each token's row of a positions 0..rows-1 table through a positions
+// buffer on the device, so nothing per step is baked into the recording: a replay over a
+// rewritten positions buffer ropes by the new positions (next.md step 4, slice 2).
+TEST(VkLayer, IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0') GTEST_SKIP() << name << " is set: no replay";
+    }
+    hv::Ops ops(ctx);
+    const std::uint32_t T = 5, nh = 6, hd = 256, hs = 512, rot = 64, rows = 4096;
+    const float theta = 1e7f;
+    std::vector<std::int32_t> all(rows);
+    for (std::uint32_t i = 0; i < rows; ++i) all[i] = static_cast<std::int32_t>(i);
+    hv::Buffer bt = upload(ctx, std::span<const float>(hv::rope_cos_sin_table(all, rot, theta)));
+    ct::Rng rng(41);
+    const auto x0 = rng.normal(std::size_t{T} * nh * hs, 2.0f);
+    hv::Buffer bx = upload(ctx, std::span<const float>(x0), hv::MemoryUsage::HostCached);
+    // Positions at a nonzero offset inside a larger host-visible buffer: 5 ints of padding, not a multiple
+    // of a 16-byte storage offset alignment (lavapipe), so pos_off is nonzero there (always 0 on RADV, 4).
+    const std::vector<std::int32_t> first{9, 10, 11, 12, 13};
+    std::vector<std::int32_t> padded(5 + T, -7);
+    std::copy(first.begin(), first.end(), padded.begin() + 5);
+    hv::Buffer bp = upload(ctx, std::span<const std::int32_t>(padded), hv::MemoryUsage::HostCached);
+    ASSERT_TRUE(bx.host_visible() && bp.host_visible()) << "the test rewrites x and positions through mapped memory";
+    hv::RopeArgs a;
+    a.x = hv::BufferView(bx, 0, 0, std::uint64_t{nh} * hs * 4);
+    a.cos_sin = bt;
+    a.positions = hv::BufferView(bp, 5 * 4, T * 4);
+    a.table_rows = rows;
+    a.n_tokens = T;
+    a.n_heads = nh;
+    a.head_dim = hd;
+    a.rot_dims = rot;
+    a.head_stride = hs;
+    hv::Stream s(ctx);
+    ops.partial_rope_neox(s, a);
+    s.submit_and_wait();
+    EXPECT_TRUE(bitwise(download<float>(bx, x0.size()), cpu_rope(x0, T, nh, hd, hs, rot, theta, first)))
+        << "indexed rope at positions 9..13 (offset 5 ints) should be bit-identical to cpu::partial_rope_neox";
+    ASSERT_TRUE(s.replayable()) << "a one-dispatch rope recording should be replayable";
+    // Replays: new positions (the decode step's next ones, a jump, the table's last row), same x0.
+    for (const std::vector<std::int32_t>& next : {std::vector<std::int32_t>{14, 15, 16, 17, 18},
+                                                  std::vector<std::int32_t>{0, 4095, 7, 2048, 1}}) {
+        std::copy(next.begin(), next.end(), padded.begin() + 5);
+        bp.upload(std::span<const std::int32_t>(padded));
+        bx.upload(std::span<const float>(x0));
+        s.replay();
+        s.wait();
+        EXPECT_TRUE(bitwise(download<float>(bx, x0.size()), cpu_rope(x0, T, nh, hd, hs, rot, theta, next)))
+            << "a replay after rewriting the positions to {" << next[0] << ", " << next[1] << ", ...} should rope "
+            << "by the new positions, bit-identical to cpu::partial_rope_neox";
+    }
+    // A position outside [0, rows) leaves only its own token untouched (and reads nothing out of bounds).
+    const std::vector<std::int32_t> bad{3, -1, 4096, 5, 2147483647};
+    std::copy(bad.begin(), bad.end(), padded.begin() + 5);
+    bp.upload(std::span<const std::int32_t>(padded));
+    bx.upload(std::span<const float>(x0));
+    s.replay();
+    s.wait();
+    const auto got = download<float>(bx, x0.size());
+    const auto want_in = cpu_rope(x0, T, nh, hd, hs, rot, theta, {3, 0, 0, 5, 0});
+    const std::size_t row = std::size_t{nh} * hs;
+    for (std::uint32_t t = 0; t < T; ++t) {
+        const bool in = bad[t] >= 0 && bad[t] < static_cast<std::int32_t>(rows);
+        const std::vector<float>& want = in ? want_in : x0;
+        EXPECT_TRUE(std::equal(got.begin() + t * row, got.begin() + (t + 1) * row, want.begin() + t * row))
+            << "token " << t << " at position " << bad[t] << " should be " << (in ? "roped" : "left untouched");
+    }
+    // The table must hold table_rows rows, and positions n_tokens ints.
+    hv::RopeArgs short_table = a;
+    short_table.table_rows = rows + 1;
+    EXPECT_THROW(ops.partial_rope_neox(s, short_table), halo::Error) << "table_rows one past the table";
+    hv::RopeArgs short_pos = a;
+    short_pos.positions = hv::BufferView(bp, 5 * 4, (T - 1) * 4);
+    EXPECT_THROW(ops.partial_rope_neox(s, short_pos), halo::Error) << "positions one int short";
+    s.discard();
 }
 
 // ---------------------------------------------------------------- SWIGLU, MUL_SIGMOID, ADD

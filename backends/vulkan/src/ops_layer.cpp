@@ -156,16 +156,25 @@ void Ops::partial_rope_neox(Stream& stream, const RopeArgs& a) {
     const std::uint64_t row_elems =
         detail::checked_add(checked_mul(std::uint64_t{a.n_heads} - 1, hs, op), a.head_dim, op);
     const Operand ox = operand(a.x, a.n_tokens, row_elems * k_f32, Access::Floats, align, op, "x");
-    const Operand oc = operand(a.cos_sin, a.n_tokens, std::uint64_t{a.rot_dims} * k_f32, Access::Floats, align, op,
-                               "cos_sin");
-    require_disjoint(ox, "x", {{&oc, "cos_sin"}}, op);
+    const bool indexed = a.table_rows > 0;
+    const Operand oc = operand(a.cos_sin, indexed ? a.table_rows : a.n_tokens, std::uint64_t{a.rot_dims} * k_f32,
+                               Access::Floats, align, op, "cos_sin");
+    // The per-token form binds the table again in the (unread) positions slot.
+    const Operand op_pos =
+        indexed ? operand(a.positions, 1, std::uint64_t{a.n_tokens} * 4, Access::Floats, align, op, "positions") : oc;
+    require_disjoint(ox, "x", {{&oc, "cos_sin"}, {&op_pos, "positions"}}, op);
+    if (indexed) {  // the shader indexes cs_off + position * cs_stride in uint
+        (void)to_u32(detail::checked_add(checked_mul(std::uint64_t{a.table_rows}, oc.stride, op), oc.off, op),
+                     "partial_rope_neox table elements");
+    }
     (void)to_u32(std::uint64_t{a.n_heads} * (a.rot_dims / 2), "partial_rope_neox pairs per token");
     const std::uint32_t wg = k_eltwise_wg;
     struct Push {
-        std::uint32_t n_tokens, n_heads, head_stride, rot, x_off, x_stride, cs_off, cs_stride;
-    } push{a.n_tokens, a.n_heads, hs, a.rot_dims, ox.off, ox.stride, oc.off, oc.stride};
-    const Kernel& k = kernel("rope_neox", 2, sizeof(Push), {{0, wg}}, {wg, 1, 1});
-    const std::array bindings{ox.binding, oc.binding};
+        std::uint32_t n_tokens, n_heads, head_stride, rot, x_off, x_stride, cs_off, cs_stride, cs_rows, pos_off;
+    } push{a.n_tokens, a.n_heads, hs,        a.rot_dims,   ox.off,
+           ox.stride,  oc.off,    oc.stride, a.table_rows, indexed ? op_pos.off : 0u};
+    const Kernel& k = kernel("rope_neox", 3, sizeof(Push), {{0, wg}}, {wg, 1, 1});
+    const std::array bindings{ox.binding, oc.binding, op_pos.binding};
     const DeviceInfo& info = ctx_->info();
     stream.dispatch(k, bindings, push, grid_1d(a.n_tokens, info.max_workgroup_count[0], info.max_workgroup_count[1]),
                     0b01);  // x written in place

@@ -41,6 +41,10 @@ hv::KvType to_vk_kv_type(KvType t) {
     throw_error(ErrorCode::Kernel, "unknown KV type {}", static_cast<unsigned>(t));
 }
 constexpr std::uint32_t kStatusChunkWords = 256;
+// PARTIAL_ROPE's indexed cos/sin tables (VulkanBackend::rope_table): at least 4096 positions, at most
+// 64 MiB (262144 positions at rot_dims 64); positions past that use a per-step staged table.
+constexpr std::uint32_t kRopeTableMinRows = 4096;
+constexpr std::uint64_t kRopeTableMaxBytes = std::uint64_t{64} << 20;
 constexpr std::uint32_t kMaxGdnChunk = 64;   // vulkan gated_delta_rule_chunked
 constexpr std::uint32_t kMaxConvK = 8;       // vulkan causal_conv1d_silu
 constexpr std::uint32_t kMaxTopK = 1024;     // vulkan top_k
@@ -759,19 +763,33 @@ public:
         const Ref pos = r.get(a.positions, 1, mul_u64(a.n_tokens, 4, r.op(), "positions"), 4, Access::Read, "positions");
         r.no_overlap(x, pos);
         if (a.n_tokens == 0) return;
+        // Checked here too (Ops::partial_rope_neox checks them again) so no table is built for a bad call.
+        HALO_CHECK(a.rot_dims > 0 && a.rot_dims % 2 == 0 && a.rot_dims <= a.head_dim, ErrorCode::Kernel,
+                   "PARTIAL_ROPE: rot_dims {} must be even, > 0 and <= head_dim {}", a.rot_dims, a.head_dim);
         // The cos/sin table is the CPU op's own fp32 angles evaluated in double on the host
         // (vulkan::rope_cos_sin_table), so the kernel is bit-identical to cpu::partial_rope_neox.
-        // That needs the positions on the host: they must be a read-only host import.
+        // The positions are checked on the host, so they must be a read-only host import.
         HALO_CHECK(pos.buf->ro_host() != nullptr, ErrorCode::Unsupported,
-                   "PARTIAL_ROPE: the vulkan backend builds the cos/sin table on the host; positions must be a "
+                   "PARTIAL_ROPE: the vulkan backend checks the positions on the host; positions must be a "
                    "read-only host import (import_host_readonly or import_step_readonly)");
         std::vector<std::int32_t> p(a.n_tokens);
         std::memcpy(p.data(), pos.buf->ro_host() + pos.begin, p.size() * 4);
-        const std::vector<float> table = hv::rope_cos_sin_table(p, a.rot_dims, a.theta);
-        const hv::Buffer& tb = st.stage(std::as_bytes(std::span(table)));
         hv::RopeArgs ra;
         ra.x = x.view;
-        ra.cos_sin = tb;
+        // Positions in [0, kRopeTableMaxBytes / row) read their rows on the device from a table of
+        // positions 0..rows-1 built once per (rot_dims, theta): nothing per step is baked into the
+        // recording (next.md step 4). Others get a per-step table staged in the stream.
+        const auto [lo, hi] = std::ranges::minmax(p);
+        const std::uint64_t row_bytes = std::uint64_t{a.rot_dims} * 4;
+        if (lo >= 0 && (std::uint64_t(hi) + 1) * row_bytes <= kRopeTableMaxBytes) {
+            const RopeTable& t = rope_table(a.rot_dims, a.theta, static_cast<std::uint32_t>(hi) + 1);
+            ra.cos_sin = t.buf;
+            ra.table_rows = t.rows;
+            ra.positions = pos.view;
+        } else {
+            const std::vector<float> table = hv::rope_cos_sin_table(p, a.rot_dims, a.theta);
+            ra.cos_sin = st.stage(std::as_bytes(std::span(table)));
+        }
         ra.n_tokens = a.n_tokens;
         ra.n_heads = a.n_heads;
         ra.head_dim = a.head_dim;
@@ -1002,6 +1020,33 @@ private:
         return *vs;
     }
 
+    /// PARTIAL_ROPE's indexed cos/sin table: rope_cos_sin_table(0..rows-1, rot_dims, theta).
+    struct RopeTable {
+        std::uint32_t rot_dims = 0;
+        std::uint32_t theta_bits = 0;
+        std::uint32_t rows = 0;
+        hv::Buffer buf;
+    };
+    /// The (rot_dims, theta) table covering positions [0, need), grown to a power of two of at least
+    /// kRopeTableMinRows rows. An outgrown table is retired, not freed: recordings may still read it.
+    const RopeTable& rope_table(std::uint32_t rot_dims, float theta, std::uint32_t need) {
+        const std::uint32_t bits = std::bit_cast<std::uint32_t>(theta);
+        auto it = std::ranges::find_if(rope_tables_, [&](const RopeTable& t) { return t.rot_dims == rot_dims && t.theta_bits == bits; });
+        if (it != rope_tables_.end() && it->rows >= need) return *it;
+        const std::uint32_t max_rows = static_cast<std::uint32_t>(kRopeTableMaxBytes / (std::uint64_t{rot_dims} * 4));
+        const std::uint32_t rows = std::min(std::bit_ceil(std::max(need, kRopeTableMinRows)), max_rows);
+        std::vector<std::int32_t> all(rows);
+        for (std::uint32_t i = 0; i < rows; ++i) all[i] = static_cast<std::int32_t>(i);
+        const std::vector<float> table = hv::rope_cos_sin_table(all, rot_dims, theta);
+        // Host-visible like the per-step table it replaces: filled by a memcpy, so building it adds no transfer
+        // fence to the step (VulkanBackend.StepReadonlyImportsNeedNoTransferFence).
+        RopeTable t{rot_dims, bits, rows, device_copy(std::as_bytes(std::span(table)), hv::MemoryUsage::HostVisible)};
+        if (it == rope_tables_.end()) return rope_tables_.emplace_back(std::move(t));
+        retired_rope_tables_.push_back(std::move(it->buf));
+        *it = std::move(t);
+        return *it;
+    }
+
     /// A `usage` buffer holding a copy of `bytes` (at least 4 bytes, rounded up to 4).
     hv::Buffer device_copy(std::span<const std::byte> bytes, hv::MemoryUsage usage = hv::MemoryUsage::DeviceLocal) {
         hv::Buffer d = hv::Buffer::create(ctx_, std::max<std::uint64_t>(round_up4(bytes.size()), 4), usage);
@@ -1075,6 +1120,8 @@ private:
     VulkanBackendOptions options_;
     hv::Ops ops_;
     std::vector<VkBuf*> imports_;  // live writable imports (write-back at wait)
+    std::deque<RopeTable> rope_tables_;              // deque: references stay valid as it grows
+    std::vector<hv::Buffer> retired_rope_tables_;   // outgrown, kept for recordings that bind them
 };
 
 // ---------------------------------------------------------------------------------------

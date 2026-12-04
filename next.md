@@ -111,10 +111,28 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     changes). A replay over rewritten host-visible inputs is bit for bit a fresh recording over them, and two replays in
     a row equal one recording twice as long (VkStream.ReplayRerunsTheRecordingOverTheBuffersCurrentContents,
     VkStream.ReplayRefusesWhatItCannotResubmitWhole; hand mutants of each refusal and of the resubmit fail them).
-    **Next slices:** (2) the per-step values a decode forward bakes into its recording come from a device buffer
-    instead: RoPE's host cos/sin table (`rope_cos_sin_table`, uploaded per step: write it into a fixed buffer, or compute
-    it on the device from the positions), the KV write `start`, the attention length, the GDN/conv ring `live` index
-    (push constants today); (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Slice 2, RoPE part done 2026-12-04:** the backend's PARTIAL_ROPE no longer stages a per-step cos/sin table.
+    It keeps one host-visible table per (rot_dims, theta) of positions 0..rows-1 (the same host double values,
+    `rope_cos_sin_table`, filled by a memcpy so building it adds no transfer fence; at least 4096 rows, grown to the next power of two as positions climb, outgrown tables kept
+    alive for recordings that bind them, capped at 64 MiB = 262144 positions at rot_dims 64), and `rope_neox.comp`
+    reads each token's row through the positions buffer on the device (`vulkan::RopeArgs::positions` /
+    `table_rows`). So a replayed recording ropes by the positions buffer's contents at execution time. Negative
+    positions and positions past the cap keep the per-step staged table; the host still reads the positions to pick
+    the form and size the table (they stay a read-only host import), and a position outside the table leaves its
+    token untouched instead of reading out of bounds. Bit for bit the CPU op in every form, across table growth and
+    per (rot_dims, theta) (VulkanBackend.RopeIsBitwiseCpuAcrossTableGrowthAndThePerStepFallback); a replay over
+    rewritten positions equals the CPU op at the new positions
+    (VkLayer.IndexedRopeTableReadsPositionsOnTheDeviceAndReplaysOverNewOnes). Hand mutants (row = t, off-by-one
+    bound, no growth, theta not in the key, negatives indexed, no cap) fail them; `pos_off` is always 0 on RADV
+    (offset alignment 4), so the test puts the positions at 5 ints, which lavapipe's 16-byte alignment turns into
+    `pos_off` 1 (ci-local runs there). **Before slice 3 replays a forward:** the recorded table only covers the
+    positions seen at record time and the shader skips (silently) a token past it, so the replaying model must size
+    the table for its replay capacity up front (a backend hook taking the capacity, or a status bit that forces a
+    re-record); and growth recomputes every row on the host (each doubling rebuilds it, up to ~16M cos/sin at
+    262144 x 64) and keeps outgrown tables until the backend goes away: grow only the new rows, and free retired
+    tables once no live recording binds them.
+    **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
+    a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 
@@ -278,6 +296,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers
   lost `ONE_TIME_SUBMIT`, so the default path's baseline is the check that this hint cost nothing.
+- Step 4 slice 2, indexed RoPE table (2026-12-04): default path, so the baseline moves (no per-step host
+  cos/sin table or staging buffer per rope call; one extra position read per token on the device).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

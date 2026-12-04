@@ -7,6 +7,11 @@
 // with cos_i / sin_i from the host table (RopeArgs::cos_sin: the CPU op's values). Two
 // products and one add, uncontracted: bit-identical to halo::cpu. Head h starts at
 // h * head_stride within the row (TD-9); nothing outside the rotated dims is touched.
+// Table rows: per token (cs_rows == 0: row t), or indexed (cs_rows > 0: row positions[t] of a
+// table of cs_rows positions 0..cs_rows-1, read on the device so a replayed recording ropes
+// by the positions buffer's current contents). An indexed position outside [0, cs_rows) leaves
+// its token untouched (the host checks positions before it records; this only keeps the
+// read in bounds).
 #include "halo_common.glsl"
 
 layout(constant_id = 0) const uint WG = 256;
@@ -14,6 +19,7 @@ layout(local_size_x_id = 0) in;
 
 layout(std430, binding = 0) buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer Cs { float cs[]; };
+layout(std430, binding = 2) readonly buffer Pos { int positions[]; };
 
 layout(push_constant) uniform Push {
     uint n_tokens;
@@ -21,6 +27,7 @@ layout(push_constant) uniform Push {
     uint head_stride;
     uint rot;
     uint x_off, x_stride, cs_off, cs_stride;
+    uint cs_rows, pos_off;
 } pc;
 
 void main() {
@@ -28,7 +35,13 @@ void main() {
     if (t >= pc.n_tokens) return;
     const uint half_rot = pc.rot / 2u;
     const uint xb = pc.x_off + t * pc.x_stride;
-    const uint cb = pc.cs_off + t * pc.cs_stride;
+    uint row = t;
+    if (pc.cs_rows != 0u) {
+        const int pos = positions[pc.pos_off + t];
+        if (pos < 0 || uint(pos) >= pc.cs_rows) return;
+        row = uint(pos);
+    }
+    const uint cb = pc.cs_off + row * pc.cs_stride;
     for (uint p = gl_LocalInvocationID.x; p < pc.n_heads * half_rot; p += WG) {
         const uint hd = p / half_rot;
         const uint i = p % half_rot;
