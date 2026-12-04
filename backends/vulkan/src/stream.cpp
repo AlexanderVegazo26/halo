@@ -128,6 +128,7 @@ void Stream::ensure_recording() {
     n_touched_ = 0;
     recording_split_ = false;
     replayable_ = false;  // begin_command_buffer reset cmd_: the last recording is gone
+    ++recording_id_;
     state_ = State::Recording;
 }
 

@@ -166,6 +166,27 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     (VulkanBackend.OutgrownRopeTablesAreFreedOnceNoRecordingBindsThem; hand mutants: no hold, hold never released,
     retired kept forever, expired counted, hung tables recycled, all fail them; ~/.cache/halo-loop/q65free/mutants.sh). **Slice 3 must move
     the hold to the recording's lifetime:** a backend-level replay after `wait()` would otherwise bind a freed table.
+    **Done 2026-12-04, the backend-level replay (slice 3's primitive):** `backend::Stream::replayable()` / `replay()`
+    (host backends: false / Error(Unsupported)). On Vulkan a recording that completes through `wait()` is kept while it
+    is replayable: it is the only recording since the last `wait()` (a `submit()` followed by more ops begins a second
+    command buffer, and only that part would rerun), `vulkan::Stream::replayable()` holds, it zero-filled no fresh
+    `allocate()`d buffer (a replay would zero it again, so the recording after a buffer's first use is the replayable
+    one) and its status words read clean. `replay()` resubmits it, and that run's `wait()` checks its status words
+    again (RoPE, GET_ROWS, KV, attention...), copies its downloads into the same host memory again and writes its
+    writes to writable imports back (their write ranges are marked again), as for the first run. It is not replayable
+    from `replay()` until that run's `wait()`, and ops recorded in between drop it. The kept recording's staging, scratch and held RoPE tables (`VkStream::hold`) live
+    until a later recording's `wait()`, `abort()` or the stream's end, which closes the two slice-3 notes above
+    (status words re-checked, hold for the recording's lifetime). A device data error, a new recording or `abort()`
+    drops it (VulkanBackend.StreamReplayRerunsTheRecordingWithItsDownloadsAndStatusWords,
+    VulkanBackend.StreamReplayWritesImportsBackAgain, VulkanBackend.StreamReplayRefusesWhatItCannotRunAgainWhole,
+    VulkanBackend.AKeptRecordingHoldsTheRopeTablesItBindsUntilTheNextRecording; 15 hand mutants of the retention,
+    restore, import write-back, zero-fill / window / in-flight / error checks, abort and held-table paths all fail them;
+    ~/.cache/halo-loop/q65bereplay/mutants.py). `hv::Stream::recording_id()` counts recordings begun on a stream.
+    Nothing calls `replay()` yet. A step's per-step inputs are not yet rewritable in place at this level:
+    `import_step_readonly` copies the host bytes once and RoPE reads the positions on the host at record time, so
+    slice 3 needs host-writable step inputs (positions, ids, block tables, lengths) before `Qwen35` can replay. The
+    caller keeps every operand buffer alive while a recording is replayable (the backend holds only its own staging
+    and tables).
     **Next slices:** (2, rest) the KV write `start`, the attention length and the GDN/conv ring `live` index come from
     a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
@@ -337,6 +358,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   power of two, not tok/s.
   `RopeArgs::replay_positions` (2026-12-04): nothing to measure (no caller sets it until slice 3). Its status
   word (2026-12-04) costs one fill per replayable rope call and nothing on the default path.
+  Backend-level `Stream::replay()` (2026-12-04): nothing to measure until a forward replays; a replayable recording
+  now keeps its staging buffers until the stream's next `wait()`, so peak host-visible memory, not tok/s, is the check.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

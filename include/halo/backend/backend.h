@@ -523,6 +523,26 @@ public:
     virtual void wait() = 0;            ///< throws the translated device error
     virtual void abort() noexcept = 0;  ///< drain / discard (CPU: nothing)
 
+    /// Replay (next.md step 4): true when replay() can run the last recording again. Vulkan: the
+    /// last recording completed through wait() without a device data error, fit in one command
+    /// buffer with no timestamps (vulkan::Stream::replayable()), and zero-filled no fresh
+    /// allocate()d buffer (a replay would zero it again, so the recording after a buffer's first
+    /// use is the replayable one). Recording anything new, abort() or a failed wait() clears it, and
+    /// it is false from replay() until that run's wait().
+    /// Host backends run ops eagerly and never replay.
+    [[nodiscard]] virtual bool replayable() const noexcept { return false; }
+    /// Submits the last recording again, unchanged: the same ops with the same arguments over the
+    /// buffers' current device contents. Inputs change only through device-side writes ordered
+    /// before the replay (e.g. upload() on another stream, waited for); host data an op read or
+    /// copied at record time (imports' host bytes, RoPE positions, staged uploads) is not read
+    /// again. The next wait() checks its device status words again, copies its downloads into the
+    /// same host memory again and writes its writes to writable imports back, as for the first run.
+    /// The caller keeps every operand buffer (and that host memory) alive while replayable(); the
+    /// backend's own staging and tables stay alive until a new recording's wait(), abort() or the
+    /// stream's end. Throws Error(Unsupported) on host backends and Error(Kernel) when replayable()
+    /// is false, something was recorded since, or a replay is still waiting for its wait().
+    virtual void replay() { throw_error(ErrorCode::Unsupported, "Stream::replay: this backend does not replay"); }
+
 protected:
     Stream() = default;
     Stream(const Stream&) = default;

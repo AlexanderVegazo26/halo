@@ -899,6 +899,227 @@ TEST(VulkanBackend, RopeReplayRangeSizesTheIndexedTableUpFront) {
     EXPECT_EQ(hb::vulkan_rope_table_stats(*p.vk).live, 1u) << "the capped table";
 }
 
+// next.md step 4, slice 3's backend primitive: Stream::replay() runs the last recording again over
+// the buffers' current contents. A forward rewrites its inputs in place and replays: here another
+// stream rewrites the ids GET_ROWS gathers by. Each replay's wait() copies the download into the
+// same host memory again and checks the op's device status word again (an id past the table, written
+// before a replay, raises Error(Kernel) at that replay's wait()), and a second wait() with nothing
+// recorded keeps the recording replayable.
+TEST(VulkanBackend, StreamReplayRerunsTheRecordingWithItsDownloadsAndStatusWords) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    constexpr std::uint32_t kRows = 7, kCols = 24, kIds = 3;
+    const std::vector<float> table = randn(std::size_t{kRows} * kCols, 120);
+    const auto rows_of = [&](const std::vector<std::int32_t>& ids) {
+        std::vector<float> out;
+        for (const std::int32_t id : ids) {
+            const auto row = std::span(table).subspan(std::size_t(id) * kCols, kCols);
+            out.insert(out.end(), row.begin(), row.end());
+        }
+        return out;
+    };
+    Dev d(*be);
+    const hb::TensorRef tb = d.put(table);
+    const hb::TensorRef ids = d.put(std::vector<std::int32_t>{2, 0, 6});
+    const hb::TensorRef out = d.zeros(std::size_t{kIds} * kCols * sizeof(float));
+    be->copy(*d.s, hb::CopyArgs{tb, out, std::size_t{kIds} * kCols * sizeof(float), {}});  // out's zero-fill runs here
+    d.sync();
+    EXPECT_FALSE(d.s->replayable()) << "the setup recording zero-filled fresh buffers: a replay would zero them again";
+
+    std::vector<float> got(std::size_t{kIds} * kCols, -1.0f);
+    be->get_rows(*d.s, hb::GetRowsArgs{halo::DType::F32, tb, ids, out, kRows, kCols, kIds, {}, {}});
+    be->download(*d.s, out, std::as_writable_bytes(std::span(got)));
+    d.sync();
+    ASSERT_TRUE(bitwise(got, rows_of({2, 0, 6}), "recorded GET_ROWS at ids {2, 0, 6}"));
+    ASSERT_TRUE(d.s->replayable()) << "one recording over already-filled buffers, completed through wait()";
+    d.s->wait();
+    EXPECT_TRUE(d.s->replayable()) << "a second wait() with nothing recorded must keep the recording";
+
+    const auto rewrite_ids = [&](const std::vector<std::int32_t>& v) {
+        Dev w(*be);  // another stream: d's recording stays the last one
+        be->upload(*w.s, ids, std::as_bytes(std::span(v)));
+        w.sync();
+    };
+    for (const std::vector<std::int32_t>& v : {std::vector<std::int32_t>{5, 5, 1}, std::vector<std::int32_t>{3, 6, 0}}) {
+        rewrite_ids(v);
+        std::ranges::fill(got, -1.0f);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(bitwise(got, rows_of(v), std::format("replayed GET_ROWS after the ids became {{{}, {}, {}}}: the "
+                                                         "download must land in the same host memory again",
+                                                         v[0], v[1], v[2])));
+        EXPECT_TRUE(d.s->replayable()) << "a clean replay keeps the recording replayable";
+    }
+    rewrite_ids({1, kRows, 2});  // an id past the table
+    d.s->replay();
+    expect_code([&] { d.s->wait(); }, halo::ErrorCode::Kernel,
+                "replay over an id past the table: its GET_ROWS status word must be checked again");
+    EXPECT_FALSE(d.s->replayable()) << "a replay that raised a device data error is dropped";
+    expect_code([&] { d.s->replay(); }, halo::ErrorCode::Kernel, "replay after a data error");
+}
+
+// A replay's writes to a writable import reach the caller's memory at that replay's wait(), like the
+// first run's (the write ranges are marked for write-back again).
+TEST(VulkanBackend, StreamReplayWritesImportsBackAgain) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    Dev d(*be);
+    const std::vector<float> first = randn(32, 124), second = randn(32, 125);
+    const hb::TensorRef in = d.put(first);
+    std::vector<float> host(32, 0.0f);
+    const hb::TensorRef rw = d.import_rw(std::as_writable_bytes(std::span(host)));
+    d.sync();
+    be->copy(*d.s, hb::CopyArgs{in, rw, 32 * 4, {}});
+    d.sync();
+    ASSERT_TRUE(bitwise(host, first, "recorded copy into the import"));
+    ASSERT_TRUE(d.s->replayable());
+    {
+        Dev w(*be);
+        be->upload(*w.s, in, std::as_bytes(std::span(second)));
+        w.sync();
+    }
+    std::ranges::fill(host, -7.0f);
+    d.s->replay();
+    d.s->wait();
+    EXPECT_TRUE(bitwise(host, second, "replayed copy into the import: written back at the replay's wait()"));
+}
+
+// What is not replayable at the backend level, and what ends a kept recording.
+TEST(VulkanBackend, StreamReplayRefusesWhatItCannotRunAgainWhole) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    {
+        Dev c(*p.cpu);
+        const hb::TensorRef x = c.put(std::vector<float>(8, 1.0f));
+        const hb::TensorRef y = c.zeros(32);
+        p.cpu->copy(*c.s, hb::CopyArgs{x, y, 32, {}});
+        c.sync();
+        EXPECT_FALSE(c.s->replayable()) << "the CPU backend runs ops eagerly";
+        expect_code([&] { c.s->replay(); }, halo::ErrorCode::Unsupported, "cpu: replay");
+    }
+    hb::Backend& be = *p.vk;
+    Dev d(be);
+    EXPECT_FALSE(d.s->replayable()) << "a new stream has nothing to replay";
+    expect_code([&] { d.s->replay(); }, halo::ErrorCode::Kernel, "replay on a new stream");
+    const hb::TensorRef x = d.put(randn(16, 121));
+    const hb::TensorRef y = d.put(randn(16, 122));
+    d.sync();
+    const auto copy = [&] { be.copy(*d.s, hb::CopyArgs{x, y, 64, {}}); };
+
+    copy();
+    d.sync();
+    ASSERT_TRUE(d.s->replayable()) << "a copy between filled buffers";
+    copy();  // a new recording begins: the kept one is gone (its command buffer was reset)
+    EXPECT_FALSE(d.s->replayable()) << "a recording in progress";
+    expect_code([&] { d.s->replay(); }, halo::ErrorCode::Kernel, "replay while recording");
+    d.sync();
+    EXPECT_TRUE(d.s->replayable()) << "the new recording replaces the kept one";
+
+    // A replay in flight: not replayable until its wait(), and a second replay() is refused.
+    d.s->replay();
+    EXPECT_FALSE(d.s->replayable()) << "a replay is in flight";
+    expect_code([&] { d.s->replay(); }, halo::ErrorCode::Kernel, "replay() twice without a wait()");
+    d.s->wait();
+    EXPECT_TRUE(d.s->replayable()) << "the replay's wait() keeps it";
+
+    // Ops recorded after replay() and before wait() begin a second command buffer: not one recording.
+    d.s->replay();
+    copy();
+    d.sync();
+    EXPECT_FALSE(d.s->replayable()) << "replay() then more ops before wait(): two command buffers in one window";
+
+    // Two recordings between waits (submit, then more work): replay() would only rerun the second.
+    copy();
+    d.s->submit();
+    copy();
+    d.sync();
+    EXPECT_FALSE(d.s->replayable()) << "submit() then more ops before wait(): two command buffers in one window";
+
+    copy();
+    d.sync();
+    ASSERT_TRUE(d.s->replayable());
+    const hb::TensorRef z = d.zeros(64);
+    const std::vector<float> twos(16, 2.0f);
+    be.upload(*d.s, z, std::as_bytes(std::span(twos)));  // zero-fill + staged copy
+    d.sync();
+    EXPECT_FALSE(d.s->replayable()) << "the recording zero-filled a fresh buffer";
+
+    copy();
+    d.sync();
+    ASSERT_TRUE(d.s->replayable());
+    d.s->abort();
+    EXPECT_FALSE(d.s->replayable()) << "abort() drops the kept recording";
+    expect_code([&] { d.s->replay(); }, halo::ErrorCode::Kernel, "replay after abort()");
+}
+
+// A kept recording holds the outgrown RoPE tables it binds until a later recording's wait(), so a
+// replay after another stream grew the table still reads the table it was recorded against (before:
+// the hold ended at the first wait(), and a replay could bind a freed buffer).
+TEST(VulkanBackend, AKeptRecordingHoldsTheRopeTablesItBindsUntilTheNextRecording) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    const std::uint32_t T = 4, nh = 2, hd = 64, rot = 64;
+    const std::vector<std::int32_t> pos{0, 1, 2, 3};
+    const auto x0 = randn(std::size_t{T} * nh * hd, 123);
+    const auto stats = [&] { return hb::vulkan_rope_table_stats(*p.vk); };
+    // CPU reference: the rope applied `times` times in place.
+    const auto cpu_rope = [&](int times) {
+        Dev c(*p.cpu);
+        const hb::TensorRef x = c.put(x0);
+        const hb::TensorRef rp = c.import_ro(std::as_bytes(std::span(pos)));
+        for (int i = 0; i < times; ++i) p.cpu->partial_rope(*c.s, hb::RopeArgs{x, rp, T, nh, hd, rot, 1e7f, 0, {}, 8});
+        return c.get<float>(x, x0.size());
+    };
+    Dev a(*p.vk);
+    const hb::TensorRef x = a.put(x0);
+    const hb::TensorRef rp = a.import_step(std::as_bytes(std::span(pos)));
+    a.sync();
+    std::vector<float> got(x0.size());
+    p.vk->partial_rope(*a.s, hb::RopeArgs{x, rp, T, nh, hd, rot, 1e7f, 0, {}, 8});  // binds the 4096-row table
+    p.vk->download(*a.s, x, std::as_writable_bytes(std::span(got)));
+    a.sync();
+    ASSERT_TRUE(a.s->replayable()) << "a rope over filled buffers";
+    EXPECT_TRUE(bitwise(got, cpu_rope(1), "recorded rope"));
+    {
+        Dev b(*p.vk);
+        const hb::TensorRef xb = b.put(x0);
+        const std::vector<std::int32_t> far{9000, 0, 1, 2};
+        const hb::TensorRef rb = b.import_ro(std::as_bytes(std::span(far)));
+        p.vk->partial_rope(*b.s, hb::RopeArgs{xb, rb, T, nh, hd, rot, 1e7f, 0, {}});  // grows to 16384 rows
+        b.sync();
+    }
+    EXPECT_EQ(stats().retired, 1u) << "a's kept (replayable) recording binds the outgrown 4096-row table: it must "
+                                      "stay alive after a's wait()";
+    a.s->replay();
+    a.s->wait();
+    EXPECT_TRUE(bitwise(got, cpu_rope(2), "replayed rope on the outgrown table, after another stream grew it"));
+    EXPECT_EQ(stats().retired, 1u) << "the replay keeps holding it";
+    p.vk->download(*a.s, x, std::as_writable_bytes(std::span(got)));  // a new recording, binding no table
+    a.sync();
+    EXPECT_EQ(stats().retired, 0u) << "the next recording's wait() released the kept one's tables";
+
+    // abort() releases a kept recording's tables too.
+    Dev c(*p.vk);
+    const hb::TensorRef xc = c.put(x0);
+    const std::vector<std::int32_t> mid{9500, 0, 1, 2};
+    const hb::TensorRef rc = c.import_ro(std::as_bytes(std::span(mid)));
+    c.sync();
+    p.vk->partial_rope(*c.s, hb::RopeArgs{xc, rc, T, nh, hd, rot, 1e7f, 0, {}, 16384});  // binds the 16384-row table
+    c.sync();
+    ASSERT_TRUE(c.s->replayable());
+    {
+        Dev b(*p.vk);
+        const hb::TensorRef xb = b.put(x0);
+        const std::vector<std::int32_t> far{20000, 0, 1, 2};
+        const hb::TensorRef rb = b.import_ro(std::as_bytes(std::span(far)));
+        p.vk->partial_rope(*b.s, hb::RopeArgs{xb, rb, T, nh, hd, rot, 1e7f, 0, {}});  // grows to 32768 rows
+        b.sync();
+    }
+    EXPECT_EQ(stats().retired, 1u) << "c's kept recording binds the outgrown 16384-row table";
+    c.s->abort();
+    EXPECT_EQ(stats().retired, 0u) << "abort() must release the kept recording's tables";
+}
+
 TEST(VulkanBackend, ConvAndGatedDeltaRuleBothFormsMatchCpu) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     Pair p = make_pair(ctx);

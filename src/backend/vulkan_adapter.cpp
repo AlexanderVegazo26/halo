@@ -157,6 +157,10 @@ public:
         s_.submit();
     }
     void wait() override;
+    [[nodiscard]] bool replayable() const noexcept override {
+        return replay_.valid && !replaying_ && s_.replayable() && s_.recording_id() == replay_.recording_id;
+    }
+    void replay() override;
     void abort() noexcept override {
         // A discarded (never submitted) recording's zero-fills never ran: re-mark those
         // buffers so their next use fills them again. After a submission the fills ran (or
@@ -165,8 +169,9 @@ public:
             for (const VkBuf* b : zeroed_) b->remark_zero();
         }
         s_.discard();
-        release_held();
+        release_held(held_);
         clear();
+        drop_replay();
     }
     /// Records the deferred zero-fill of an allocate()d buffer (see VkBuf::remark_zero),
     /// in stream order before the op that first touches it.
@@ -198,10 +203,17 @@ public:
         if (!bytes.empty()) keep_.back().upload(bytes);
         return keep_.back();
     }
-    /// Keeps `b` alive until the next wait()/abort(): a buffer this recording binds that its owner
-    /// may drop meanwhile (an outgrown RoPE table, VulkanBackend::rope_table).
+    /// Keeps `b` alive for as long as this recording may run: until the next wait()/abort(), or, when
+    /// the recording is replayable, until a later recording's wait(), abort() or the stream's end.
+    /// A buffer this recording binds that its owner may drop meanwhile (an outgrown RoPE table,
+    /// VulkanBackend::rope_table).
     void hold(const std::shared_ptr<const hv::Buffer>& b) {
         if (std::ranges::find(held_, b) == held_.end()) held_.push_back(b);
+    }
+    /// A write of this recording to a writable import (VkBuf::dirty_add's arguments): a replay
+    /// marks it again, so that run's wait() mirrors it to the caller's memory too.
+    void note_import_write(const VkBuf& b, std::uint64_t lo, std::uint64_t hi) {
+        if (!b.rw_host().empty()) import_writes_.push_back(ImportWrite{&b, lo, hi});
     }
     /// Records src -> a host-cached staging buffer; `dst` is filled at wait().
     void add_download(const hv::Buffer& src, std::uint64_t offset, std::span<std::byte> dst) {
@@ -211,20 +223,46 @@ public:
     }
 
 private:
-    /// Drops held_, except on a hung device: the GPU may still run this recording, and a freed buffer
+    /// Drops `held`, except on a hung device: the GPU may still run this recording, and a freed buffer
     /// goes to the context's recycle cache for reuse, so the backend keeps them until it goes away.
-    void release_held() noexcept;
+    void release_held(std::vector<std::shared_ptr<const hv::Buffer>>& held) noexcept;
     struct Pending {
         hv::Buffer staging;
         std::span<std::byte> dst;
     };
+    struct ImportWrite {
+        const VkBuf* buf;
+        std::uint64_t lo, hi;
+    };
+    /// A completed replayable recording's per-recording state (replay()): what wait() needs to run it
+    /// again (status words to check, downloads to copy) and the buffers it binds.
+    struct Recorded {
+        bool valid = false;
+        std::uint64_t recording_id = 0;  // hv::Stream::recording_id() of the recording
+        std::deque<hv::Buffer> keep;
+        std::vector<std::shared_ptr<const hv::Buffer>> held;
+        std::vector<Pending> downloads;
+        std::vector<std::string> status_ops;
+        std::vector<ImportWrite> import_writes;
+    };
+    void drop_replay() noexcept {
+        release_held(replay_.held);
+        replay_ = Recorded{};
+    }
+    [[nodiscard]] bool recording_empty() const noexcept {
+        return keep_.empty() && held_.empty() && downloads_.empty() && status_ops_.empty() && zeroed_.empty() &&
+               import_writes_.empty();
+    }
     void clear() noexcept {
         keep_.clear();
         held_.clear();
         downloads_.clear();
         status_ops_.clear();
         zeroed_.clear();
+        import_writes_.clear();
         submitted_ = false;
+        replaying_ = false;
+        window_first_id_ = s_.recording_id();
     }
 
     VulkanBackend* owner_;
@@ -236,7 +274,11 @@ private:
     std::deque<hv::Buffer> status_chunks_;  // reused across waits
     std::vector<std::string> status_ops_;
     std::vector<const VkBuf*> zeroed_;      // deferred zero-fills recorded in this recording
+    std::vector<ImportWrite> import_writes_;  // this recording's writes to writable imports (replay())
     bool submitted_ = false;                // the current recording was (at least once) submitted
+    Recorded replay_;                       // the last completed recording, while replayable (replay())
+    bool replaying_ = false;                // the current run is replay() of replay_'s recording
+    std::uint64_t window_first_id_ = 0;     // s_.recording_id() at the last wait()/abort() (clear())
 };
 
 // ---------------------------------------------------------------------------------------
@@ -288,7 +330,10 @@ public:
         // The deferred zero-fill of an allocate()d buffer, stream-ordered before this op.
         if (b->take_needs_zero()) st_->zero_fill(*b);
         // Writable imports are mirrored to the caller's memory at wait(): track what ops write.
-        if (track && access == Access::Write) b->dirty_add(o.begin, o.extent);
+        if (track && access == Access::Write) {
+            b->dirty_add(o.begin, o.extent);
+            st_->note_import_write(*b, o.begin, o.extent);
+        }
         return o;
     }
 
@@ -818,8 +863,8 @@ public:
             ra.positions = pos.view;
             // A replayable recording gets a status word: a replay may rewrite the positions past what the
             // host checked here, and the shader flags one outside the table (k_status_bad_index) instead of
-            // skipping it silently. Read at this stream's wait() only: VkStream::wait() forgets its status
-            // words, so a backend-level replay (slice 3) must check them again. Other calls had every
+            // skipping it silently. Read at this stream's wait(), and again at the wait() after each
+            // Stream::replay() of a kept recording. Other calls had every
             // position checked above and skip it (status words share chunk buffers: each costs barriers).
             if (a.replay_positions > 0) ra.status = st.status_word("PARTIAL_ROPE");
         } else {
@@ -1057,6 +1102,10 @@ public:
 
     void register_import(VkBuf* b) { imports_.push_back(b); }
     void unregister_import(const VkBuf* b) noexcept { std::erase(imports_, b); }
+    /// VkStream::replay(): marks [lo, hi) of `b` for write-back again, if `b` is still a live import.
+    void dirty_again(const VkBuf* b, std::uint64_t lo, std::uint64_t hi) const {
+        if (std::ranges::find(imports_, b) != imports_.end()) b->dirty_add(lo, hi);
+    }
     /// After a successful wait: the device-written (dirty) ranges of every live writable
     /// import -> the caller's memory. Ranges are tracked per write operand resolution, so a
     /// wait with no intervening import writes mirrors nothing.
@@ -1088,7 +1137,8 @@ private:
     /// grown to a power of two of at least kRopeTableMinRows rows. Growing computes only the new rows
     /// and keeps the old ones (a row depends only on its own position: the same bits). An outgrown
     /// table's buffer is retired: freed as soon as no stream's recording binds it (VkStream::hold;
-    /// a recording lives until its stream's wait() or abort()).
+    /// a recording lives until its stream's wait() or abort(), or while it is kept for
+    /// Stream::replay(), until the stream's next recording's wait(), abort() or the stream's end).
     const RopeTable& rope_table(std::uint32_t rot_dims, float theta, std::uint32_t need) {
         const std::uint32_t bits = std::bit_cast<std::uint32_t>(theta);
         auto it = std::ranges::find_if(rope_tables_, [&](const RopeTable& t) { return t.rot_dims == rot_dims && t.theta_bits == bits; });
@@ -1214,16 +1264,41 @@ VkBuf::~VkBuf() {
 
 const Backend* VkBuf::backend() const noexcept { return owner_; }
 
-void VkStream::release_held() noexcept {
-    if (ctx_->hung() && !held_.empty()) {
+void VkStream::release_held(std::vector<std::shared_ptr<const hv::Buffer>>& held) noexcept {
+    if (ctx_->hung() && !held.empty()) {
         try {
-            owner_->keep_for_hung_device(held_);
+            owner_->keep_for_hung_device(held);
         } catch (...) {
             // Out of memory: leak them rather than recycle memory the device may still read.
-            for (auto& b : held_) static_cast<void>(new (std::nothrow) std::shared_ptr<const hv::Buffer>(std::move(b)));
+            for (auto& b : held) static_cast<void>(new (std::nothrow) std::shared_ptr<const hv::Buffer>(std::move(b)));
         }
     }
-    held_.clear();
+    held.clear();
+}
+
+void VkStream::replay() {
+    HALO_CHECK(!replaying_, ErrorCode::Kernel, "Stream::replay: a replay is in flight; wait() for it first");
+    HALO_CHECK(recording_empty(), ErrorCode::Kernel,
+               "Stream::replay: something was recorded since the last wait(); wait() for it first");
+    HALO_CHECK(replayable(), ErrorCode::Kernel,
+               "Stream::replay: the last recording cannot be replayed (none completed through wait() since the "
+               "last abort() or data error, a new one began, it zero-filled a fresh buffer, or it split / holds "
+               "timestamps)");
+    s_.replay();
+    // wait() checks and downloads it again, then keeps it for the next replay.
+    keep_ = std::move(replay_.keep);
+    held_ = std::move(replay_.held);
+    downloads_ = std::move(replay_.downloads);
+    status_ops_ = std::move(replay_.status_ops);
+    import_writes_ = std::move(replay_.import_writes);
+    // Its writes to writable imports are mirrored back at wait() again (imports the caller has
+    // released since are skipped: owner_ no longer tracks them).
+    for (const ImportWrite& w : import_writes_) owner_->dirty_again(w.buf, w.lo, w.hi);
+    replay_ = Recorded{};
+    replay_.valid = true;
+    replay_.recording_id = s_.recording_id();
+    replaying_ = true;
+    submitted_ = true;
 }
 
 void VkStream::wait() {
@@ -1243,6 +1318,29 @@ void VkStream::wait() {
         errors += std::format("{} (op #{}): status 0x{:x}{}{}{}", status_ops_[i], i, w,
                               (w & kStatusPositiveG) != 0 ? " positive-g" : "", (w & kStatusNaN) != 0 ? " NaN" : "",
                               (w & (kStatusBadBlock | kStatusBadIndex)) != 0 ? " out-of-range id" : "");
+    }
+    // Keep a completed replayable recording for replay(). Not one that zero-filled a fresh buffer
+    // (a replay would zero it again) or flagged a data error. A second wait() with nothing recorded
+    // in between keeps the one already kept.
+    const std::uint64_t id = s_.recording_id();
+    const bool fresh = !replay_.valid || replay_.recording_id != id || replaying_;
+    // Since the last wait() exactly one recording began (or this run is a replay of it): a submit()
+    // followed by more ops begins a second one, and hv::Stream::replay() would rerun only that part.
+    // After replay(), the kept id: ops recorded after replay() and before wait() began a new one.
+    const bool whole = replaying_ ? id == replay_.recording_id : id == window_first_id_ + 1;
+    if (!errors.empty() || !zeroed_.empty() || !s_.replayable() || (fresh && !whole) ||
+        (!fresh && !recording_empty())) {
+        // (The last case: buffers staged or held since the kept recording, with nothing recorded.)
+        drop_replay();
+    } else if (fresh) {
+        drop_replay();
+        replay_ = Recorded{.valid = true,
+                           .recording_id = id,
+                           .keep = std::move(keep_),
+                           .held = std::move(held_),
+                           .downloads = std::move(downloads_),
+                           .status_ops = std::move(status_ops_),
+                           .import_writes = std::move(import_writes_)};
     }
     clear();
     if (!errors.empty()) {

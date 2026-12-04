@@ -186,6 +186,10 @@ public:
     /// timestamps (timestamp(), HALO_VK_OP_TIMINGS) and HALO_VK_SYNC_EVERY is off; a new recording,
     /// discard() or a hung device (this stream's or another's on the context) clears it.
     [[nodiscard]] bool replayable() const noexcept;
+    /// Counts the recordings begun on this stream (recording anything after a submit(), wait() or
+    /// discard() begins a new one), so a caller can tell whether replay() would still resubmit the
+    /// recording it saw complete.
+    [[nodiscard]] std::uint64_t recording_id() const noexcept { return recording_id_; }
 
     /// Nanoseconds between two timestamp ids of the last completed recording
     /// (ticks * timestampPeriod), or nullopt if unavailable.
@@ -241,6 +245,7 @@ private:
     // submitted recording can be resubmitted as is (see replayable()).
     bool recording_split_ = false;
     bool replayable_ = false;
+    std::uint64_t recording_id_ = 0;  // recording_id()
     // Fence waits split_submit() did inside the current recording; wait() writes their
     // "# wait" lines to the HALO_VK_OP_TIMINGS profile after the recording's kernel lines.
     std::uint32_t split_waits_ = 0;
