@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string_view>
@@ -522,6 +523,91 @@ TEST(CliTokenize, MatchesTheHfTokenizer) {
     EXPECT_EQ(r.out, std::to_string(hf->tokenizer().encode("hi", false).at(0)) + "\t\"hi\"\n");
     r = cli_run({"tokenize", tiny_model().string(), "--text", "a", "--file", "b"});
     EXPECT_EQ(r.rc, 2);
+}
+
+/// The expected `--rank` order for the given texts, each encoded on its own: count desc, ties to the lower id.
+std::vector<std::int32_t> expected_rank(const tokenizer::Tokenizer& tok, const std::vector<std::string>& texts,
+                                        std::map<std::int32_t, std::uint64_t>* counts_out = nullptr) {
+    std::map<std::int32_t, std::uint64_t> counts;
+    for (const auto& t : texts)
+        for (const auto id : tok.encode(t, false)) ++counts[id];
+    std::vector<std::int32_t> ids;
+    ids.reserve(counts.size());
+    for (const auto& [id, n] : counts) ids.push_back(id);
+    std::sort(ids.begin(), ids.end(), [&](std::int32_t x, std::int32_t y) {
+        return counts[x] != counts[y] ? counts[x] > counts[y] : x < y;
+    });
+    if (counts_out) *counts_out = std::move(counts);
+    return ids;
+}
+
+std::vector<std::int32_t> parse_ids(const std::string& s) {
+    std::istringstream in(s);
+    std::vector<std::int32_t> ids;
+    for (std::int32_t id = 0; in >> id;) ids.push_back(id);
+    return ids;
+}
+
+TEST(CliTokenize, RankListsDistinctIdsMostFrequentFirstForAGatheredDraftHead) {
+    REQUIRE_FILE(tiny_model());
+    std::string why;
+    auto hf = FakeEngine::real(why);
+    if (!hf) GTEST_SKIP() << why;
+    const auto& tok = hf->tokenizer();
+    // " the" four times, " cat" twice, " sat" / " on" / " mat" once: ties must come out in id order.
+    const std::string a = " the cat sat on the mat, the cat. the end";
+    // b starts mid-word: glued to a (" end" + "ing") it would encode as other tokens than on its own.
+    const std::string b = "ing Grüße, the world";
+    std::map<std::int32_t, std::uint64_t> counts;
+    const auto want = expected_rank(tok, {a}, &counts);
+    ASSERT_GE(want.size(), 5U) << "fixture text should hold several distinct tokens";
+    ASSERT_GT(counts[want[0]], counts[want.back()]) << "fixture text should repeat some tokens";
+
+    auto r = cli_run({"tokenize", tiny_model().string(), "--text", a, "--rank"});
+    ASSERT_EQ(r.rc, 0) << r.err;
+    EXPECT_EQ(parse_ids(r.out), want) << "--rank of '" << a << "', output: " << r.out;
+
+    r = cli_run({"tokenize", tiny_model().string(), "--rank", "--top", "3"}, CliOptions().with_stdin(a));
+    ASSERT_EQ(r.rc, 0) << r.err;
+    EXPECT_EQ(parse_ids(r.out), std::vector<std::int32_t>(want.begin(), want.begin() + 3)) << "--top 3, output: " << r.out;
+
+    // A corpus of several files: each file is encoded on its own and the counts add up.
+    const fs::path fa = temp_file("rank_a.txt", a), fb = temp_file("rank_b.txt", b);
+    r = cli_run({"tokenize", tiny_model().string(), "--rank", "--json", "--file", fa.string(), "-f", fb.string()});
+    ASSERT_EQ(r.rc, 0) << r.err;
+    std::map<std::int32_t, std::uint64_t> both;
+    const auto want_both = expected_rank(tok, {a, b}, &both);
+    const json j = json::parse(r.out);
+    std::vector<std::int32_t> got_ids;
+    std::uint64_t total = 0;
+    for (const auto& e : j.at("ranked")) {
+        const auto id = e.at("id").get<std::int32_t>();
+        got_ids.push_back(id);
+        EXPECT_EQ(e.at("count").get<std::uint64_t>(), both[id]) << "count of id " << id;
+    }
+    for (const auto& [id, n] : both) total += n;
+    EXPECT_EQ(got_ids, want_both) << r.out;
+    EXPECT_EQ(j.at("distinct").get<std::size_t>(), both.size()) << r.out;
+    EXPECT_EQ(j.at("count").get<std::uint64_t>(), total) << r.out;
+
+    r = cli_run({"tokenize", tiny_model().string(), "--text", a, "--rank", "--top", "1", "--pieces"});
+    ASSERT_EQ(r.rc, 0) << r.err;
+    EXPECT_EQ(r.out, std::to_string(want[0]) + "\t" + std::to_string(counts[want[0]]) + "\t" +
+                         json(tok.token_to_piece(want[0])).dump() + "\n");
+
+    for (const auto& bad : std::vector<std::vector<std::string>>{
+             {"--text", a, "--top", "3"},                       // --top without --rank
+             {"--file", fa.string(), "--file", fb.string()},    // several files without --rank
+             {"--text", a, "--rank", "--top", "0"},             // empty list
+             {"--rank", "--file", fa.string(), "--file", fa.string()},  // a repeated file would count twice
+         }) {
+        std::vector<std::string> args{"tokenize", tiny_model().string()};
+        args.insert(args.end(), bad.begin(), bad.end());
+        r = cli_run(args);
+        EXPECT_EQ(r.rc, 2) << "usage error expected for " << json(bad).dump() << ", err: " << r.err;
+    }
+    fs::remove(fa);
+    fs::remove(fb);
 }
 
 TEST(CliTemplate, RendersAndProtectsSpecialTokens) {

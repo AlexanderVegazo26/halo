@@ -2,9 +2,11 @@
 
 #include "commands.h"
 
+#include <algorithm>
 #include <chrono>
 #include <format>
 #include <limits>
+#include <map>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -281,22 +283,76 @@ int cmd_devices(const std::vector<std::string>& args, Context& ctx) {
 
 // ---- tokenize / template -------------------------------------------------------------------
 
+namespace {
+
+/// `halo tokenize --rank`: the distinct ids, most frequent first, ties to the lower id. The order a
+/// HALO_MTP_DRAFT_IDS list wants (next.md step 2: the gathered draft head takes its rows from the top).
+std::vector<std::pair<std::int32_t, std::uint64_t>> rank_ids(const std::map<std::int32_t, std::uint64_t>& counts) {
+    std::vector<std::pair<std::int32_t, std::uint64_t>> ranked(counts.begin(), counts.end());
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+    return ranked;
+}
+
+}  // namespace
+
 int cmd_tokenize(const std::vector<std::string>& args, Context& ctx) {
     static const std::vector<OptionSpec> opts = {
         {"text", true, 't', false, false, "text to tokenize (default: read --file or stdin)"},
-        {"file", true, 'f', false, false, "read the text from a file ('-' = stdin)"},
+        {"file", true, 'f', true, false, "read the text from a file ('-' = stdin); repeatable with --rank"},
         {"parse-special", false, 0, false, false, "turn special-token text into control tokens"},
         {"pieces", false, 0, false, false, "print id and piece per token"},
+        {"rank", false, 0, false, false, "print the distinct ids, most frequent first (a HALO_MTP_DRAFT_IDS list)"},
+        {"top", true, 0, false, false, "with --rank: keep only the N most frequent ids"},
         {"json", false, 0, false, false, "machine-readable output"},
     };
-    const std::string usage = "usage: halo tokenize <model.gguf> [--text T | --file F]\n" + options_help(opts);
+    const std::string usage =
+        "usage: halo tokenize <model.gguf> [--text T | --file F...] [--rank [--top N]]\n" + options_help(opts);
     const ParsedArgs a = parse_args(args, opts, usage);
     const std::string path = model_arg(a, usage);
     if (a.has("text") && a.has("file")) throw UsageError("give --text or --file, not both");
-    const std::string text = a.value("text") ? *a.value("text") : read_input(a.value("file").value_or("-"), ctx, "text");
+    const bool rank = a.flag("rank");
+    if (a.has("top") && !rank) throw UsageError("--top needs --rank");
+    const auto top = a.u64("top", 1, std::numeric_limits<std::int32_t>::max());
+    std::vector<std::string> files = a.values("file");
+    if (files.size() > 1 && !rank) throw UsageError("several --file need --rank");
+    for (std::size_t i = 0; i < files.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            if (files[i] == files[j])  // a repeated file counts twice; a second '-' reads an empty stdin
+                throw UsageError("--file '" + files[i] + "' is given more than once");
     const ModelText mt = load_model_text(path);
-    const auto ids = mt.tokenizer->encode(text, a.flag("parse-special"));
     std::ostream& out = *ctx.out;
+    if (rank) {
+        // Each input is encoded on its own, so no token spans two files of a corpus.
+        if (files.empty() && !a.value("text")) files.push_back("-");
+        std::map<std::int32_t, std::uint64_t> counts;
+        std::uint64_t total = 0;
+        const auto add = [&](const std::string& text) {
+            for (const auto id : mt.tokenizer->encode(text, a.flag("parse-special"))) ++counts[id];
+        };
+        if (const auto t = a.value("text")) add(*t);
+        for (const auto& f : files) add(read_input(f, ctx, "text"));
+        for (const auto& [id, n] : counts) total += n;
+        auto ranked = rank_ids(counts);
+        if (top && ranked.size() > *top) ranked.resize(*top);
+        if (a.flag("json")) {
+            json arr = json::array();
+            for (const auto& [id, n] : ranked) {
+                json e{{"id", id}, {"count", n}};
+                if (a.flag("pieces")) e["piece"] = mt.tokenizer->token_to_piece(id);
+                arr.push_back(std::move(e));
+            }
+            out << json{{"ranked", arr}, {"distinct", counts.size()}, {"count", total}}.dump() << "\n";
+        } else if (a.flag("pieces")) {
+            for (const auto& [id, n] : ranked)
+                out << id << "\t" << n << "\t" << json(mt.tokenizer->token_to_piece(id)).dump() << "\n";
+        } else {
+            for (std::size_t i = 0; i < ranked.size(); ++i) out << (i ? " " : "") << ranked[i].first;
+            out << "\n";
+        }
+        return kExitOk;
+    }
+    const std::string text = a.value("text") ? *a.value("text") : read_input(files.empty() ? "-" : files[0], ctx, "text");
+    const auto ids = mt.tokenizer->encode(text, a.flag("parse-special"));
     if (a.flag("json")) {
         json arr = json::array();
         for (const auto id : ids) {

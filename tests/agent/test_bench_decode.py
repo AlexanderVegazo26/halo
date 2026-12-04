@@ -359,6 +359,44 @@ class BenchDecode(unittest.TestCase):
         self.assertIn("HALO_SUBGROUP_REDUCE=1 HALO_MTP_DRAFT_VOCAB=32768 ", r["command"])
         self.assertIn("| subgroup-reduce+draft-vocab-32k+mtp-draft-3 | 1+2+5 | 11.00 | +10.0% |", self.summary)
 
+    def test_draft_ids_variant_runs_the_gathered_head_over_the_given_list(self):
+        ids = self.root / "ids.txt"
+        ids.write_text("13 11 3\n")
+        self.spec["tps_by_env"] = {"HALO_MTP_DRAFT_IDS": 12.0}
+        rc = self.run_bench("--variants", "draft-vocab-32k,draft-ids,draft-ids+subgroup-reduce",
+                            "--draft-ids", str(ids))
+        self.assertEqual(rc, 0, f"stderr: {self.stderr}\n{self.summary}")
+        base, vocab, gathered, combo = self.calls()
+        self.assertEqual(gathered["halo_env"], {"HALO_MTP_DRAFT_IDS": str(ids.resolve())},
+                         "draft-ids must pass the list's absolute path in HALO_MTP_DRAFT_IDS and nothing else")
+        self.assertEqual(combo["halo_env"], {"HALO_MTP_DRAFT_IDS": str(ids.resolve()), "HALO_SUBGROUP_REDUCE": "1"})
+        r = self.results["draft-ids"]
+        self.assertEqual((r["step"], r["tps_median"], r["bitwise"]), ("2", 12.0, True),
+                         f"the draft head only proposes; the trunk verifies, so output must stay bitwise: {r}")
+        self.assertIn("| draft-ids | 2 | 12.00 | +20.0% |", self.summary)
+
+    def test_draft_ids_cannot_be_stacked_on_the_prefix_it_replaces(self):
+        with self.assertRaises(SystemExit) as cm:
+            bd.select("draft-vocab-32k+draft-ids", "/lists/ids.txt")
+        self.assertIn("replaces the draft-vocab prefix", str(cm.exception))
+
+    def test_all_includes_draft_ids_only_with_a_list(self):
+        self.assertNotIn("draft-ids", [v.name for v in bd.select("all")])
+        names = [v.name for v in bd.select("all", "/lists/ids.txt")]
+        self.assertEqual(names, [v.name for v in bd.VARIANTS] + ["draft-ids"])
+
+    def test_draft_ids_without_a_list_is_a_usage_error(self):
+        for names in ("draft-ids", "repack,draft-ids+subgroup-reduce"):
+            with self.subTest(names=names), self.assertRaises(SystemExit) as cm:
+                bd.select(names)
+            self.assertIn("needs --draft-ids FILE", str(cm.exception), f"select({names!r}) must say what is missing")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            bd.main(["--halo", str(self.halo), "--model", "m.gguf", "--draft-ids", str(self.root / "missing.txt")])
+        self.assertEqual(cm.exception.code, 2, err.getvalue())
+        self.assertIn("no such file", err.getvalue())
+        self.assertEqual(self.calls(), [], "nothing may run when the list is missing")
+
     def test_combination_with_a_lossy_part_is_lossy(self):
         self.spec["output_by_env"] = {"HALO_KV_FP16": "390"}
         rc = self.run_bench("--variants", "subgroup-reduce+kv-fp16")

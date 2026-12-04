@@ -173,12 +173,23 @@ slack (8 blocks), so it is refused; fp16/q8 KV fits. The suggested agent profile
   `unknown` for each check. It exits **1 if any check fails**.
 - **`--json`** prints `{"hardware": …, "checklist": […], "overall": …}`.
 
-### `halo tokenize <model.gguf> [--text T | --file F] [--parse-special] [--pieces] [--json]`
+### `halo tokenize <model.gguf> [--text T | --file F...] [--parse-special] [--pieces] [--rank [--top N]] [--json]`
 
 - **Input.** With neither `--text` nor `--file`, the text is read from stdin. `--file -`
-  also means stdin.
+  also means stdin. `--file` may be given several times with `--rank` only.
 - **Output.** Space-separated ids by default. `--pieces` prints one `id<TAB>"piece"` line
   per token. `--json` prints `{"tokens": […], "count": n}`.
+- **Frequency list (`--rank`).** Prints the distinct ids instead, most frequent first (ties
+  to the lower id), space-separated; `--top N` keeps the first N. Each `--file` is encoded on
+  its own, so no token spans two files of a corpus. `--pieces` prints `id<TAB>count<TAB>"piece"`
+  lines, `--json` `{"ranked": [{"id", "count"[, "piece"]}…], "distinct": n, "count": total}`
+  (`distinct` and `count` cover every token read, before `--top` cuts `ranked`). A file given
+  twice is refused (it would count twice). Each file is read and encoded whole, so peak memory is
+  about its size plus 4 bytes per token: split a very large corpus into several files. The plain
+  output is the `HALO_MTP_DRAFT_IDS` list the gathered MTP draft head reads (next.md step 2):
+  `halo tokenize model.gguf --file corpus1.txt --file corpus2.txt --rank --top 32768 > draft-ids.txt`.
+  For a chat-formatted corpus add `--parse-special`, so control tokens such as `<|im_end|>` are
+  counted and the draft head can propose them; without it they never make the list.
 - **Special tokens.** By default special-token text stays text. `--parse-special` turns it
   into control tokens.
 

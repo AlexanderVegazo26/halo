@@ -10,8 +10,12 @@ measures several flags together (env and args merged; bitwise only if every part
     scripts/bench_decode.py --halo build-dev/tools/halo/halo --model Qwen3.8-27B-UD-Q4_K_XL.gguf \
         [--variants all|NAME,NAME+NAME] [--workload story|long-context|code-edit | --prompt TEXT] [-n 128] \
         [--ctx N (default: the workload's)] [--repeat 1] [--busy-max 5] [--busy-settle 10] \
-        [--wait-idle 0] [--overlap-retries 0] \
+        [--wait-idle 0] [--overlap-retries 0] [--draft-ids FILE] \
         [--report-dir .test-report/bench-decode]
+
+`--draft-ids FILE` adds the `draft-ids` variant: the gathered MTP draft head over that token id
+list (HALO_MTP_DRAFT_IDS, next.md step 2), e.g. from
+`halo tokenize <model> --file <corpus> --rank --top 32768 > FILE`; compare it with draft-vocab-32k.
 
 Numbers taken while another process keeps the GPU busy are not benchmarks (2026-11-14: a
 24-token prompt + 4 tokens took 62 s beside a busy model server). So before every run the
@@ -206,6 +210,9 @@ VARIANTS = (
     Variant("ngram", "11", {"HALO_NGRAM_DRAFT": "1"}),
 )
 
+# Needs a file (--draft-ids), so it is not in VARIANTS: `all` includes it only when the file is given.
+DRAFT_IDS = "draft-ids"
+
 _TPS = re.compile(r"\[halo\] prompt (\d+) tokens, generated (\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s decode\), finish (\w+)")
 _DRAFTS = re.compile(r"\[halo\] drafts (\d+) accepted of (\d+) proposed(?: \(([\d.]+)%\))?(.*)$")
 
@@ -387,11 +394,24 @@ def combine(name: str, parts: list[Variant]) -> Variant:
     return Variant(name, "+".join(p.step for p in parts), env, tuple(args), all(p.bitwise for p in parts))
 
 
-def select(names: str) -> list[Variant]:
+def draft_ids_variant(path: str) -> Variant:
+    """next.md step 2's gathered draft head over a frequency list (`halo tokenize --rank --top N`)."""
+    return Variant(DRAFT_IDS, "2", {"HALO_MTP_DRAFT_IDS": str(Path(path).resolve())})
+
+
+def select(names: str, draft_ids: str | None = None) -> list[Variant]:
+    known = list(VARIANTS) + ([draft_ids_variant(draft_ids)] if draft_ids else [])
     if names == "all":
-        return list(VARIANTS)
-    by_name = {v.name: v for v in VARIANTS}
+        return known
+    by_name = {v.name: v for v in known}
     wanted = [n.strip() for n in names.split(",") if n.strip()]
+    if not draft_ids and any(p == DRAFT_IDS for n in wanted for p in n.split("+")):
+        raise SystemExit(f"bench_decode: variant {DRAFT_IDS} needs --draft-ids FILE (a token id list, most frequent "
+                         "first: halo tokenize <model> --file <corpus> --rank --top 32768)")
+    for n in wanted:
+        if {DRAFT_IDS, "draft-vocab-32k"} <= set(n.split("+")):
+            raise SystemExit(f"bench_decode: variant {n}: the draft-ids list replaces the draft-vocab prefix, "
+                             "so the combination would measure draft-ids alone")
     unknown = [p for n in wanted for p in n.split("+") if p not in by_name]
     if unknown:
         raise SystemExit(f"bench_decode: unknown variant(s) {', '.join(unknown)}; known: {', '.join(by_name)}")
@@ -467,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--overlap-retries", type=int, default=0,
                     help="times a run another process overlapped is run again (after --wait-idle) "
                          "before it is discarded")
+    ap.add_argument("--draft-ids", metavar="FILE",
+                    help="token id list for the draft-ids variant (HALO_MTP_DRAFT_IDS, next.md step 2), most "
+                         "frequent first: `halo tokenize <model> --file <corpus> --rank --top 32768 > FILE`")
     ap.add_argument("--timeout", type=int, default=900, help="seconds per run")
     ap.add_argument("--report-dir", default=".test-report/bench-decode")
     a = ap.parse_args(argv)
@@ -481,7 +504,9 @@ def main(argv: list[str] | None = None) -> int:
         a.prompt = w.prompt
     if a.ctx is None:
         a.ctx = w.ctx
-    variants = select(a.variants)
+    if a.draft_ids is not None and not Path(a.draft_ids).is_file():
+        ap.error(f"--draft-ids: no such file: {a.draft_ids}")
+    variants = select(a.variants, a.draft_ids)
     a.prompt_file = None
     if len(a.prompt) > PROMPT_INLINE_MAX and not a.prompt.endswith("\n"):
         Path(a.report_dir).mkdir(parents=True, exist_ok=True)

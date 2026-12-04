@@ -48,8 +48,13 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     GPU-verified on RADV: VulkanBackend.LmHeadIdMapWritesTheMappedTokenIdsLikeCpu (CPU and Vulkan, with and without
     scatter), VulkanSpec.GatheredDraftIds* (draft = the listed id with the largest full-head logit, same value bit for
     bit; greedy tokens and state equal plain decoding for k = 1..3, chained drafts equal the per-depth path; hand
-    mutants: shader ignoring the map, host not mapping rows, both fail). No frequency list ships yet: building one
-    (e.g. the 32k most frequent ids of a tokenized corpus) is the remaining piece, with acceptance rate and tok/s.
+    mutants: shader ignoring the map, host not mapping rows, both fail).
+  - **List builder done 2026-12-04 (code, not measured):** `halo tokenize <model> --file <corpus>... --rank --top 32768`
+    writes the list (distinct ids, most frequent first, ties to the lower id, each file encoded on its own;
+    CliTokenize.RankListsDistinctIdsMostFrequentFirstForAGatheredDraftHead, hand mutants for tie order, file
+    concatenation and `--top` fail it), and `scripts/bench_decode.py --draft-ids FILE` adds the `draft-ids` variant
+    (bitwise; `all` includes it only with the file). No list ships: the corpus choice (text like the real workload:
+    chat, code, the user's agent transcripts) is the user's, and acceptance rate and tok/s are measured with it.
 - **Cost:** 5.1 ms → ~0.7 ms per draft.
 - **Where:** `src/models/qwen35.cpp` (`head`, `mtp_forward`, MTP load), plus an argmax index remap.
 
@@ -243,7 +248,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
 - Step 10, fused norm without the staged row (2026-11-17, after the sweep's -7.1%): `--variants fuse-norm`.
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
-- Step 2, gathered draft head (2026-12-04): first build a frequency list (top 32k ids of a tokenized corpus), then
-  `HALO_MTP_DRAFT_IDS=<list>` against `draft-vocab-32k`: acceptance rate and tok/s (no bench variant yet: it needs the file).
+- Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
+  > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg, repack and their
   combination; `--workload long-context --variants kv-fp16,kv-q8,ngram`; `--workload code-edit --variants ngram,draft-vocab-32k+ngram`.
