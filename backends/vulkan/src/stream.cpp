@@ -114,6 +114,10 @@ void Stream::ensure_recording() {
     begin_command_buffer(cmd_, desc_pools_);
     current_pool_ = 0;
     if (queries_ != VK_NULL_HANDLE) vkCmdResetQueryPool(cmd_, queries_, 0, max_timestamps_);
+    // Order this recording after the device writes of earlier submissions (a fence wait and the
+    // HOST_READ barrier at the end of submit() don't cover a device -> device dependency). Inside
+    // the command buffer, so every replay() of it is ordered after the run before it too.
+    barrier();
     used_timestamps_ = 0;
     part_first_timestamp_ = 0;
     harvested_timestamps_ = 0;
@@ -122,6 +126,8 @@ void Stream::ensure_recording() {
     split_waits_ = 0;
     dispatches_ = 0;
     n_touched_ = 0;
+    recording_split_ = false;
+    replayable_ = false;  // begin_command_buffer reset cmd_: the last recording is gone
     state_ = State::Recording;
 }
 
@@ -154,7 +160,8 @@ void Stream::begin_command_buffer(VkCommandBuffer cmd, std::span<const VkDescrip
     }
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    // No ONE_TIME_SUBMIT: replay() may submit the same recording again.
+    bi.flags = 0;
     detail::vk_check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
 }
 
@@ -172,6 +179,7 @@ void Stream::split_submit() {
     }
     // Before submit(): if this throws, the recording is untouched and still Recording.
     if (other_cmd_ == VK_NULL_HANDLE) allocate_split_buffer();
+    recording_split_ = true;  // cmd_ will only hold the recording's last part: not replayable
     submit();
     if (other_pending_) {
         // The other command buffer still runs the part of this recording before the previous
@@ -414,6 +422,7 @@ void Stream::discard() noexcept {
             HALO_ERROR("vulkan", "Stream::discard: fence wait failed: {}; marking the device hung", detail::result_string(r));
             ctx_->mark_hung();
             state_ = State::Hung;  // the command buffer is still pending: never reset or reuse it
+            replayable_ = false;
             return;
         }
     }
@@ -421,6 +430,7 @@ void Stream::discard() noexcept {
     // descriptor pools) before the next recording begins.
     other_pending_ = false;
     split_waits_ = 0;
+    replayable_ = false;
     state_ = State::Idle;
 }
 
@@ -476,6 +486,28 @@ void Stream::submit() {
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     detail::vk_check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
+    detail::vk_check(vkResetFences(ctx_->device(), 1, &fence_), "vkResetFences");
+    ctx_->submit(cmd_, fence_);
+    state_ = State::Submitted;
+    // One whole recording in cmd_, with nothing per-run in it (timestamps would be read back as
+    // this run's; HALO_VK_SYNC_EVERY submits mid-recording, like a split).
+    replayable_ = !recording_split_ && used_timestamps_ == 0 && !op_timings_ && sync_every_ == 0;
+}
+
+bool Stream::replayable() const noexcept { return replayable_ && state_ != State::Hung && !ctx_->hung(); }
+
+void Stream::replay() {
+    HALO_CHECK(state_ != State::Hung && !ctx_->hung(), ErrorCode::Backend,
+               "the Vulkan device is hung (a submission did not complete); restart the process");
+    HALO_CHECK(state_ != State::Recording, ErrorCode::Kernel,
+               "Stream::replay: a recording is in progress; submit() it first");
+    // Before the wait: submit() settled replayable_, so a refusal never blocks on the GPU first.
+    HALO_CHECK(replayable_, ErrorCode::Kernel,
+               "Stream::replay: the last recording cannot be replayed (none was submitted since the last "
+               "discard, it split past {} dispatches, or it holds timestamps / HALO_VK_OP_TIMINGS / "
+               "HALO_VK_SYNC_EVERY)",
+               kMaxDispatchesPerSubmit);
+    if (state_ == State::Submitted) wait();
     detail::vk_check(vkResetFences(ctx_->device(), 1, &fence_), "vkResetFences");
     ctx_->submit(cmd_, fence_);
     state_ = State::Submitted;

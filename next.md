@@ -102,6 +102,21 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   - Use `VK_KHR_push_descriptor`, or cache descriptor sets per (kernel, bindings) because decode shapes don't change. **Push descriptors implemented (opt-in, 2026-11-16):** `HALO_VK_PUSH_DESCRIPTORS=1` / `ContextOptions::push_descriptors` enables `VK_KHR_push_descriptor` (needs `maxPushDescriptors` >= 16), kernels get push-descriptor set layouts and `Stream::dispatch` records `vkCmdPushDescriptorSetKHR`, so no descriptor set is allocated or written per dispatch and no pool exists. First idle-GPU sweep (2026-11-17, below): 15.84 vs 15.91 tok/s baseline (-0.4%, within one-run noise).
   - Swap the `std::unordered_map touched_` and the per-dispatch `std::vector` allocations in `Stream::dispatch` for small fixed arrays. **Done:** `touched_` is a `std::array` of `kMaxTouched` entries and `dispatch` uses fixed-size scratch bounded by `Context::kMaxBindings` (default, not a flag).
   - Longer term: record the fixed-shape decode command buffer once and replay it, with positions and lengths read from a device buffer.
+    **Slice 1 done 2026-12-04, the stream primitive:** `Stream::replay()` submits the last recording again, unchanged
+    (same dispatches, push constants, bindings and barriers over the buffers' current contents: one fence, no
+    per-dispatch CPU cost, no descriptor pool), and `Stream::replayable()` says when it can: the recording fit in one
+    command buffer (no 512-dispatch split), holds no timestamps, and neither `HALO_VK_OP_TIMINGS` nor
+    `HALO_VK_SYNC_EVERY` is on; a new recording or `discard()` clears it, and every other case throws instead of running
+    a partial command buffer. Command buffers are now begun without `ONE_TIME_SUBMIT` (a usage hint; nothing else
+    changes). A replay over rewritten host-visible inputs is bit for bit a fresh recording over them, and two replays in
+    a row equal one recording twice as long (VkStream.ReplayRerunsTheRecordingOverTheBuffersCurrentContents,
+    VkStream.ReplayRefusesWhatItCannotResubmitWhole; hand mutants of each refusal and of the resubmit fail them).
+    **Next slices:** (2) the per-step values a decode forward bakes into its recording come from a device buffer
+    instead: RoPE's host cos/sin table (`rope_cos_sin_table`, uploaded per step: write it into a fixed buffer, or compute
+    it on the device from the positions), the KV write `start`, the attention length, the GDN/conv ring `live` index
+    (push constants today); (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
+    capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
@@ -261,6 +276,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   `--variants gdn-ref` (`HALO_GDN_REG=0`, the old default) for the difference, `--repeat 3`.
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
+- Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers
+  lost `ONE_TIME_SUBMIT`, so the default path's baseline is the check that this hint cost nothing.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

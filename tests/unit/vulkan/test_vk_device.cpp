@@ -24,6 +24,7 @@
 #include "vk_test_util.h"
 
 namespace hv = halo::vulkan;
+using hv::test::bitwise;
 using hv::test::download;
 using hv::test::op_timings_profile;
 using hv::test::Profile;
@@ -587,4 +588,147 @@ TEST(VkKernel, PipelineCacheRoundTripsIntoANewContext) {
     junk.pipeline_cache_data.assign(64, std::byte{0x5A});
     auto ctx3 = hv::Context::create(junk);
     EXPECT_NE(ctx3->pipeline_cache(), VK_NULL_HANDLE);
+}
+
+// next.md step 4 ("record the fixed-shape decode command buffer once and replay it"): Stream::replay()
+// resubmits the last recording as is. Its dispatches read the buffers' current contents, so rewriting
+// the input in place and replaying is bit for bit a fresh recording over the new input, with no new
+// dispatch recorded and no descriptor pool created; two replays in a row continue the chain where the
+// first left it, like one recording twice as long.
+namespace {
+
+constexpr std::uint32_t kReplayRows = 4, kReplayCols = 256;
+constexpr std::uint64_t kReplayRegion = 4096;  // bytes per ping-pong half, aligned for any offset rule
+
+std::vector<float> replay_input(std::uint32_t seed) {
+    std::vector<float> x(2 * kReplayRows * kReplayCols);
+    for (std::size_t i = 0; i < x.size(); ++i)
+        x[i] = static_cast<float>(((i + seed * 7919u) * 2654435761u) % 1000u) / 250.0f - 2.0f;
+    return x;
+}
+
+/// Records n dependent rms_norm dispatches ping-ponging between the two halves of xb (n even: the
+/// result lands back in the first half, where the next run starts).
+void record_replay_chain(hv::Ops& ops, hv::Stream& s, const hv::Buffer& xb, const hv::Buffer& wb, int n) {
+    for (int i = 0; i < n; ++i) {
+        const std::uint64_t src = (i % 2) * kReplayRegion, dst = kReplayRegion - src;
+        ops.rms_norm(s, hv::BufferView(xb, src, kReplayRegion), wb, hv::BufferView(xb, dst, kReplayRegion),
+                     kReplayRows, kReplayCols, 1e-6f);
+    }
+}
+
+/// A fresh stream's recording of n chained dispatches over `x0`.
+std::vector<float> fresh_replay_chain(const std::shared_ptr<hv::Context>& ctx, const hv::Buffer& wb,
+                                      const std::vector<float>& x0, int n) {
+    hv::Buffer xb = upload(ctx, std::span<const float>(x0), hv::MemoryUsage::HostCached);
+    hv::Ops ops(ctx);
+    hv::Stream s(ctx);
+    record_replay_chain(ops, s, xb, wb, n);
+    s.submit_and_wait();
+    return download<float>(xb, x0.size());
+}
+
+/// HALO_VK_OP_TIMINGS / HALO_VK_SYNC_EVERY (debug runs) make every recording non-replayable.
+std::optional<std::string> replay_disabled_by_env() {
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            return std::string(name) + " is set: no recording is replayable";
+    }
+    return std::nullopt;
+}
+
+std::vector<float> replay_weights() {
+    std::vector<float> w(kReplayCols);
+    for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.75f + static_cast<float>(i % 7u) / 16.0f;
+    return w;
+}
+
+}  // namespace
+
+TEST(VkStream, ReplayRerunsTheRecordingOverTheBuffersCurrentContents) {
+    if (const auto why = replay_disabled_by_env()) GTEST_SKIP() << *why;
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    constexpr int n = 8;
+    const std::vector<float> w = replay_weights();
+    hv::Buffer wb = upload(ctx, std::span<const float>(w));
+    hv::Buffer xb = upload(ctx, std::span<const float>(replay_input(0)), hv::MemoryUsage::HostCached);
+    ASSERT_TRUE(xb.host_visible()) << "the test rewrites the input through a mapped HostCached buffer";
+    hv::Ops ops(ctx);
+    hv::Stream s(ctx);
+    record_replay_chain(ops, s, xb, wb, n);
+    s.submit_and_wait();
+    ASSERT_TRUE(s.replayable()) << "a submitted " << n << "-dispatch recording without timestamps should be "
+                                << "replayable";
+    const std::uint32_t dispatches = s.dispatch_count();
+    const std::size_t pools = s.descriptor_pool_count();
+    for (std::uint32_t seed = 1; seed <= 3; ++seed) {
+        const std::vector<float> x0 = replay_input(seed);
+        xb.upload(std::span<const float>(x0));
+        s.replay();
+        s.wait();
+        const std::vector<float> want = fresh_replay_chain(ctx, wb, x0, n);
+        EXPECT_TRUE(bitwise(download<float>(xb, x0.size()), want))
+            << "replay " << seed << " over rewritten input (seed " << seed << ") should equal a fresh recording "
+            << "of the same " << n << " dispatches over that input";
+        EXPECT_EQ(s.dispatch_count(), dispatches) << "replay " << seed << " recorded dispatches";
+        EXPECT_EQ(s.descriptor_pool_count(), pools) << "replay " << seed << " created descriptor pools";
+        EXPECT_TRUE(s.replayable()) << "the recording stops being replayable after replay " << seed;
+    }
+    // Back to back: the second replay waits for the first (Submitted -> wait) and reads its output.
+    const std::vector<float> x0 = replay_input(9);
+    xb.upload(std::span<const float>(x0));
+    s.replay();
+    s.replay();
+    s.wait();
+    EXPECT_TRUE(bitwise(download<float>(xb, x0.size()), fresh_replay_chain(ctx, wb, x0, 2 * n)))
+        << "two replays in a row of an " << n << "-dispatch chain should equal one " << 2 * n
+        << "-dispatch recording";
+}
+
+// replay() only resubmits a whole, completed-or-in-flight recording with nothing per-run in it; every
+// other case throws instead of running a partial or stale command buffer.
+TEST(VkStream, ReplayRefusesWhatItCannotResubmitWhole) {
+    if (const auto why = replay_disabled_by_env()) GTEST_SKIP() << *why;
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const std::vector<float> w = replay_weights();
+    hv::Buffer wb = upload(ctx, std::span<const float>(w));
+    hv::Buffer xb = upload(ctx, std::span<const float>(replay_input(0)), hv::MemoryUsage::HostCached);
+    hv::Ops ops(ctx);
+    {
+        hv::Stream s(ctx);
+        EXPECT_FALSE(s.replayable()) << "a new stream has nothing to replay";
+        EXPECT_THROW(s.replay(), halo::Error) << "replay() on a new stream";
+        record_replay_chain(ops, s, xb, wb, 2);
+        EXPECT_FALSE(s.replayable()) << "an unsubmitted recording is not replayable";
+        EXPECT_THROW(s.replay(), halo::Error) << "replay() while recording";
+        s.submit();
+        EXPECT_TRUE(s.replayable()) << "a submitted (in flight) recording is replayable";
+        s.wait();
+        record_replay_chain(ops, s, xb, wb, 2);
+        EXPECT_FALSE(s.replayable()) << "a new recording replaced the replayable one";
+        s.submit_and_wait();
+        EXPECT_TRUE(s.replayable());
+        s.discard();
+        EXPECT_FALSE(s.replayable()) << "discard() should clear the replayable recording";
+        EXPECT_THROW(s.replay(), halo::Error) << "replay() after discard()";
+    }
+    for (const int n : {512, 513}) {
+        hv::Stream s(ctx);
+        record_replay_chain(ops, s, xb, wb, n);
+        s.submit_and_wait();
+        EXPECT_EQ(s.replayable(), n <= 512) << n << " dispatches: " << (n <= 512 ? "one command buffer, replayable"
+                                                                               : "split into two command buffers, "
+                                                                                 "only the last part is in the stream's "
+                                                                                 "current one: not replayable");
+        if (n > 512) EXPECT_THROW(s.replay(), halo::Error) << "replay() of a split " << n << "-dispatch recording";
+    }
+    if (ctx->info().timestamps_supported()) {
+        hv::Stream s(ctx);
+        (void)s.timestamp();
+        record_replay_chain(ops, s, xb, wb, 2);
+        s.submit_and_wait();
+        EXPECT_FALSE(s.replayable()) << "a recording with timestamps is not replayable (a replay would overwrite "
+                                     << "the read-back values)";
+        EXPECT_THROW(s.replay(), halo::Error) << "replay() of a recording with timestamps";
+    }
 }

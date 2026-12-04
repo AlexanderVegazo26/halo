@@ -172,6 +172,21 @@ public:
         wait();
     }
 
+    /// Submit the last submitted recording again, unchanged, without recording anything (next.md
+    /// step 4, "record the fixed-shape decode command buffer once and replay it"): the same
+    /// dispatches, push constants, bindings and barriers run over the buffers' current contents,
+    /// so a caller that rewrites its inputs in place (host-visible buffers, or device writes
+    /// ordered before) gets a fresh run for one fence and no per-dispatch CPU cost. A Submitted
+    /// stream is waited for first. The caller keeps every buffer the recording bound, and every
+    /// Kernel it dispatched (the Ops that owns them: their pipelines are in the recording), alive.
+    /// Throws Error(Kernel) while a recording is in progress or when replayable() is false.
+    void replay();
+    /// True when replay() can resubmit the last recording: one was submitted and completed or is
+    /// in flight, it fit in one command buffer (no submit split, see dispatch()), it holds no
+    /// timestamps (timestamp(), HALO_VK_OP_TIMINGS) and HALO_VK_SYNC_EVERY is off; a new recording,
+    /// discard() or a hung device (this stream's or another's on the context) clears it.
+    [[nodiscard]] bool replayable() const noexcept;
+
     /// Nanoseconds between two timestamp ids of the last completed recording
     /// (ticks * timestampPeriod), or nullopt if unavailable.
     [[nodiscard]] std::optional<double> elapsed_ns(std::uint32_t begin, std::uint32_t end) const;
@@ -222,6 +237,10 @@ private:
     VkFence other_fence_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> other_pools_;
     bool other_pending_ = false;
+    // replay(): the current recording has split (only its last part is in cmd_), and the last
+    // submitted recording can be resubmitted as is (see replayable()).
+    bool recording_split_ = false;
+    bool replayable_ = false;
     // Fence waits split_submit() did inside the current recording; wait() writes their
     // "# wait" lines to the HALO_VK_OP_TIMINGS profile after the recording's kernel lines.
     std::uint32_t split_waits_ = 0;
