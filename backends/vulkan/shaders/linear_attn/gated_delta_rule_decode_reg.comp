@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 // GATED_DELTANET recurrent decode, register-resident state variant (next.md step 3).
-// Opt-in via HALO_GDN_REG=1; same bindings and push-constant block as
+// The default where d_k <= 128 (HALO_GDN_REG=0 opts out); same bindings and push-constant block as
 // gated_delta_rule_decode.comp (which stays the reference), same ring/slot semantics.
 //
 // Difference: thread tid owns ONE column b = b_lo + tid (dv_tile <= WG, host-enforced) and

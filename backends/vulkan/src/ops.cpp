@@ -51,11 +51,15 @@ bool subgroup_reduce_env() {
     const char* e = std::getenv("HALO_SUBGROUP_REDUCE");
     return e != nullptr && *e != '\0' && std::string_view(e) != "0";
 }
-// OpsOptions::gdn_decode_reg / gdn_dv_tile defaults (next.md step 3, both off): HALO_GDN_REG=1 and
-// HALO_GDN_DV_TILE=<columns per workgroup>.
+// OpsOptions::gdn_decode_reg / gdn_dv_tile defaults (next.md step 3): the register-resident decode is on
+// unless HALO_GDN_REG is 0/false/off/no (it reads and writes each state once per dispatch, so an R=3 verify no
+// longer re-reads it per row; bitwise the reference shader on RADV, VkGdn.DecodeVariantsAreBitwiseTheReferenceShader);
+// HALO_GDN_DV_TILE=<columns per workgroup>, default off.
 bool gdn_decode_reg_env() {
     const char* e = std::getenv("HALO_GDN_REG");
-    return e != nullptr && e[0] == '1';
+    if (e == nullptr) return true;
+    const std::string_view v(e);
+    return v != "0" && v != "false" && v != "off" && v != "no";
 }
 std::uint32_t gdn_dv_tile_env() {
     const char* e = std::getenv("HALO_GDN_DV_TILE");
@@ -475,7 +479,7 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
     // default 0 = one group per head). The chunked kernel is one group per head.
     std::uint32_t dv_tile = a.d_v;
     if (chunked == nullptr && gdn_dv_tile_ > 0 && gdn_dv_tile_ < a.d_v) dv_tile = gdn_dv_tile_;
-    // Register-resident decode variant (OpsOptions::gdn_decode_reg, default off): one thread per d_v column
+    // Register-resident decode variant (OpsOptions::gdn_decode_reg, default on): one thread per d_v column
     // holding its d_k state rows in registers, so the state is read/written once per dispatch. Needs
     // d_k <= k_gdn_reg_max_dk (register pressure) and dv_tile <= workgroup size.
     constexpr std::uint32_t k_gdn_reg_max_dk = 128;

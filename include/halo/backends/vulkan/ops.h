@@ -102,7 +102,7 @@ struct OpsOptions {
     /// gated_delta_rule_decode register-resident state shader (next.md step 3): one thread per d_v column
     /// keeps its d_k state rows in registers for all T rows. Used only when d_k <= 128; otherwise the
     /// reference shader runs. Same per-element operation order as the reference. nullopt = the HALO_GDN_REG
-    /// env var ("1" = on, default off). The chunked (prefill) form is unaffected.
+    /// env var (default on; "0"/"false"/"off"/"no" = the reference shader). The chunked (prefill) form is unaffected.
     std::optional<bool> gdn_decode_reg = std::nullopt;
     /// gated_delta_rule_decode: d_v columns per workgroup (next.md step 3), so the grid is n_v * ceil(d_v /
     /// tile) groups instead of n_v. Columns are independent, so any tile is bitwise-neutral. 0, or a value

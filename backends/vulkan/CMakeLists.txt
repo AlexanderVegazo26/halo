@@ -66,7 +66,7 @@ set(HALO_VK_SHADERS
   matmul/matmul_cm_q3_k
   matmul/matmul_cm_iq3_s
   linear_attn/gated_delta_rule_decode
-  linear_attn/gated_delta_rule_decode_reg  # register-resident state variant (opt-in HALO_GDN_REG=1)
+  linear_attn/gated_delta_rule_decode_reg  # register-resident state variant (default for d_k <= 128; HALO_GDN_REG=0 opts out)
   linear_attn/gated_delta_rule_chunked
   linear_attn/gdn_gcheck
   linear_attn/conv1d_silu

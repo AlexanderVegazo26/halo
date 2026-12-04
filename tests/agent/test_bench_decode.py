@@ -170,27 +170,27 @@ class BenchDecode(unittest.TestCase):
         self.assertEqual(self.results["ngram"]["status"], "measured", "a failed variant does not stop the sweep")
 
     def test_gpu_turning_busy_mid_sweep_stops_measuring(self):
-        # Another process takes the GPU while gdn-reg runs: its tok/s was shared with that
+        # Another process takes the GPU while gdn-ref runs: its tok/s was shared with that
         # process, so it is discarded rather than reported as measured, and nothing more runs.
         self.spec["busy_after"] = {"HALO_GDN_REG": str(self.busy)}
-        rc = self.run_bench("--variants", "gdn-reg,stream-reuse,ngram")
+        rc = self.run_bench("--variants", "gdn-ref,stream-reuse,ngram")
         self.assertEqual(rc, 3, f"stderr: {self.stderr}\n{self.summary}")
         self.assertEqual(len(self.calls()), 2, "nothing runs after the GPU turned busy")
         self.assertEqual(self.results["baseline"]["status"], "measured", self.results["baseline"])
-        gdn = self.results["gdn-reg"]
+        gdn = self.results["gdn-ref"]
         self.assertEqual((gdn["status"], gdn["tps_median"], gdn["tps"]), ("not measured", None, []),
                          f"a run that overlapped another GPU user must not count as measured: {gdn}")
         self.assertEqual(gdn["busy_after"], 100)
         self.assertIn("GPU busy 100% > 5% right after run 1", gdn["note"])
         self.assertEqual(self.results["stream-reuse"]["note"], "skipped after GPU busy")
         self.assertEqual(self.results["ngram"]["note"], "skipped after GPU busy")
-        self.assertIn("| gdn-reg | 3 | - | - |", self.summary)
+        self.assertIn("| gdn-ref | 3 | - | - |", self.summary)
 
     def test_skipped_variants_still_print_their_rerun_command(self):
-        # The sweep stopped at gdn-reg, so stream-reuse and ngram never ran: the summary must still
+        # The sweep stopped at gdn-ref, so stream-reuse and ngram never ran: the summary must still
         # say how to measure each of them alone later (it printed an empty `` before).
         self.spec["busy_after"] = {"HALO_GDN_REG": str(self.busy)}
-        self.run_bench("--variants", "gdn-reg,stream-reuse,ngram")
+        self.run_bench("--variants", "gdn-ref,stream-reuse,ngram")
         for name, flag in (("stream-reuse", "HALO_STREAM_REUSE=1"), ("ngram", "HALO_NGRAM_DRAFT=1")):
             cmd = self.results[name]["command"]
             self.assertTrue(cmd.startswith(f"{flag} {self.halo} run /models/m.gguf "),

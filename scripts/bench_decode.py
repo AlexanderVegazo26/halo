@@ -194,7 +194,8 @@ VARIANTS = (
     Variant("mtp-draft-3", "5", {}, ("--mtp-draft", "3")),
     Variant("subgroup-reduce", "1", {"HALO_SUBGROUP_REDUCE": "1"}),
     Variant("draft-vocab-32k", "2", {"HALO_MTP_DRAFT_VOCAB": "32768"}),
-    Variant("gdn-reg", "3", {"HALO_GDN_REG": "1"}),
+    # The register-resident GDN decode is the default since 2026-12-04: this measures the reference shader.
+    Variant("gdn-ref", "3", {"HALO_GDN_REG": "0"}),
     Variant("gdn-dv-tile-32", "3", {"HALO_GDN_DV_TILE": "32"}),
     Variant("stream-reuse", "4", {"HALO_STREAM_REUSE": "1"}),
     Variant("push-descriptors", "4", {"HALO_VK_PUSH_DESCRIPTORS": "1"}),

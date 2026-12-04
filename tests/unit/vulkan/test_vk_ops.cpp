@@ -622,36 +622,42 @@ TEST(VkGdn, SameBufferDisjointRegionsAndInPlaceAgree) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     const GdnDims d{6, 2, 16, 8};
     const std::size_t S = d.state_elems();
-    hv::Ops ops(ctx);
-    std::mt19937 rng(5);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
-    const auto s0 = random_state(d, rng);
-    const GdnRow r = gdn_row(d, rng);
-    std::vector<double> s_ref(s0.begin(), s0.end());
-    scale_step(d, r, s_ref);
-    std::vector<float> s_cpu = s0;
-    (void)cpu_gdn_row(d, r, s_cpu);
+    // Both decode shaders: the register-resident default and the reference (HALO_GDN_REG=0, d_k > 128).
+    for (const bool reg : {true, false}) {
+        SCOPED_TRACE(reg ? "register-resident decode" : "reference decode");
+        hv::OpsOptions opt;
+        opt.gdn_decode_reg = reg;
+        hv::Ops ops(ctx, opt);
+        std::mt19937 rng(5);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
+        const auto s0 = random_state(d, rng);
+        const GdnRow r = gdn_row(d, rng);
+        std::vector<double> s_ref(s0.begin(), s0.end());
+        scale_step(d, r, s_ref);
+        std::vector<float> s_cpu = s0;
+        (void)cpu_gdn_row(d, r, s_cpu);
 
-    std::vector<float> two(2 * S, 0.0f);
-    std::copy(s0.begin(), s0.end(), two.begin());
-    hv::Buffer shared = upload(ctx, std::span<const float>(two), hv::MemoryUsage::HostVisible);
-    hv::Buffer inplace = upload(ctx, std::span<const float>(s0), hv::MemoryUsage::HostVisible);
-    GdnBuffers b1 = gdn_upload(ctx, r, std::size_t{d.n_v} * d.d_v);
-    GdnBuffers b2 = gdn_upload(ctx, r, std::size_t{d.n_v} * d.d_v);
-    hv::GdnDecodeArgs a1 = gdn_args(b1, shared, d, 1);
-    a1.state_out = f32_view(shared, S);
-    hv::GdnDecodeArgs a2 = gdn_args(b2, inplace, d, 1);
-    hv::Stream s(ctx);
-    ops.gated_delta_rule_decode(s, a1);
-    ops.gated_delta_rule_decode(s, a2);
-    s.submit_and_wait();
-    const auto got = download<float>(shared, 2 * S);
-    EXPECT_TRUE(std::equal(s0.begin(), s0.end(), got.begin())) << "input region modified";
-    const auto ip = download<float>(inplace, S);
-    EXPECT_TRUE(std::equal(ip.begin(), ip.end(), got.begin() + static_cast<std::ptrdiff_t>(S)))
-        << "disjoint-region result differs bitwise from the in-place result";
-    const double bound = gdn_bound(d.d_k, 1, max_abs(s_ref));
-    const auto st = compare(ip, to_dbl(s_cpu), [&](std::size_t) { return bound; });
-    EXPECT_LE(st.max_ratio, 1.0);
+        std::vector<float> two(2 * S, 0.0f);
+        std::copy(s0.begin(), s0.end(), two.begin());
+        hv::Buffer shared = upload(ctx, std::span<const float>(two), hv::MemoryUsage::HostVisible);
+        hv::Buffer inplace = upload(ctx, std::span<const float>(s0), hv::MemoryUsage::HostVisible);
+        GdnBuffers b1 = gdn_upload(ctx, r, std::size_t{d.n_v} * d.d_v);
+        GdnBuffers b2 = gdn_upload(ctx, r, std::size_t{d.n_v} * d.d_v);
+        hv::GdnDecodeArgs a1 = gdn_args(b1, shared, d, 1);
+        a1.state_out = f32_view(shared, S);
+        hv::GdnDecodeArgs a2 = gdn_args(b2, inplace, d, 1);
+        hv::Stream s(ctx);
+        ops.gated_delta_rule_decode(s, a1);
+        ops.gated_delta_rule_decode(s, a2);
+        s.submit_and_wait();
+        const auto got = download<float>(shared, 2 * S);
+        EXPECT_TRUE(std::equal(s0.begin(), s0.end(), got.begin())) << "input region modified";
+        const auto ip = download<float>(inplace, S);
+        EXPECT_TRUE(std::equal(ip.begin(), ip.end(), got.begin() + static_cast<std::ptrdiff_t>(S)))
+            << "disjoint-region result differs bitwise from the in-place result";
+        const double bound = gdn_bound(d.d_k, 1, max_abs(s_ref));
+        const auto st = compare(ip, to_dbl(s_cpu), [&](std::size_t) { return bound; });
+        EXPECT_LE(st.max_ratio, 1.0);
+    }
 }
 
 TEST(VkGdn, StateRegionsBeyondMaxStorageBufferRange) {
@@ -671,44 +677,50 @@ TEST(VkGdn, StateRegionsBeyondMaxStorageBufferRange) {
     }
     std::cout << "[vk-gdn] arena " << total * 4 << " B, maxStorageBufferRange "
               << ctx->info().max_storage_buffer_range << " B, input region at byte " << base * 4 << "\n";
-    hv::Ops ops(ctx);
-    std::mt19937 rng(8);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
-    const auto s0 = random_state(d, rng);
-    const std::vector<GdnRow> rows{gdn_row(d, rng), gdn_row(d, rng)};
-    std::vector<double> s_ref(s0.begin(), s0.end());
-    std::vector<float> s_cpu = s0;
-    std::vector<std::vector<double>> after;
-    for (const auto& r : rows) {
-        (void)cpu_gdn_row(d, r, s_cpu);
-        scale_step(d, r, s_ref);
-        after.push_back(to_dbl(s_cpu));
-    }
-    hv::Buffer arena = hv::Buffer::create(ctx, total * 4, hv::MemoryUsage::HostVisible);
-    arena.upload(std::span<const float>(s0), base * 4);
-    GdnBuffers b = gdn_upload(ctx, concat(rows), std::size_t{T} * d.n_v * d.d_v);
-    hv::GdnDecodeArgs a = gdn_args(b, arena, d, T);
-    a.state = f32_view(arena, base);
-    a.state_out = f32_view(arena, base + S);
-    a.state_slots = f32_view(arena, base + 2 * S);
+    // Both decode shaders: the register-resident default and the reference (HALO_GDN_REG=0, d_k > 128).
+    for (const bool reg : {true, false}) {
+        SCOPED_TRACE(reg ? "register-resident decode" : "reference decode");
+        hv::OpsOptions opt;
+        opt.gdn_decode_reg = reg;
+        hv::Ops ops(ctx, opt);
+        std::mt19937 rng(8);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
+        const auto s0 = random_state(d, rng);
+        const std::vector<GdnRow> rows{gdn_row(d, rng), gdn_row(d, rng)};
+        std::vector<double> s_ref(s0.begin(), s0.end());
+        std::vector<float> s_cpu = s0;
+        std::vector<std::vector<double>> after;
+        for (const auto& r : rows) {
+            (void)cpu_gdn_row(d, r, s_cpu);
+            scale_step(d, r, s_ref);
+            after.push_back(to_dbl(s_cpu));
+        }
+        hv::Buffer arena = hv::Buffer::create(ctx, total * 4, hv::MemoryUsage::HostVisible);
+        arena.upload(std::span<const float>(s0), base * 4);
+        GdnBuffers b = gdn_upload(ctx, concat(rows), std::size_t{T} * d.n_v * d.d_v);
+        hv::GdnDecodeArgs a = gdn_args(b, arena, d, T);
+        a.state = f32_view(arena, base);
+        a.state_out = f32_view(arena, base + S);
+        a.state_slots = f32_view(arena, base + 2 * S);
 
-    a.n_slots = K;
-    hv::Stream s(ctx);
-    ops.gated_delta_rule_decode(s, a);
-    s.submit_and_wait();
-    const double bound = gdn_bound(d.d_k, T, max_abs(s_ref));
-    auto check = [&](std::uint64_t off, const std::vector<double>& expect, const char* what) {
-        std::vector<float> got(S);
-        arena.download(std::span<float>(got), off * 4);
-        const auto st = compare(got, expect, [&](std::size_t) { return bound; });
-        report(std::string("gdn deep arena ") + what, st);
-        EXPECT_LE(st.max_ratio, 1.0) << what;
-    };
-    check(base + S, after[1], "final state");
-    check(base + 2 * S, after[1], "slot 0");
-    check(base + 3 * S, after[0], "slot 1");
-    std::vector<float> in_after(S);
-    arena.download(std::span<float>(in_after), base * 4);
-    EXPECT_EQ(in_after, s0) << "input region modified";
+        a.n_slots = K;
+        hv::Stream s(ctx);
+        ops.gated_delta_rule_decode(s, a);
+        s.submit_and_wait();
+        const double bound = gdn_bound(d.d_k, T, max_abs(s_ref));
+        auto check = [&](std::uint64_t off, const std::vector<double>& expect, const char* what) {
+            std::vector<float> got(S);
+            arena.download(std::span<float>(got), off * 4);
+            const auto st = compare(got, expect, [&](std::size_t) { return bound; });
+            report(std::string("gdn deep arena ") + what, st);
+            EXPECT_LE(st.max_ratio, 1.0) << what;
+        };
+        check(base + S, after[1], "final state");
+        check(base + 2 * S, after[1], "slot 0");
+        check(base + 3 * S, after[0], "slot 1");
+        std::vector<float> in_after(S);
+        arena.download(std::span<float>(in_after), base * 4);
+        EXPECT_EQ(in_after, s0) << "input region modified";
+    }
 }
 
 TEST(VkGdn, ValidatesRegionsAndSizes) {
@@ -1156,7 +1168,10 @@ struct GdnVariant {
 
 // tile 48 does not divide d_v = 128 (a short last tile); 32 is the next.md value; 5 splits the small
 // dims (d_v = 8) unevenly too.
-constexpr std::array<GdnVariant, 6> k_gdn_variants{{{"reg", true, 0},
+// "ref" is the reference shader, untiled: the default-option tests now run the register shader, so this keeps
+// the reference's own CPU-bound and ring == slot checks (it still runs for HALO_GDN_REG=0 and d_k > 128).
+constexpr std::array<GdnVariant, 7> k_gdn_variants{{{"ref", false, 0},
+                                                    {"reg", true, 0},
                                                     {"tile32", false, 32},
                                                     {"tile48", false, 48},
                                                     {"tile5", false, 5},
@@ -1233,6 +1248,41 @@ TEST(VkGdn, DecodeOptionsOverrideTheEnvPerOps) {
     const hv::Ops ref(ctx, gdn_reference_options());
     EXPECT_FALSE(ref.gdn_decode_reg());
     EXPECT_EQ(ref.gdn_dv_tile(), 0u);
+}
+
+// next.md step 3 "R=3 reads and writes the state once": with no option and no HALO_GDN_REG the decode
+// uses the register-resident shader (one state read and one write per dispatch, bitwise the reference
+// per VkGdn.DecodeVariantsAreBitwiseTheReferenceShader); HALO_GDN_REG=0 is the opt-out to the reference shader.
+TEST(VkGdn, RegisterDecodeIsTheDefaultAndHaloGdnReg0OptsOut) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const char* old_env = std::getenv("HALO_GDN_REG");
+    const std::optional<std::string> saved = old_env ? std::optional<std::string>(old_env) : std::nullopt;
+    struct Restore {
+        const std::optional<std::string>& v;
+        ~Restore() {
+            if (v) {
+                ::setenv("HALO_GDN_REG", v->c_str(), 1);
+            } else {
+                ::unsetenv("HALO_GDN_REG");
+            }
+        }
+    } restore{saved};
+    const struct {
+        const char* env;  // nullptr = unset
+        bool reg;
+    } cases[] = {{nullptr, true}, {"", true},       {"1", true},   {"0", false},
+                 {"false", false}, {"off", false}, {"no", false}};
+    for (const auto& c : cases) {
+        if (c.env) {
+            ::setenv("HALO_GDN_REG", c.env, 1);
+        } else {
+            ::unsetenv("HALO_GDN_REG");
+        }
+        const hv::Ops ops(ctx, hv::OpsOptions{});
+        EXPECT_EQ(ops.gdn_decode_reg(), c.reg)
+            << "HALO_GDN_REG=" << (c.env ? std::string("'") + c.env + "'" : std::string("<unset>"))
+            << ": expected the " << (c.reg ? "register-resident" : "reference") << " decode shader";
+    }
 }
 
 TEST(VkGdn, DecodeVariantsHoldTheCpuBound) {
