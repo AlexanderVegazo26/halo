@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1077,6 +1078,74 @@ TEST_F(BackendLimits, ReplayDecodeOnTheCpuRecordsEveryStepAndMatchesThePlainMode
     EXPECT_EQ(st.replayed, 0u) << "the CPU backend's streams never replay";
     EXPECT_EQ(st.recorded, decode_steps) << "every plain decode step records into the kept stream on the CPU";
     EXPECT_EQ(pl.replay_stats().recorded, 0u) << "replay_decode off keeps nothing";
+}
+
+// next.md step 4 slice 3d-ii-b on the CPU: per-depth MTP draft steps (one sequence, host hidden, one Argmax row) go
+// through the kept MTP recording, which on the CPU records every step (its streams never replay) and must match the
+// plain model bit for bit: a 3-row catch-up, one-row drafts at MTP length + 1 that grow the block table, rollbacks,
+// and a Full-logits step that takes the plain path. The hidden rows reach the device through a step import there.
+TEST_F(BackendLimits, ReplayDecodeOnTheCpuRecordsEveryMtpStepAndMatchesThePlainModel) {
+    Qwen35Options opts;
+    opts.replay_form = true;
+    opts.replay_decode = true;
+    const Qwen35 nw(*nm_, *cpu_, opts);
+    const Qwen35 pl(*nm_, *cpu_);
+    if (!nw.has_mtp()) GTEST_SKIP() << "the tiny model has no MTP block";
+    KvPool pn(nw.kv_layout(), 1), pp(pl.kv_layout(), 1), mn(nw.mtp_kv_layout(), 4), mp(pl.mtp_kv_layout(), 4);
+    const std::size_t E = nw.n_embd();
+    std::size_t kept_steps = 0;
+    {
+        TestSeq qn(pn, mn, nw.gdn_shape(), 1), qp(pp, mp, pl.gdn_shape(), 1);
+        struct Drop {  // the kept recording binds qn's MTP KV: drop it before qn goes, even on an early return
+            const Qwen35& m;
+            ~Drop() { m.drop_replays(); }
+        } const drop{nw};
+        Tokens gen(nw.n_vocab());
+        for (std::size_t i = 0; i < 30; ++i) {  // ~20 MTP rows: the table grows from 1 to 2 blocks
+            const std::size_t rows = i == 0 ? 3 : 1;
+            const bool full = i == 9;
+            SCOPED_TRACE("MTP step " + std::to_string(i) + " at MTP length " + std::to_string(qp.mtp_kv.length()));
+            const auto toks = gen.next(rows);
+            std::vector<float> h(rows * E);
+            for (std::size_t x = 0; x < h.size(); ++x) h[x] = std::sin(0.11f * static_cast<float>(x) + static_cast<float>(i));
+            const std::vector<std::size_t> lrow{rows - 1};
+            StepResult rn, rp;
+            for (const bool replay : {true, false}) {
+                MtpStep m;
+                m.tokens = toks;
+                m.hidden = h;
+                m.kv = replay ? &qn.mtp_kv : &qp.mtp_kv;
+                m.first_position = static_cast<std::int32_t>(m.kv->length() + 1);
+                m.logit_rows = lrow;
+                m.logits = full ? LogitsMode::Full : LogitsMode::Argmax;
+                m.want_hidden = i % 4 != 3;
+                (replay ? nw : pl).mtp_forward(std::vector{m}, replay ? rn : rp);
+            }
+            kept_steps += full ? 0 : 1;
+            const auto& a = rn.seqs.at(0).argmax.at(0);
+            const auto& b = rp.seqs.at(0).argmax.at(0);
+            ASSERT_EQ(a.index, b.index) << "MTP argmax token, replay_decode vs plain";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(a.value), std::bit_cast<std::uint32_t>(b.value))
+                << "MTP argmax logit bits, replay_decode " << a.value << " vs plain " << b.value;
+            EXPECT_TRUE(halo::test::bitwise(rn.seqs[0].hidden, rp.seqs[0].hidden, "MTP want_hidden rows"));
+            EXPECT_EQ(rn.cost.total(), rp.cost.total()) << "StepResult::cost";
+            EXPECT_EQ(rn.cost.kv_bytes, rp.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+            EXPECT_EQ(rn.cost.activation_bytes, rp.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+            ASSERT_EQ(qn.mtp_kv.length(), qp.mtp_kv.length()) << "MTP KV length";
+            if (i % 3 == 2) {  // a rejected draft: roll the MTP KV back one row
+                qn.mtp_kv.truncate(qn.mtp_kv.length() - 1);
+                qp.mtp_kv.truncate(qp.mtp_kv.length() - 1);
+            }
+        }
+        EXPECT_GT(qn.mtp_kv.blocks().size(), 1u) << "the steps above should grow the MTP block table";
+        EXPECT_TRUE(halo::test::bitwise(mn.read_all(), mp.read_all(), "MTP KV pool image"));
+    }
+    const halo::models::ReplayStats st = nw.replay_stats();
+    EXPECT_EQ(st.mtp_replayed, 0u) << "the CPU backend's streams never replay";
+    EXPECT_EQ(st.mtp_recorded, kept_steps) << "every kept-shape MTP step records into the kept MTP stream on the CPU";
+    EXPECT_FALSE(st.mtp_kept) << "drop_replays() frees the kept MTP recording";
+    EXPECT_EQ(st.recorded, 0u) << "no trunk forward ran";
+    EXPECT_EQ(pl.replay_stats().mtp_recorded, 0u) << "replay_decode off keeps nothing";
 }
 
 }  // namespace

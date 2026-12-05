@@ -257,6 +257,15 @@ struct Qwen35Options {
     /// GDN slab; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a new state at a
     /// destroyed one's address re-records instead of replaying. drop_replays() frees the kept recording and its
     /// buffers (e.g. when the sequence ends).
+    /// Slice 3d-ii-b: mtp_forward() keeps two more recordings beside it (draft and verify alternate every tick), one
+    /// for one-row steps and one for longer ones: its last step of one sequence with host hidden rows and the Argmax
+    /// of one row (the per-depth Speculator's drafts: the depth-1 catch-up + draft and every deeper one-row draft),
+    /// want_hidden optional (always downloaded, so not part of the key), no hidden_device in or out. The next step
+    /// with the same MTP SequenceKv (pool storage id, block-table storage and size), row count, logit row and
+    /// first_position - MTP KV length rewrites its token, position, MTP KV length and hidden-row words and replays;
+    /// anything else re-records that slot. The hidden rows are a step import copied on the
+    /// device (not a staged upload, which a replay would not read again). Results, MTP KV and cost are bit for bit
+    /// the plain mtp_forward's; ReplayStats::mtp_* count it.
     bool replay_decode = false;
 };
 
@@ -265,6 +274,10 @@ struct ReplayStats {
     std::uint64_t recorded = 0;  ///< decode / verify steps recorded into the kept stream (first use, shape change, CPU)
     std::uint64_t replayed = 0;  ///< decode / verify steps run by Stream::replay()
     bool kept = false;           ///< a decode recording is kept now (drop_replays() clears it)
+    /// The kept MTP draft recording (slice 3d-ii-b; mtp_forward steps of one sequence, see replay_decode).
+    std::uint64_t mtp_recorded = 0;  ///< MTP draft steps recorded into the kept MTP stream
+    std::uint64_t mtp_replayed = 0;  ///< MTP draft steps run by Stream::replay()
+    bool mtp_kept = false;           ///< an MTP draft recording is kept now (drop_replays() / drop_mtp_replays() clear it)
 };
 
 /// Which fused projection forms the loaded layers actually contain (Qwen35Options::fuse_gemv).
@@ -307,10 +320,14 @@ public:
     /// Recorded / replayed decode steps since construction and whether a recording is kept
     /// (Qwen35Options::replay_decode; zeros when off). Lock-free: never waits for a forward.
     [[nodiscard]] ReplayStats replay_stats() const noexcept;
-    /// Drops the kept decode recording and its buffers (Qwen35Options::replay_decode; a no-op otherwise), e.g.
-    /// when the sequence it last decoded ends. With `only` set, drops it only when it was recorded for that
-    /// sequence (another sequence's recording stays).
+    /// Drops the kept decode and MTP draft recordings and their buffers (Qwen35Options::replay_decode; a no-op
+    /// otherwise), e.g. when the sequence it last decoded ends. With `only` set, drops each only when it was recorded
+    /// for that KV (a trunk SequenceKv names the decode recording, an MTP one the draft recording; another
+    /// sequence's recordings stay).
     void drop_replays(const kv_cache::SequenceKv* only = nullptr) const;
+    /// Drops every kept MTP draft recording (Qwen35Options::replay_decode slice 3d-ii-b; a no-op otherwise), e.g.
+    /// when a sequence retires or loses its MTP KV: the next draft step records afresh.
+    void drop_mtp_replays() const;
     /// Fused projection forms present in the loaded layers (all false unless fuse_gemv / HALO_FUSE_GEMV asked).
     [[nodiscard]] FusedProjections fused_projections() const noexcept;
     /// Token rows an Argmax MTP draft scores: the gathered list's length (mtp_draft_ids / HALO_MTP_DRAFT_IDS; its

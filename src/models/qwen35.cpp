@@ -227,6 +227,16 @@ bool fuse_norm = false;
     mutable std::atomic<std::uint64_t> replay_recorded{0};
     mutable std::atomic<std::uint64_t> replay_replayed{0};
     mutable std::atomic<bool> replay_kept{false};
+    // The kept MTP draft recordings (slice 3d-ii-b), beside the trunk's, since draft and verify forwards alternate
+    // every tick: slot 0 keeps one-row drafts (depth >= 2, or a depth-1 step with an empty catch-up queue), slot 1
+    // the depth-1 catch-up + draft of several rows, so the depths of one tick don't evict each other. Their own
+    // mutex, so a trunk forward on another thread never makes them fall back.
+    struct MtpReplay;  // defined after MtpRec
+    mutable std::mutex mtp_replay_mu;  // mtp_forward() only try_locks it: a busy cache means the plain path
+    mutable std::array<std::shared_ptr<MtpReplay>, 2> mtp_replay;
+    mutable std::atomic<std::uint64_t> mtp_replay_recorded{0};
+    mutable std::atomic<std::uint64_t> mtp_replay_replayed{0};
+    mutable std::atomic<bool> mtp_replay_kept{false};
 
     std::unique_ptr<backend::Stream> acquire_stream() const {
         if (reuse_streams) {
@@ -2045,25 +2055,36 @@ void Qwen35::forward(std::span<const SeqStep> steps, StepResult& out, const Forw
 ReplayStats Qwen35::replay_stats() const noexcept {
     return {.recorded = impl_->replay_recorded.load(std::memory_order_relaxed),
             .replayed = impl_->replay_replayed.load(std::memory_order_relaxed),
-            .kept = impl_->replay_kept.load(std::memory_order_relaxed)};
-}
-
-void Qwen35::drop_replays(const kv_cache::SequenceKv* only) const {
-    const std::lock_guard<std::mutex> lk(impl_->replay_mu);
-    if (!impl_->decode_replay || (only != nullptr && impl_->decode_replay->kv != only)) return;
-    impl_->decode_replay.reset();
-    impl_->replay_kept.store(false, std::memory_order_relaxed);
+            .kept = impl_->replay_kept.load(std::memory_order_relaxed),
+            .mtp_recorded = impl_->mtp_replay_recorded.load(std::memory_order_relaxed),
+            .mtp_replayed = impl_->mtp_replay_replayed.load(std::memory_order_relaxed),
+            .mtp_kept = impl_->mtp_replay_kept.load(std::memory_order_relaxed)};
 }
 
 Qwen35::~Qwen35() = default;
 
-void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const {
-    const Impl& I = *impl_;
-    HALO_CHECK(I.mtp.has_value(), ErrorCode::Unsupported, "mtp_forward: the model has no MTP block");
-    const MtpW& M = *I.mtp;
-    const kv_cache::KvLayout want_kv = mtp_kv_layout();
+namespace {
+
+/// A validated MTP step (mtp_forward). The host vectors are read by recorded ops at submit time (and again by every
+/// replay of a kept recording, through refresh_step_input): keep it alive until the sync returns.
+struct MtpRec {
+    std::vector<SeqRows> seqs;
+    std::size_t R = 0;
+    std::vector<std::int32_t> ids, pos;
+    std::vector<std::int32_t> lens;  // Qwen35Options::replay_form: per-step MTP KV length words (imported)
+    std::uint32_t replay_positions = 0;  // the RoPE replay range record_mtp chose (0 = plain RoPE)
+    /// Qwen35Options::replay_decode kept recording (one host-hidden step): the hidden rows are imported from here
+    /// (a step import a replay refreshes) and copied on the device, instead of a staged upload (which a replay
+    /// would not read again). Empty: the plain upload of steps[i].hidden.
+    std::vector<float> hidden;
+    bool import_hidden = false;
+};
+
+/// Every check of an MTP step, before any state is touched.
+void validate_mtp(const Impl& I, const kv_cache::KvLayout& want_kv, std::span<const MtpStep> steps, MtpRec& mr) {
     const std::size_t E = I.E;
-    std::vector<SeqRows> seqs(steps.size());
+    std::vector<SeqRows>& seqs = mr.seqs;
+    seqs.assign(steps.size(), {});
     std::vector<kv_cache::SequenceKv*> kv_ptrs(steps.size());
     std::size_t R = 0;
     for (std::size_t si = 0; si < steps.size(); ++si) {
@@ -2092,23 +2113,27 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
         R += s.tokens.size();
     }
     check_all_distinct<kv_cache::SequenceKv>(kv_ptrs, "mtp_forward", "KV cache");
-    out.seqs.assign(steps.size(), {});
-    out.cost = {};
-    out.layer_inputs.clear();
-    out.gdn_paths.clear();
-    if (steps.empty()) return;
-    for (const MtpStep& s : steps) s.kv->reserve(s.tokens.size());
+    mr.R = R;
+}
 
-    StepCost& cost = out.cost;
-    cost.weight_passes = 1;
-    Impl::Step st(I, cost);
-    std::vector<std::int32_t> ids(R), pos(R);
+/// Records the MTP block and its head into `st` (head() submits and waits when a row wants logits; no other sync).
+/// Each step's MTP KV must already be reserved for its rows. With `st.head_words` / `st.hidden_rows` set (the kept
+/// recording, one step) the argmax words / want_hidden rows land there instead of in `out`.
+void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, MtpRec& mr, StepResult& out) {
+    HALO_CHECK(I.mtp.has_value(), ErrorCode::Unsupported, "mtp_forward: the model has no MTP block");
+    const MtpW& M = *I.mtp;
+    const std::size_t E = I.E;
+    const std::size_t R = mr.R;
+    std::vector<SeqRows>& seqs = mr.seqs;
+    StepCost& cost = st.cost;
+    mr.ids.assign(R, 0);
+    mr.pos.assign(R, 0);
     for (std::size_t si = 0; si < steps.size(); ++si) {
-        std::copy(steps[si].tokens.begin(), steps[si].tokens.end(), &ids[seqs[si].r0]);
-        for (std::size_t i = 0; i < seqs[si].n; ++i) pos[seqs[si].r0 + i] = seqs[si].pos0 + static_cast<std::int32_t>(i);
+        std::copy(steps[si].tokens.begin(), steps[si].tokens.end(), &mr.ids[seqs[si].r0]);
+        for (std::size_t i = 0; i < seqs[si].n; ++i) mr.pos[seqs[si].r0 + i] = seqs[si].pos0 + static_cast<std::int32_t>(i);
     }
-    const TensorRef rids = st.import_ro(std::as_bytes(std::span(ids)));
-    const TensorRef rpos = st.import_ro(std::as_bytes(std::span(pos)));
+    const TensorRef rids = st.import_ro(std::as_bytes(std::span(mr.ids)));
+    const TensorRef rpos = st.import_ro(std::as_bytes(std::span(mr.pos)));
     for (SeqRows& s : seqs) I.import_kv(st, s);
     // Qwen35Options::replay_form: the MTP block's per-step scalars become step-import words too. Unlike the trunk,
     // an MTP row's position is not its KV row (the Speculator drafts at MTP length + 1), so each sequence gets its
@@ -2116,16 +2141,16 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     // replay under the same block table can see: with off = position - length (the Speculator's +1), a row at
     // length len' <= cap - n sits at most at cap + off - 1, so the range is the batch's largest cap + max(off, 0)
     // (which also holds this call's own positions, pos0 + n <= cap + off).
-    std::vector<std::int32_t> lens;
-    std::uint32_t replay_positions = 0;
+    mr.lens.clear();
+    mr.replay_positions = 0;
     if (I.replay_form) {
-        lens.resize(steps.size());
+        mr.lens.resize(steps.size());
         for (std::size_t si = 0; si < steps.size(); ++si) {
             // A length past int32 has no word (plain KV / attention below); 0 keeps the import well-formed.
             const std::size_t len = steps[si].kv->length();
-            lens[si] = len <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? static_cast<std::int32_t>(len) : 0;
+            mr.lens[si] = len <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? static_cast<std::int32_t>(len) : 0;
         }
-        const TensorRef rlens = st.import_ro(std::as_bytes(std::span(lens)));
+        const TensorRef rlens = st.import_ro(std::as_bytes(std::span(mr.lens)));
         std::uint64_t max_rp = 0;
         for (std::size_t si = 0; si < steps.size(); ++si) {
             SeqRows& s = seqs[si];
@@ -2142,20 +2167,27 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
         const std::uint64_t table_cap = I.limits.max_rope_replay_table_bytes;
         if (max_rp <= std::numeric_limits<std::uint32_t>::max() &&
             (table_cap == 0 || max_rp * std::uint64_t{I.rot} * 4 <= table_cap)) {
-            replay_positions = static_cast<std::uint32_t>(max_rp);
+            mr.replay_positions = static_cast<std::uint32_t>(max_rp);
         }
     }
+    const std::uint32_t replay_positions = mr.replay_positions;
     const Impl::Acts a = I.make_acts(st, R, false);
     // concat(rmsnorm(embed(tok); enorm), rmsnorm(h; hnorm)) — embedding first (D-005): both
     // norms write straight into their half of the [R, 2E] concat rows.
     const TensorRef e = st.alloc(R * E), hh = st.alloc(R * E), cat = st.alloc(R * 2 * E), hbuf = st.alloc(R * E);
     I.be->get_rows(*st.s, backend::GetRowsArgs{M.embedding.ref.type(), TensorRef::of(*M.embedding.buf), rids, e,
                                                u32(M.embedding.ref.ne(1)), u32(E), u32(R), {}, {}});
-    for (std::size_t si = 0; si < steps.size(); ++si) {
-        if (steps[si].hidden_device) {
-            I.be->copy(*st.s, backend::CopyArgs{TensorRef::of(*steps[si].hidden_device), Impl::rows_at(hh, seqs[si].r0, E), E * kF32, {}});
-        } else {
-            I.be->upload(*st.s, Impl::rows_at(hh, seqs[si].r0, E), std::as_bytes(steps[si].hidden));
+    if (mr.import_hidden) {
+        // The kept recording (one host-hidden step): a step import the replay refreshes, copied on the device.
+        const TensorRef rh = st.import_ro(std::as_bytes(std::span(mr.hidden)));
+        I.be->copy(*st.s, backend::CopyArgs{rh, hh, R * E * kF32, {}});
+    } else {
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            if (steps[si].hidden_device) {
+                I.be->copy(*st.s, backend::CopyArgs{TensorRef::of(*steps[si].hidden_device), Impl::rows_at(hh, seqs[si].r0, E), E * kF32, {}});
+            } else {
+                I.be->upload(*st.s, Impl::rows_at(hh, seqs[si].r0, E), std::as_bytes(steps[si].hidden));
+            }
         }
     }
     cost.embedding_bytes += R * tensor::row_bytes(M.embedding.ref.type(), static_cast<std::int64_t>(E));
@@ -2173,8 +2205,9 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
         const MtpStep& s = steps[si];
         SeqOutput& o = out.seqs[si];
         if (s.want_hidden) {
-            o.hidden.resize(s.tokens.size() * E);
-            st.download(Impl::rows_at(hbuf, seqs[si].r0, E), o.hidden);
+            std::vector<float>& h = st.hidden_rows != nullptr ? *st.hidden_rows : o.hidden;
+            h.resize(s.tokens.size() * E);
+            st.download(Impl::rows_at(hbuf, seqs[si].r0, E), h);
         }
         if (s.want_hidden_device) {
             // The last row stays on the device for the next MTP depth: one D2D copy into a Buffer that
@@ -2196,8 +2229,192 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     // A gathered draft head (HALO_MTP_DRAFT_IDS) replaces the prefix.
     I.head(st, M.lm_head, M.lm_head.ref.n_bytes(), hbuf, reqs, any_full ? 0 : I.draft_vocab,
            any_full || !I.draft_head ? nullptr : &*I.draft_head);
+}
+
+}  // namespace
+
+/// Qwen35Options::replay_decode: the kept recording of the last MTP draft step (slice 3d-ii-b). Not movable (the
+/// Step refers to `cost`, the recorded imports to `mr`'s vectors, the head download to `words`).
+struct Qwen35::Impl::MtpReplay {
+    StepCost cost;  // the recording's cost (declared before st, which refers to it)
+    Step st;
+    MtpRec mr;
+    std::vector<std::byte> words;  // the head's argmax words, written again by every replay
+    std::vector<float> hidden;     // every row's hidden (always downloaded, so want_hidden is not in the key)
+    // What the recording binds or baked in: the MTP KV (by its pool's storage id, see DecodeReplay), its block-table
+    // storage and the step's shape. The token, position, length and hidden words are rewritten per replay.
+    const kv_cache::SequenceKv* kv = nullptr;
+    const kv_cache::KvPool* pool = nullptr;
+    std::uint64_t pool_id = 0;
+    std::size_t pool_blocks = 0;
+    const kv_cache::BlockId* blocks = nullptr;
+    std::size_t n_blocks = 0;
+    std::size_t rows = 0, logit_row = 0;
+    std::int64_t off = 0;  // first_position - MTP KV length: RoPE's replay range covers cap + off (record_mtp)
+    std::size_t len_rec = 0;  // the recorded MTP KV length (StepResult::cost swaps its attention share)
+    bool forms = false;       // the recording read every per-step scalar from a word (else never replayed)
+
+    explicit MtpReplay(const Impl& I) : st(I, cost) {}
+    MtpReplay(const MtpReplay&) = delete;
+    MtpReplay& operator=(const MtpReplay&) = delete;
+
+    static std::int64_t offset_of(const MtpStep& s) noexcept {
+        return std::int64_t{s.first_position} - static_cast<std::int64_t>(s.kv->length());
+    }
+    [[nodiscard]] bool same_key(const MtpStep& s) const noexcept {
+        return kv == s.kv && pool == &s.kv->pool() && pool_id == s.kv->pool().storage_id() &&
+               pool_blocks == s.kv->pool().total_blocks() && blocks == s.kv->blocks().data() &&
+               n_blocks == s.kv->blocks().size() && rows == s.tokens.size() && logit_row == s.logit_rows[0] &&
+               off == offset_of(s);
+    }
+    void set_key(const MtpStep& s) noexcept {
+        kv = s.kv;
+        pool = &s.kv->pool();
+        pool_id = s.kv->pool().storage_id();
+        pool_blocks = s.kv->pool().total_blocks();
+        blocks = s.kv->blocks().data();
+        n_blocks = s.kv->blocks().size();
+        rows = s.tokens.size();
+        logit_row = s.logit_rows[0];
+        off = offset_of(s);
+    }
+};
+
+namespace {
+
+/// Is this validated MTP step the shape Qwen35Options::replay_decode keeps: one sequence, host hidden rows, the
+/// argmax of one row (a per-depth draft: the depth-1 catch-up + draft, or a deeper one-row draft), optionally its
+/// hidden rows, no device hidden in or out?
+bool mtp_replay_shape(const Impl& I, std::span<const MtpStep> steps) {
+    if (!I.replay_decode || steps.size() != 1) return false;
+    const MtpStep& s = steps[0];
+    return !s.hidden_device && !s.want_hidden_device && s.logits == LogitsMode::Argmax && s.logit_rows.size() == 1 &&
+           s.first_position >= 0;
+}
+
+/// Whether any MTP slot keeps a recording (call with mtp_replay_mu held).
+void note_mtp_kept(const Impl& I) noexcept {
+    I.mtp_replay_kept.store(std::any_of(I.mtp_replay.begin(), I.mtp_replay.end(), [](const auto& p) { return p != nullptr; }),
+                            std::memory_order_relaxed);
+}
+
+/// One MTP step of mtp_replay_shape through the kept recording: replayed when the recording matches the step and
+/// the stream can replay it, recorded again (into the same buffers) otherwise. Leaves out.seqs[0] and out.cost as
+/// the plain mtp_forward would. Drops the recording on any error. The recording always downloads every row's
+/// hidden (a download adds no StepResult::cost), so a want_hidden step and one without share it (the last draft
+/// depth of a tick wants none, the ones before it do).
+void mtp_forward_replay(const Impl& I, std::shared_ptr<Impl::MtpReplay>& slot, const MtpStep& s, MtpRec& vmr,
+                        StepResult& out) {
+    const std::size_t len = s.kv->length();
+    try {
+        if (!slot) slot = std::make_shared<Impl::MtpReplay>(I);
+        Impl::MtpReplay& c = *slot;
+        if (c.forms && c.same_key(s) && c.st.s->replayable()) {
+            // Same MTP KV, pool, block table and shape: rewrite the words in place, re-read them, run it again.
+            for (std::size_t i = 0; i < c.rows; ++i) {
+                c.mr.ids[i] = s.tokens[i];
+                c.mr.pos[i] = s.first_position + static_cast<std::int32_t>(i);
+            }
+            c.mr.lens[0] = static_cast<std::int32_t>(len);
+            std::copy(s.hidden.begin(), s.hidden.end(), c.mr.hidden.begin());
+            for (const auto& b : c.st.imports) I.be->refresh_step_input(*b);
+            c.st.clean = false;
+            c.st.s->replay();
+            c.st.s->wait();
+            c.st.clean = true;
+            const backend::ArgmaxResult best = backend::decode_argmax(c.words).at(0);
+            const std::int32_t row = best.index;
+            const std::int32_t id = (I.draft_head && row >= 0) ? I.draft_head->ids[static_cast<std::size_t>(row)] : row;
+            out.seqs[0].argmax.assign(1, cpu::TopKEntry{id, best.value});
+            if (s.want_hidden) out.seqs[0].hidden = c.hidden;
+            // The recording's cost with its MTP KV length's attention share swapped for this step's (one layer).
+            StepCost rec, now;
+            I.attention_len_cost(rec, c.rows, c.len_rec);
+            I.attention_len_cost(now, c.rows, len);
+            out.cost = c.cost;
+            out.cost.kv_bytes = out.cost.kv_bytes - rec.kv_bytes + now.kv_bytes;
+            out.cost.activation_bytes = out.cost.activation_bytes - rec.activation_bytes + now.activation_bytes;
+            I.mtp_replay_replayed.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Record (again) into the previous recording's buffers, so this one zero-fills none of them and the next
+        // step can replay it. The validated MtpRec moves in: its vectors are the step words.
+        c.forms = false;
+        c.st.recycle();
+        c.st.head_words = &c.words;
+        c.st.hidden_rows = &c.hidden;
+        c.mr = std::move(vmr);
+        c.mr.hidden.assign(s.hidden.begin(), s.hidden.end());
+        c.mr.import_hidden = true;
+        c.cost = {};
+        c.cost.weight_passes = 1;
+        std::array<MtpStep, 1> one{s};
+        one[0].want_hidden = true;  // into c.hidden (st.hidden_rows); handed out below only when asked
+        record_mtp(I, c.st, one, c.mr, out);
+        // head() submitted and waited (the step wants one argmax): no second, empty submission, which would end the
+        // replayable recording.
+        out.cost = c.cost;
+        if (s.want_hidden) out.seqs[0].hidden = c.hidden;
+        c.set_key(s);
+        c.len_rec = len;
+        c.forms = !c.mr.seqs[0].row_word.empty() && c.mr.replay_positions > 0;
+        I.mtp_replay_recorded.fetch_add(1, std::memory_order_relaxed);
+        note_mtp_kept(I);
+    } catch (...) {
+        slot.reset();  // aborts the stream; the next MTP step records afresh
+        note_mtp_kept(I);
+        throw;
+    }
+}
+
+}  // namespace
+
+void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const {
+    const Impl& I = *impl_;
+    HALO_CHECK(I.mtp.has_value(), ErrorCode::Unsupported, "mtp_forward: the model has no MTP block");
+    MtpRec mr;
+    validate_mtp(I, mtp_kv_layout(), steps, mr);
+    out.seqs.assign(steps.size(), {});
+    out.cost = {};
+    out.layer_inputs.clear();
+    out.gdn_paths.clear();
+    if (steps.empty()) return;
+    for (const MtpStep& s : steps) s.kv->reserve(s.tokens.size());
+    if (mtp_replay_shape(I, steps)) {
+        std::unique_lock<std::mutex> lk(I.mtp_replay_mu, std::try_to_lock);
+        if (lk.owns_lock()) {  // else another thread holds the kept recording: the plain path below
+            mtp_forward_replay(I, I.mtp_replay[steps[0].tokens.size() == 1 ? 0 : 1], steps[0], mr, out);
+            steps[0].kv->commit(steps[0].tokens.size());
+            return;
+        }
+    }
+    StepCost& cost = out.cost;
+    cost.weight_passes = 1;
+    Impl::Step st(I, cost);
+    record_mtp(I, st, steps, mr, out);
     st.sync();
     for (const MtpStep& s : steps) s.kv->commit(s.tokens.size());
+}
+
+void Qwen35::drop_replays(const kv_cache::SequenceKv* only) const {
+    {
+        const std::lock_guard<std::mutex> lk(impl_->replay_mu);
+        if (impl_->decode_replay && (only == nullptr || impl_->decode_replay->kv == only)) {
+            impl_->decode_replay.reset();
+            impl_->replay_kept.store(false, std::memory_order_relaxed);
+        }
+    }
+    const std::lock_guard<std::mutex> lk(impl_->mtp_replay_mu);
+    for (auto& slot : impl_->mtp_replay) {
+        if (slot && (only == nullptr || slot->kv == only)) slot.reset();
+    }
+    note_mtp_kept(*impl_);
+}
+
+void Qwen35::drop_mtp_replays() const {
+    const std::lock_guard<std::mutex> lk(impl_->mtp_replay_mu);
+    for (auto& slot : impl_->mtp_replay) slot.reset();
+    note_mtp_kept(*impl_);
 }
 
 void Qwen35::mtp_draft_chain(std::span<const MtpStep> steps, std::span<const std::size_t> k, StepResult& out) const {

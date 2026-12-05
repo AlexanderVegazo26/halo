@@ -1068,6 +1068,55 @@ TEST_F(VulkanEngine, ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTic
 #endif
 }
 
+// next.md step 4 slice 3d-ii-b through the engine: with MTP drafting on (per-depth, k = 2) the greedy draft steps
+// go through the kept MTP recordings as well as the verify steps through the trunk's; the output stays the plain
+// engine's bit for bit, some drafts replay, and every retire drops the MTP recordings (EngineStats::replay_mtp_kept).
+TEST_F(VulkanEngine, ReplayDecodeWithMtpDraftsIsBitwiseThePlainEngineAndDropsTheMtpRecordings) {
+#if defined(HALO_TEST_VULKAN)
+    const auto make_mtp = [](bool replay) {
+        EngineConfig c = base_cfg();
+        c.backend = "vulkan";
+        c.mtp_enabled = true;
+        c.mtp_max_draft = 2;
+        CpuEngineOptions o;
+        o.replay_decode = replay;
+        o.gate_mode = GateMode::Always;  // the tiny model's drafts are mostly rejected: Auto would stop drafting
+        return make(o, c);
+    };
+    std::unique_ptr<Engine> plain;
+    std::unique_ptr<Engine> rep;
+    try {
+        plain = make_mtp(false);
+        rep = make_mtp(true);
+    } catch (const halo::Error& x) {
+        if (x.code() == halo::ErrorCode::Device || x.code() == halo::ErrorCode::Unsupported) {
+            GTEST_SKIP() << "no Vulkan device in this environment: " << x.what();
+        }
+        throw;
+    }
+    constexpr std::size_t n = 40;
+    std::uint64_t last_recorded = 0;
+    std::uint64_t last_replayed = 0;
+    for (const char* p : {"p0", "p1"}) {
+        const GenerateResult want = run(*plain, greedy(prompt(p), n));
+        const GenerateResult got = run(*rep, greedy(prompt(p), n));
+        ASSERT_EQ(want.tokens.size(), n) << p << ": the plain engine must generate " << n << " tokens";
+        EXPECT_EQ(got.tokens, want.tokens) << p << ": MTP draft + verify replay must be bit for bit the plain engine's greedy output";
+        const auto s = rep->stats();
+        const std::uint64_t recorded = s.replay_mtp_recorded - last_recorded;
+        const std::uint64_t replayed = s.replay_mtp_replayed - last_replayed;
+        EXPECT_GE(recorded, 1u) << p << ": the request's first draft step must record (the recordings were dropped)";
+        EXPECT_GT(replayed, 0u) << p << ": some greedy MTP draft steps must replay, recorded " << recorded;
+        EXPECT_FALSE(s.replay_mtp_kept) << p << ": the kept MTP recordings must be dropped when the request retires";
+        last_recorded = s.replay_mtp_recorded;
+        last_replayed = s.replay_mtp_replayed;
+    }
+    EXPECT_EQ(plain->stats().replay_mtp_recorded + plain->stats().replay_mtp_replayed, 0u) << "replay off counts nothing";
+#else
+    GTEST_SKIP() << "built without the Vulkan backend";
+#endif
+}
+
 TEST_F(EngineTest, ReplayDecodeOnTheCpuRecordsEveryDecodeStepAndMatchesThePlainEngine) {
     const auto plain = make_replay("cpu", false);
     const auto rep = make_replay("cpu", true);

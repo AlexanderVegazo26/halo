@@ -273,6 +273,16 @@ private:
     bool emit(Active& a, std::int32_t tok, std::vector<TokenEvent>& events);
     /// Never throws (R-2): the cache part is best-effort, the done delivery always happens.
     void retire(Active& a, FinishReason why, std::string error = {}) noexcept;
+    /// Qwen35::drop_mtp_replays, logging instead of throwing (std::system_error from the replay mutex).
+    void drop_mtp_replays_noexcept() const noexcept {
+        try {
+            model_->drop_mtp_replays();
+        } catch (const std::exception& e) {
+            HALO_WARN("runtime", "MTP draft replay not dropped: {}", e.what());
+        } catch (...) {
+            HALO_WARN("runtime", "MTP draft replay not dropped: unknown exception");
+        }
+    }
     void cache_retired(Active& a);
     /// Ends a request that never got (or no longer has) a sequence. Never throws.
     static void finish_unscheduled(Request& r, FinishReason why, std::string error) noexcept;
@@ -471,14 +481,16 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
     if (replay_decode_ && tree_extra_ != 0) {
         // Tree verify steps (tree attention, GDN leaf ring) have no replay form: every forward pays for the replay
         // forms and no MTP tick replays.
-        HALO_WARN("runtime", "HALO_REPLAY_DECODE=1 does not replay tree verification (HALO_MTP_TREE=1): no MTP tick "
-                  "replays; unset HALO_MTP_TREE to measure it");
+        HALO_WARN("runtime", "HALO_REPLAY_DECODE=1 does not replay tree verification (HALO_MTP_TREE=1): only the "
+                  "deeper one-row MTP drafts replay (depth 1 wants full logits); unset HALO_MTP_TREE to measure it");
     } else if (replay_decode_ && max_draft_ > 0) {
         // Per-depth drafting (the default) verifies through forward(), whose greedy verify step (R = k + 1, rollback
-        // slots, Argmax rows) the kept recording covers (next.md step 4 slice 3d); the fused HALO_MTP_CHAIN tick and
-        // sampled requests (Full logits) don't.
-        HALO_INFO("runtime", "greedy MTP verify steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not "
-                  "with HALO_MTP_CHAIN=1 or temperature > 0 yet)");
+        // slots, Argmax rows) the kept recording covers (next.md step 4 slice 3d), and drafts through mtp_forward(),
+        // whose host-hidden one-row-argmax steps the kept MTP recording covers (slice 3d-ii-b); the fused
+        // HALO_MTP_CHAIN tick, device-hidden draft steps and sampled requests (Full logits) don't.
+        HALO_INFO("runtime", "greedy MTP draft and verify steps replay their kept recordings (HALO_REPLAY_DECODE, "
+                  "opt-in; not the fused HALO_MTP_CHAIN=1 tick, not the device-hidden draft steps of "
+                  "HALO_MTP_DEVICE_HIDDEN=1, not temperature > 0 yet)");
     } else if (replay_decode_) {
         HALO_INFO("runtime", "greedy decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not with "
                   "temperature > 0)");
@@ -701,6 +713,9 @@ EngineStats CpuEngine::stats() const {
     s.replay_recorded = rs.recorded;
     s.replay_replayed = rs.replayed;
     s.replay_kept = rs.kept;
+    s.replay_mtp_recorded = rs.mtp_recorded;
+    s.replay_mtp_replayed = rs.mtp_replayed;
+    s.replay_mtp_kept = rs.mtp_kept;
     s.queued_requests = pending_.size();
     // What is actually in effect (not what was requested): the live pool and model.
     s.threads = static_cast<std::uint32_t>(pool_ != nullptr ? pool_->size() : 0);
@@ -1256,6 +1271,8 @@ void CpuEngine::tick() {
             // once to plain decoding without MTP (FR-009 / M3 constraint).
             if (evict_one_cache_entry()) continue;
             if (fallback) throw;
+            // The kept MTP draft recordings hold device memory and bind MTP KVs the fallback resets below.
+            drop_mtp_replays_noexcept();
             bool had_mtp = false;
             lost_mtp.assign(n, false);
             for (std::size_t i = 0; i < n; ++i) {
@@ -1447,6 +1464,10 @@ void CpuEngine::retire(Active& a, FinishReason why, std::string error) noexcept 
     } catch (...) {
         HALO_WARN("runtime", "decode replay not dropped: unknown exception");
     }
+    // The kept MTP draft recordings (slice 3d-ii-b) go with every retire, whichever sequence they bind: the MTP KV
+    // they were recorded for may already be gone (cache_retired's catch-up failure, the Memory fallback), and a
+    // live sequence only re-records its next draft step.
+    drop_mtp_replays_noexcept();
     free_slots_.push_back(a.slot);  // capacity reserved at construction: no allocation
     try {
         // Before the done event: a caller that returns from generate() never sees its own

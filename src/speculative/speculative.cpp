@@ -734,6 +734,12 @@ void Speculator::step(std::span<const StepRequest> reqs, Tick& tick) {
         // emitted tokens), only speculation is lost for them.
         HALO_WARN("speculative", "MTP catch-up flush failed ({}); {} sequence(s) continue without MTP", e.what(),
                   full.size());
+        // The kept MTP draft recordings may bind these MTP KVs (Qwen35Options::replay_decode): drop them first.
+        try {
+            model_->drop_mtp_replays();
+        } catch (const std::exception& de) {
+            HALO_WARN("speculative", "MTP draft replay not dropped: {}", de.what());
+        }
         for (state::SequenceState* s : full) {
             s->mtp_kv.reset();
             s->mtp_queue_tokens.clear();

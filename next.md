@@ -410,11 +410,36 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     Also fixed: BackendLimits.ReplayDecodeOnTheCpuRecordsEveryStepAndMatchesThePlainModel still counted the
     want_hidden decode step as not kept, which slice 3d-i changed (recorded 24 vs 23; it runs only with the tiny
     models, `HALO_REF_DIR`). Nothing replays an MTP forward yet; tok/s not measured (default path unchanged).
-    **Next slice:** (3d-ii-b) keep and replay the `mtp_forward` recording (per-depth drafts: R = 1 rows of the MTP
-    block over its own KV; a second kept slot beside the trunk's, since draft and verify alternate every tick; the
-    key: MTP SequenceKv, pool storage id, block table, rows, host vs device hidden; rewrite the token, position and
-    length words and the hidden row), then the fused `HALO_MTP_CHAIN` tick.
-
+    **Done 2026-12-05, slice 3d-ii-b, the MTP draft steps replay (opt-in, per-depth drafting):** under
+    `Qwen35Options::replay_decode` (`HALO_REPLAY_DECODE=1`) `mtp_forward` keeps two more recordings beside the trunk's
+    (draft and verify alternate every tick): slot 0 for one-row steps (draft depth >= 2, or depth 1 with an empty
+    catch-up queue), slot 1 for the longer depth-1 catch-up + draft, so the depths of one tick don't evict each other.
+    A kept step is one sequence with host hidden rows and the Argmax of one row, no `hidden_device` in or out. The key
+    is the MTP SequenceKv (pool storage id, block-table storage and size), the row count, the logit row and
+    first_position - MTP KV length; a replay rewrites the token, position, MTP-KV-length and hidden-row words. The
+    hidden rows are a step import copied on the device (a staged upload is not read again by a replay), and the
+    recording always downloads every row's hidden (no cost), so `want_hidden` is not in the key: the last depth of a
+    tick (no hidden) replays the recording of the depths before it. `StepResult::cost` swaps the recorded MTP KV
+    length's attention share for the new one's. `ReplayStats::mtp_recorded / mtp_replayed / mtp_kept`,
+    `EngineStats::replay_mtp_*`; `Qwen35::drop_mtp_replays()` frees both slots, and the engine calls it at every retire
+    and before the Memory fallback resets MTP KVs (the Speculator also calls it before a failed catch-up flush drops
+    them), so a recording never outlives the MTP KV it binds (code-review findings: an MTP KV reset before retire,
+    and one try around both drops). Not replayed: `HALO_MTP_DEVICE_HIDDEN=1` draft depths (fresh device buffers in and
+    out), the fused `HALO_MTP_CHAIN` tick, tree depth 1 (Full logits), batched drafts of several sequences.
+    Bit for bit the plain model: VulkanSpec.ReplayedMtpDraftsAreBitwiseThePlainMtpForward (48 steps: tokens and
+    hidden rows changing every step, MTP KV rollbacks, two table growths, each key field changed alone, a
+    Full-logits step on the plain path; argmax bits, hidden rows, cost, MTP KV rows; a want_hidden-less step replays
+    and hands out no hidden; drop_replays / drop_mtp_replays), VulkanSpec.ReplayedVerifyStepsAreBitwiseThePlainSpeculator
+    (its host per-depth runs now draft through the kept MTP recordings: drafts, tokens, per-tick cost and state as
+    before, some drafts replay), VulkanEngine.ReplayDecodeWithMtpDraftsIsBitwiseThePlainEngineAndDropsTheMtpRecordings
+    (k = 2, gate Always: the plain engine's output, drafts replay, `replay_mtp_kept` false after each retire), and
+    BackendLimits.ReplayDecodeOnTheCpuRecordsEveryMtpStepAndMatchesThePlainModel (CPU: every kept-shape step records
+    and matches). A key change can record twice before replaying: the first re-record allocates the buffers whose
+    size changed, and fresh buffers are zero-filled, so that recording is not replayable (the trunk's is the same).
+    20 hand mutants, 19 killed, 1 equivalent guard (the recording's forms flag: replay_decode needs replay_form, and the RoPE table cap that would turn a form off is out of reach in the tests) (~/.cache/halo-loop/q65mtpreplay/mutants.py). tok/s not measured.
+    **Next slice:** (3e) the fused `HALO_MTP_CHAIN` tick (`mtp_draft_chain_verify`: one recording for draft chain +
+    verify; the chain's per-depth MTP lengths need words like slice 3d-ii-a's), then the `HALO_MTP_DEVICE_HIDDEN`
+    draft depths (a fixed device hidden buffer in and out of the kept one-row recording).
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -587,8 +612,9 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   the default path only pushes a few more words per dispatch.
   Slices 3b + 3c, decode-step replay (2026-12-05): `--variants plain,replay-decode` (`HALO_REPLAY_DECODE=1`, MTP off),
   `--repeat 3`: tok/s and host time per token (record vs replay) against `plain`.
-  Slice 3d-i, verify-step replay with MTP on (2026-12-05): `--variants replay-mtp` against the MTP baseline,
-  `--repeat 3` (only the verify forwards replay; the draft forwards still record).
+  Slice 3d-i, verify-step replay with MTP on (2026-12-05), and slice 3d-ii-b, the per-depth draft steps replay too
+  (2026-12-05): `--variants replay-mtp` against the MTP baseline, `--repeat 3` (verify and host-hidden draft
+  forwards replay; `EngineStats::replay_mtp_replayed` / `replay_replayed` show how many).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their
