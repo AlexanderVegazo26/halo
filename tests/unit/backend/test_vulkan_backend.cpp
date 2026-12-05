@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -2200,4 +2201,192 @@ TEST(VulkanBackend, AttentionReplayFormValidation) {
     a.q_offset_word = dev_word;
     a.replay_rows = cap;
     expect_code([&] { p.vk->attention(*d.s, a); }, halo::ErrorCode::Unsupported, "Vulkan: device-resident length word");
+}
+
+// next.md step 4, slice 2 at the backend level: StateRing::live_word for the recurrent GDN and the conv. The
+// ring's live slot lives in a step import, so a replayed recording reads and writes the slab slots the caller
+// stored there and refreshed since: each replay over rewritten inputs, a reset slab and a refreshed live word
+// gives out and the whole slab bit for bit as a push-constant ring call at the same live slot on the same
+// backend, and a replayed slot past the ring fails at that replay's wait() (the op's status word) and writes no
+// slab slot.
+namespace {
+constexpr std::uint32_t kRingP = 4, kRingT = 2, kRingSlots = 2, kRingNv = 2, kRingD = 16, kRingC = 24, kRingK = 4;
+std::size_t ring_slab_floats(bool gdn) {
+    return std::size_t{kRingP} * (gdn ? std::size_t{kRingNv} * kRingD * kRingD : std::size_t{kRingK - 1} * kRingC);
+}
+std::size_t ring_out_floats(bool gdn) { return std::size_t{kRingT} * (gdn ? std::size_t{kRingNv} * kRingD : kRingC); }
+// The ring op's read-only inputs for `seed`: GDN q, k, v, g (< 0), beta (in (0, 1)); conv x, weight.
+std::vector<std::vector<float>> ring_inputs(bool gdn, std::uint32_t seed) {
+    if (!gdn) return {randn(std::size_t{kRingT} * kRingC, seed), randn(std::size_t{kRingC} * kRingK, seed + 1)};
+    std::vector<float> g = randn(std::size_t{kRingT} * kRingNv, seed + 3), beta = randn(std::size_t{kRingT} * kRingNv, seed + 4);
+    for (float& e : g) e = -0.1f - std::abs(e);
+    for (float& e : beta) e = 1.0f / (1.0f + std::exp(-e));
+    return {randn(std::size_t{kRingT} * kRingD, seed), randn(std::size_t{kRingT} * kRingD, seed + 1),
+            randn(std::size_t{kRingT} * kRingNv * kRingD, seed + 2), g, beta};
+}
+void ring_op(hb::Backend& be, hb::Stream& s, bool gdn, const std::vector<hb::TensorRef>& in, hb::TensorRef slab,
+             hb::TensorRef out, const hb::StateRing& ring, hb::GdnForm form = hb::GdnForm::Recurrent,
+             std::uint32_t kernel = kRingK) {
+    if (gdn) {
+        hb::GdnArgs a;
+        a.form = form;
+        a.q = in[0];
+        a.k = in[1];
+        a.v = in[2];
+        a.g = in[3];
+        a.beta = in[4];
+        a.state = slab;
+        a.out = out;
+        a.n_k = 1;
+        a.n_v = kRingNv;
+        a.d_k = kRingD;
+        a.d_v = kRingD;
+        a.n_tokens = kRingT;
+        a.n_slots = kRingSlots;
+        a.ring = ring;
+        be.gated_delta_rule(s, a);
+        return;
+    }
+    be.conv1d_silu(s, hb::Conv1dArgs{in[0], in[1], slab, out, {}, kRingT, kRingC, kernel, kRingSlots, ring});
+}
+std::vector<hb::TensorRef> put_all(Dev& d, const std::vector<std::vector<float>>& vs) {
+    std::vector<hb::TensorRef> r;
+    r.reserve(vs.size());
+    for (const auto& v : vs) r.push_back(d.put(v));
+    return r;
+}
+}  // namespace
+
+TEST(VulkanBackend, RingReplayFormRunsAtTheRefreshedLiveSlot) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    for (const bool gdn : {true, false}) {
+        const std::string who = gdn ? "GATED_DELTANET" : "CONV1D_SHORT";
+        const std::vector<float> slab0 = randn(ring_slab_floats(gdn), 200);
+        const std::size_t on = ring_out_floats(gdn), sn = slab0.size();
+        // A push-constant ring call at `live` over slab0 and ring_inputs(seed): {out, slab}.
+        const auto push_ref = [&](hb::Backend& be, std::uint32_t live, std::uint32_t seed) {
+            Dev c(be);
+            const std::vector<hb::TensorRef> in = put_all(c, ring_inputs(gdn, seed));
+            const hb::TensorRef slab = c.put(slab0), out = c.zeros(on * 4);
+            ring_op(be, *c.s, gdn, in, slab, out, hb::StateRing{kRingP, live});
+            std::vector<float> o = c.get<float>(out, on);
+            return std::pair{std::move(o), c.get<float>(slab, sn)};
+        };
+
+        // The CPU backend's replay form runs at the word's slot.
+        {
+            Dev c(*p.cpu);
+            const std::vector<std::int32_t> word{2};
+            const std::vector<hb::TensorRef> in = put_all(c, ring_inputs(gdn, 210));
+            const hb::TensorRef slab = c.put(slab0), out = c.zeros(on * 4);
+            ring_op(*p.cpu, *c.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, c.import_step(std::as_bytes(std::span(word)))});
+            const auto want = push_ref(*p.cpu, 2, 210);
+            EXPECT_TRUE(bitwise(c.get<float>(out, on), want.first, who + ": CPU replay-form out at live word 2"));
+            EXPECT_TRUE(bitwise(c.get<float>(slab, sn), want.second, who + ": CPU replay-form slab at live word 2"));
+        }
+
+        // Vulkan: one recording, replayed at refreshed live words over rewritten inputs and a reset slab.
+        hb::Backend& be = *p.vk;
+        Dev d(be);
+        std::vector<std::int32_t> word{1};
+        const std::vector<hb::TensorRef> in = put_all(d, ring_inputs(gdn, 211));
+        const hb::TensorRef slab = d.put(slab0), out = d.put(std::vector<float>(on, 0.0f));
+        const hb::TensorRef rw = d.import_step(std::as_bytes(std::span(word)));
+        d.sync();
+        std::vector<float> got_out(on, -1.0f), got_slab(sn, -1.0f);
+        ring_op(be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, rw});
+        be.download(*d.s, out, std::as_writable_bytes(std::span(got_out)));
+        be.download(*d.s, slab, std::as_writable_bytes(std::span(got_slab)));
+        d.sync();
+        const auto check = [&](std::uint32_t live, std::uint32_t seed, const std::string& when) {
+            const auto want = push_ref(be, live, seed);
+            EXPECT_TRUE(bitwise(got_out, want.first, std::format("{} {}: out must equal a push ring call at live {}", who, when, live)));
+            EXPECT_TRUE(bitwise(got_slab, want.second,
+                                std::format("{} {}: every slab slot must equal a push ring call at live {}", who, when, live)));
+        };
+        check(1, 211, "recorded at live word 1");
+        ASSERT_TRUE(d.s->replayable()) << who << ": the ring op + downloads over filled buffers, completed through wait()";
+        // The wrap (final state and slots land in slab 0, 1), slot 0, then a middle slot.
+        for (const auto& [live, seed] : {std::pair<std::uint32_t, std::uint32_t>{3, 212}, {0, 213}, {2, 214}}) {
+            {
+                Dev w(be);  // another stream: d's recording stays the last one
+                const std::vector<std::vector<float>> vs = ring_inputs(gdn, seed);
+                for (std::size_t i = 0; i < vs.size(); ++i) be.upload(*w.s, in[i], std::as_bytes(std::span(vs[i])));
+                be.upload(*w.s, slab, std::as_bytes(std::span(slab0)));
+                w.sync();
+            }
+            word[0] = static_cast<std::int32_t>(live);
+            be.refresh_step_input(*rw.buffer);  // the kept recording reads the word on the device: not pinned
+            std::ranges::fill(got_out, -1.0f);
+            std::ranges::fill(got_slab, -1.0f);
+            d.s->replay();
+            d.s->wait();
+            check(live, seed, std::format("replay at refreshed live word {}", live));
+            EXPECT_TRUE(d.s->replayable()) << who << ": a clean replay keeps the recording replayable (live " << live << ")";
+        }
+        {
+            Dev w(be);
+            be.upload(*w.s, slab, std::as_bytes(std::span(slab0)));
+            w.sync();
+        }
+        word[0] = static_cast<std::int32_t>(kRingP);  // past the ring
+        be.refresh_step_input(*rw.buffer);
+        d.s->replay();
+        expect_code([&] { d.s->wait(); }, halo::ErrorCode::Kernel,
+                    who + ": replay at live word 4 = p: the op's status word must flag it");
+        Dev w(be);
+        EXPECT_TRUE(bitwise(w.get<float>(slab, sn), slab0, who + ": a replay at a live word past the ring writes no slab slot"));
+    }
+}
+
+// The ring replay form's argument rules, alike on the CPU and Vulkan backends.
+TEST(VulkanBackend, RingReplayFormValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+        for (const bool gdn : {true, false}) {
+            const std::string who = std::format("{} {}", hb::to_string(be->kind()), gdn ? "GATED_DELTANET" : "CONV1D_SHORT");
+            Dev d(*be);
+            const std::vector<hb::TensorRef> in = put_all(d, ring_inputs(gdn, 220));
+            const hb::TensorRef slab = d.put(randn(ring_slab_floats(gdn), 221)), out = d.zeros(ring_out_floats(gdn) * 4);
+            std::vector<std::int32_t> word{static_cast<std::int32_t>(kRingP - 1)};
+            const hb::TensorRef rw = d.import_step(std::as_bytes(std::span(word)));
+            d.sync();
+            ring_op(*be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, rw});
+            EXPECT_NO_THROW(d.sync()) << who << ": live word 3 = p - 1 is in range";
+            const auto refused = [&](const std::function<void()>& f, halo::ErrorCode code, const std::string& what) {
+                expect_code(f, code, std::format("{}: {}", who, what));
+                d.s->abort();
+            };
+            refused([&] { ring_op(*be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 1, rw}); }, halo::ErrorCode::Kernel,
+                    "ring.live 1 beside the live word");
+            for (const std::int32_t bad : {-1, static_cast<std::int32_t>(kRingP), 1 << 30}) {
+                word[0] = bad;
+                be->refresh_step_input(*rw.buffer);
+                refused([&] { ring_op(*be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, rw}); }, halo::ErrorCode::Kernel,
+                        std::format("live word {} outside [0, {})", bad, kRingP));
+            }
+            word[0] = 1;
+            be->refresh_step_input(*rw.buffer);
+            if (gdn) {
+                refused([&] { ring_op(*be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, rw}, hb::GdnForm::Chunked); },
+                        halo::ErrorCode::Unsupported, "chunked GDN with the live word");
+            } else {
+                refused([&] { ring_op(*be, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, rw}, hb::GdnForm::Recurrent, 1); },
+                        halo::ErrorCode::Kernel, "kernel_size 1 conv with the live word");
+            }
+        }
+    }
+    // Vulkan checks the word on the host: a device-only word is refused (both ops).
+    for (const bool gdn : {true, false}) {
+        Dev d(*p.vk);
+        const std::vector<hb::TensorRef> in = put_all(d, ring_inputs(gdn, 222));
+        const hb::TensorRef slab = d.put(randn(ring_slab_floats(gdn), 223)), out = d.zeros(ring_out_floats(gdn) * 4);
+        const hb::TensorRef dev_word = d.put(std::vector<std::int32_t>{0});
+        d.sync();
+        expect_code([&] { ring_op(*p.vk, *d.s, gdn, in, slab, out, hb::StateRing{kRingP, 0, dev_word}); },
+                    halo::ErrorCode::Unsupported,
+                    std::format("Vulkan {}: device-resident live word", gdn ? "GATED_DELTANET" : "CONV1D_SHORT"));
+    }
 }

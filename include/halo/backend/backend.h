@@ -337,9 +337,23 @@ struct GdnGateArgs {
 /// (never written), always writes the final state (logical slot 0) to slab[(live+1) mod p]
 /// and rollback slot s to slab[(live+1+s) mod p] for s < min(T, n_slots). Requires
 /// p >= 2, live < p and n_slots <= p - 1.
+/// Replay form (next.md step 4): live_word names one int32 word holding the live slot, read when
+/// the op runs instead of `live` (which must then be 0), so a replayed recording reads and writes
+/// the slab slots the caller stored there since (a step import rewritten with
+/// refresh_step_input). The word must hold a slot in [0, p) when the op is recorded (else
+/// Error(Kernel), checked on the host: the CPU backend then runs at that slot; Vulkan checks the
+/// word on the host when the op is recorded, so it must be a read-only host import, then reads it
+/// on the device when the op runs: a replay at a slot >= p writes no state, slot or out element
+/// and fails at that stream's wait() through the op's status word). The host check reads the
+/// caller's bytes: rewrite the word only together with refresh_step_input, or the device runs at
+/// the old slot. The word must not overlap the slab or out. Only the recurrent GATED_DELTANET and
+/// a CONV1D_SHORT with kernel_size >= 2 (a kernel-1 conv has no state) have this form: the chunked
+/// GDN refuses it (Error(Unsupported)), the kernel-1 conv too (Error(Kernel)). HIP:
+/// Error(Unsupported).
 struct StateRing {
     std::uint32_t p = 0;
     std::uint32_t live = 0;
+    TensorRef live_word{};  ///< replay form: one int32 live slot (see above); empty = `live`
 };
 
 /// CONV1D_SHORT (cpu::causal_conv1d_silu). x, out: n_tokens rows of [channels]; weight:

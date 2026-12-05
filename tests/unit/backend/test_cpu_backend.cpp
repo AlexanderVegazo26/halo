@@ -558,6 +558,85 @@ TEST_F(CpuBackendTest, AttentionReplayFormAttendsTheWordsLengthAndValidates) {
     expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "q_offset_word inside out", "overlap");
 }
 
+// StateRing::live_word (next.md step 4): the CPU backend runs a ring GDN / conv at the word's live slot when the
+// op runs, bit for bit as the push-constant ring.live, and refuses the form's bad arguments. (The Vulkan replays
+// are pinned in test_vulkan_backend.cpp; this runs without a GPU.)
+TEST_F(CpuBackendTest, RingReplayFormRunsAtTheWordsLiveSlotAndValidates) {
+    constexpr std::uint32_t P = 4, T = 2, n_slots = 2, nv = 2, d = 8, C = 12, K = 4;
+    for (const bool gdn : {true, false}) {
+        const char* who = gdn ? "GATED_DELTANET" : "CONV1D_SHORT";
+        const std::size_t state = gdn ? std::size_t{nv} * d * d : std::size_t{K - 1} * C;
+        const std::size_t out_n = gdn ? std::size_t{T} * nv * d : std::size_t{T} * C;
+        const std::vector<float> slab0 = rnd(P * state, 60);
+        auto q = rnd(T * d, 61), k = rnd(T * d, 62), v = rnd(T * nv * d, 63), g = rnd(T * nv, 64, -1.0f, -0.1f),
+             beta = rnd(T * nv, 65, 0.1f, 0.9f), x = rnd(T * C, 66), w = rnd(C * K, 67);
+        std::vector<float> slab_a, slab_b, out_a(out_n), out_b(out_n);
+        std::vector<std::int32_t> word{0};
+        const TensorRef rw = imp(word);
+        const auto run = [&](std::vector<float>& slab, std::vector<float>& out, const StateRing& ring,
+                             GdnForm form = GdnForm::Recurrent, std::uint32_t kernel = K) {
+            if (gdn) {
+                GdnArgs a;
+                a.form = form;
+                a.q = imp(q);
+                a.k = imp(k);
+                a.v = imp(v);
+                a.g = imp(g);
+                a.beta = imp(beta);
+                a.state = imp(slab);
+                a.out = imp(out);
+                a.n_k = 1;
+                a.n_v = nv;
+                a.d_k = d;
+                a.d_v = d;
+                a.n_tokens = T;
+                a.n_slots = n_slots;
+                a.ring = ring;
+                be->gated_delta_rule(*st, a);
+                return;
+            }
+            be->conv1d_silu(*st, Conv1dArgs{imp(x), imp(w), imp(slab), imp(out), {}, T, C, kernel, n_slots, ring});
+        };
+        for (const std::int32_t live : {1, 3, 0}) {  // 3: the final state and slots wrap to slab 0, 1
+            slab_a = slab0;
+            slab_b = slab0;
+            std::ranges::fill(out_a, -1.0f);
+            std::ranges::fill(out_b, -2.0f);
+            word[0] = live;
+            run(slab_a, out_a, StateRing{P, static_cast<std::uint32_t>(live)});
+            run(slab_b, out_b, StateRing{P, 0, rw});
+            EXPECT_TRUE(bitwise(out_b, out_a)) << who << ": replay form at live word " << live << " vs push ring.live";
+            EXPECT_TRUE(bitwise(slab_b, slab_a)) << who << ": slab after live word " << live << " vs push ring.live";
+        }
+        slab_b = slab0;
+        word[0] = 2;
+        expect_code(ErrorCode::Kernel, [&] { run(slab_b, out_b, StateRing{P, 1, rw}); }, "ring.live beside the word",
+                    "must be 0");
+        for (const std::int32_t bad : {-1, std::int32_t{P}, 1 << 30}) {
+            word[0] = bad;
+            expect_code(ErrorCode::Kernel, [&] { run(slab_b, out_b, StateRing{P, 0, rw}); }, "live word outside [0, 4)",
+                        "outside");
+        }
+        EXPECT_TRUE(bitwise(slab_b, slab0)) << who << ": a refused live word writes no slab slot";
+        word[0] = 1;
+        if (gdn) {
+            expect_code(ErrorCode::Unsupported, [&] { run(slab_b, out_b, StateRing{P, 0, rw}, GdnForm::Chunked); },
+                        "chunked GDN with the word", "no replay form");
+        } else {
+            expect_code(ErrorCode::Kernel, [&] { run(slab_b, out_b, StateRing{P, 0, rw}, GdnForm::Recurrent, 1); },
+                        "kernel_size 1 conv with the word", "kernel_size >= 2");
+        }
+        // The word must not overlap the slab or out (both written after it is read).
+        std::ranges::fill(out_b, 0.0f);  // out's first word reads as slot 0
+        expect_code(ErrorCode::Kernel,
+                    [&] { run(slab_b, out_b, StateRing{P, 0, TensorRef{imp(out_b).buffer, 0, 4, 0}}); },
+                    "live word inside out", "overlap");
+        expect_code(ErrorCode::Kernel,
+                    [&] { run(slab_b, out_b, StateRing{P, 0, TensorRef{imp(slab_b).buffer, 0, 4, 0}}); },
+                    "live word inside the slab", "overlap");
+    }
+}
+
 TEST_F(CpuBackendTest, LmHeadAcrossSlabsEqualsMatmulArgmaxAndNaNPoisonsOnlyItsRow) {
     const std::size_t V = 8192 + 900, E = 16, n = 3;
     auto w = rnd(V * E, 28), x = rnd(n * E, 29);

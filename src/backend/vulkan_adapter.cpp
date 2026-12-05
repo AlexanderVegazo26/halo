@@ -416,6 +416,28 @@ void check_status(const StatusRef& s, OpId op) {
                op_name(op));
 }
 
+/// StateRing::live_word (next.md step 4): checks the word on the host when the op is recorded (ring.live 0, a
+/// read-only host import holding a slot in [0, ring.p)) and returns the 4-byte view the device reads when the
+/// dispatch runs; empty without a word. (The word cannot overlap the slab or out: a read-only host import is never
+/// written.)
+hv::BufferView ring_live_word(const Resolver& r, const StateRing& ring) {
+    if (ring.live_word.empty()) return {};
+    HALO_CHECK(ring.live == 0, ErrorCode::Kernel,
+               "{}: with ring.live_word the live slot is read from it; ring.live must be 0, got {}", r.op(), ring.live);
+    const Ref w = r.get(ring.live_word, 1, 4, 4, Access::Read, "ring.live_word");
+    HALO_CHECK(w.buf->ro_host() != nullptr, ErrorCode::Unsupported,
+               "{}: the vulkan backend checks the live slot on the host; ring.live_word must be a read-only host import "
+               "(import_host_readonly or import_step_readonly)",
+               r.op());
+    std::int32_t live = 0;
+    std::memcpy(&live, w.buf->ro_host() + w.begin, 4);
+    HALO_CHECK(live >= 0 && std::uint64_t(live) < ring.p, ErrorCode::Kernel,
+               "{}: live slot word {} is outside [0, ring.p {})", r.op(), live, ring.p);
+    hv::BufferView v = w.view;
+    v.bytes = 4;  // the device reads exactly the one word
+    return v;
+}
+
 std::uint64_t weight_row_bytes(DType t, std::uint32_t cols) { return hv::matvec_row_bytes(t, cols); }
 
 // Gemv: id 0 = the raw GGUF block layout; id kGemvRepacked = the planar layout of
@@ -716,6 +738,9 @@ public:
             r.no_overlap(out, slab);
             r.no_overlap(slab, x);
             r.no_overlap(slab, w);
+            HALO_CHECK(a.ring->live_word.empty() || K >= 2, ErrorCode::Kernel,
+                       "CONV1D_SHORT: a kernel_size 1 conv has no state; ring.live_word needs kernel_size >= 2");
+            const hv::BufferView live_word = ring_live_word(r, *a.ring);
             if (T == 0 || C == 0) return;
             hv::Conv1dArgs c;
             c.x = x.view;
@@ -727,6 +752,10 @@ public:
             c.kernel = K;
             c.n_slots = a.n_slots;
             c.ring = hv::GdnRing{a.ring->p, a.ring->live};
+            if (!live_word.empty()) {
+                c.live_word = live_word;
+                c.live_status = st.status_word("CONV1D_SHORT");
+            }
             ops_.causal_conv1d_silu(st.s(), c);
             return;
         }
@@ -789,6 +818,9 @@ public:
                        "GATED_DELTANET: with a state ring, state_slots is derived from the slab and must be empty");
             for (const Ref* i : {&q, &k, &v, &g, &beta}) r.no_overlap(slab, *i);
             r.no_overlap(out, slab);
+            HALO_CHECK(a.ring->live_word.empty() || !chunked, ErrorCode::Unsupported,
+                       "GATED_DELTANET: the chunked form has no replay form (ring.live_word must be empty)");
+            const hv::BufferView live_word = ring_live_word(r, *a.ring);
             if (T == 0) return;
             hv::GdnDecodeArgs d;
             d.q = q.view;
@@ -807,6 +839,10 @@ public:
             d.qk_l2norm = a.qk_l2norm;
             d.q_scale = a.q_scale;
             d.ring = hv::GdnRing{a.ring->p, a.ring->live};
+            if (!live_word.empty()) {
+                d.live_word = live_word;
+                d.live_status = st.status_word("GATED_DELTANET");
+            }
             if (!chunked) {
                 ops_.gated_delta_rule_decode(st.s(), d);
                 return;

@@ -677,6 +677,8 @@ public:
         r.no_overlap(out, x);
         r.no_overlap(out, w);
         if (a.ring) {
+            HALO_CHECK(a.ring->live_word.empty(), ErrorCode::Unsupported,
+                       "CONV1D_SHORT: the ring replay form (ring.live_word) is implemented only on the CPU and Vulkan backends");
             // ADR-001 §5.3: conv_state is the whole slab of P dense conv states.
             const std::uint64_t state_floats = mul_u64(K - 1, C, r.op(), "conv_state");
             const Operand slab = r.flat(a.conv_state, mul_u64(mul_u64(a.ring->p, state_floats, r.op(), "slab"), kF32,
@@ -748,6 +750,8 @@ public:
         const Operand beta = r.f32(a.beta, T, a.n_v, Access::Read, "beta");
         const Operand out = r.f32(a.out, T, v_cols, Access::Write, "out");
         if (a.ring) {
+            HALO_CHECK(a.ring->live_word.empty(), ErrorCode::Unsupported,
+                       "GATED_DELTANET: the ring replay form (ring.live_word) is implemented only on the CPU and Vulkan backends");
             // ADR-001 §5.3: state is the whole slab of P dense states; the kernels derive
             // input/output/slot regions from the ring.
             const Operand slab = r.flat(a.state, mul_u64(a.ring->p, state_bytes, r.op(), "slab"), kF32, Access::Write,

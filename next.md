@@ -282,8 +282,26 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     which the empty status view's own check repeats; word offset 0 on RADV, alignment 4;
     ~/.cache/halo-loop/q65ring/mutants.py). Not yet exposed through the backend's GDN/conv ring args; nothing passes
     it yet; tok/s not measured (default path unchanged).
-    **Next slices:** (2, rest) the ring live word through the backend (`backend::` GDN decode / conv ring args, CPU
-    reads the word, Vulkan passes it on, HIP refuses); (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Done 2026-12-05, the ring live word through the backend:** `backend::StateRing::live_word` (one int32 word, a
+    step import the caller rewrites and refreshes with `refresh_step_input`) is the ring's replay form for
+    `GdnArgs` and `Conv1dArgs`: `ring.live` must be 0, the word's value must lie in [0, p) when the op is recorded,
+    and the word must not overlap the slab or out (Error(Kernel) on both backends); the chunked GDN refuses it
+    (Error(Unsupported)), a kernel_size 1 conv too (Error(Kernel): it has no state). The CPU backend runs the ring at
+    the word's slot; the Vulkan adapter checks the word on the host (a read-only host import, Error(Unsupported)
+    otherwise) and passes it to `vulkan::GdnDecodeArgs::live_word` / `vulkan::Conv1dArgs::live_word` with a fresh
+    status word, so a replay reads and writes the refreshed slot and a replayed slot >= p writes no slab slot and
+    fails at that replay's `wait()`; HIP refuses the form (Error(Unsupported)). One recording replayed at refreshed
+    live words (the wrap p - 1, slot 0, a middle slot) over rewritten inputs and a reset slab equals a push-constant
+    ring call at the same live slot bit for bit, out and every slab slot, for both ops
+    (VulkanBackend.RingReplayFormRunsAtTheRefreshedLiveSlot, VulkanBackend.RingReplayFormValidation;
+    CpuBackendTest.RingReplayFormRunsAtTheWordsLiveSlotAndValidates runs without a GPU). 21 hand mutants, 13
+    killed, 8 equivalent (range/negative checks the CPU ring kernels and the uint64 cast repeat; `ring.live` 0,
+    chunked and kernel-1 checks the Vulkan op level repeats; the 4-byte view of a 4-byte import;
+    ~/.cache/halo-loop/q65ringbe/mutants.py). Not covered here: the HIP refusal (no HIP build on this machine), and
+    a refused record-time word leaves its step import marked busy until the stream's `abort()`/`wait()` (the same
+    as KV_WRITE's start word and ATTENTION's length word). Nothing passes it yet; tok/s not measured (default path
+    unchanged).
+    **Next slices:** (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 

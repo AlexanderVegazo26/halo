@@ -179,6 +179,23 @@ void check_status(const StatusRef& s, OpId op) {
                op_name(op));
 }
 
+/// StateRing::live_word (next.md step 4): the slot a ring op runs at now. Empty word = ring.live; otherwise
+/// ring.live must be 0 and the word's value, read now, must lie in [0, ring.p). The word must not overlap the
+/// slab or out (it is read before they are written).
+std::uint32_t ring_live(const Resolver& r, const StateRing& ring, const Operand& slab, const Operand& out) {
+    if (ring.live_word.empty()) return ring.live;
+    HALO_CHECK(ring.live == 0, ErrorCode::Kernel,
+               "{}: with ring.live_word the live slot is read from it; ring.live must be 0, got {}", r.op(), ring.live);
+    const Operand w = r.get(ring.live_word, 1, 4, 4, Access::Read, "ring.live_word");
+    r.no_overlap(slab, w);
+    r.no_overlap(out, w);
+    std::int32_t live = 0;
+    std::memcpy(&live, w.base, 4);
+    HALO_CHECK(live >= 0 && std::uint64_t(live) < ring.p, ErrorCode::Kernel,
+               "{}: live slot word {} is outside [0, ring.p {})", r.op(), live, ring.p);
+    return static_cast<std::uint32_t>(live);
+}
+
 void check_nonzero(std::uint64_t v, const char* op, const char* what) {
     HALO_CHECK(v > 0, ErrorCode::Kernel, "{}: {} is 0", op, what);
 }
@@ -411,8 +428,10 @@ public:
             r.no_overlap(slab, x);
             r.no_overlap(slab, w);
             r.no_overlap(out, slab);
-            const cpu::StateRingView ring{std::span<float>(slab.wf(), slab.extent / kF32), a.ring->p, a.ring->live,
-                                          a.n_slots};
+            HALO_CHECK(a.ring->live_word.empty() || K >= 2, ErrorCode::Kernel,
+                       "CONV1D_SHORT: a kernel_size 1 conv has no state; ring.live_word needs kernel_size >= 2");
+            const std::uint32_t live = ring_live(r, *a.ring, slab, out);
+            const cpu::StateRingView ring{std::span<float>(slab.wf(), slab.extent / kF32), a.ring->p, live, a.n_slots};
             cpu::causal_conv1d_silu(crows(x, T, C), crows(w, C, K), ring, wrows(out, T, C), pool_);
             return;
         }
@@ -459,8 +478,10 @@ public:
                        "GATED_DELTANET: with a state ring, state_slots is derived from the slab and must be empty");
             for (const Operand* i : {&q, &k, &v, &g, &beta}) r.no_overlap(slab, *i);
             r.no_overlap(out, slab);
-            const cpu::StateRingView ring{std::span<float>(slab.wf(), slab.extent / kF32), a.ring->p, a.ring->live,
-                                          a.n_slots};
+            HALO_CHECK(a.ring->live_word.empty() || a.form != GdnForm::Chunked, ErrorCode::Unsupported,
+                       "GATED_DELTANET: the chunked form has no replay form (ring.live_word must be empty)");
+            const std::uint32_t live = ring_live(r, *a.ring, slab, out);
+            const cpu::StateRingView ring{std::span<float>(slab.wf(), slab.extent / kF32), a.ring->p, live, a.n_slots};
             if (a.form == GdnForm::Chunked) {
                 cpu::gated_delta_rule_chunked(dims, in, ring, wrows(out, T, v_cols), qk, a.chunk_size, pool_);
             } else {
