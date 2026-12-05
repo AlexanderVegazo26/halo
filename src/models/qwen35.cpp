@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -221,7 +222,11 @@ bool fuse_norm = false;
     bool replay_decode = false;
     mutable std::mutex replay_mu;  // forward() only try_locks it: a busy cache means the plain path
     mutable std::shared_ptr<DecodeReplay> decode_replay;  // shared_ptr: deletable while DecodeReplay is incomplete
-    mutable ReplayStats replay_stats;
+    // replay_stats() reads these without replay_mu, so a stats reader (e.g. a /metrics scrape) never waits for a
+    // decode step nor makes forward()'s try_lock fall back to the plain path.
+    mutable std::atomic<std::uint64_t> replay_recorded{0};
+    mutable std::atomic<std::uint64_t> replay_replayed{0};
+    mutable std::atomic<bool> replay_kept{false};
 
     std::unique_ptr<backend::Stream> acquire_stream() const {
         if (reuse_streams) {
@@ -1639,7 +1644,7 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
             out.cost = c.cost;
             out.cost.kv_bytes = out.cost.kv_bytes - rec.kv_bytes + now.kv_bytes;
             out.cost.activation_bytes = out.cost.activation_bytes - rec.activation_bytes + now.activation_bytes;
-            ++I.replay_stats.replayed;
+            I.replay_replayed.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         // Record (again): the previous recording's buffers are handed out again, so this one zero-fills none of
@@ -1660,9 +1665,11 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
         c.forms = (n_attn == 0 || (!c.tr.seqs[0].row_word.empty() && c.tr.replay_positions > 0)) &&
                   (!any_gdn || !c.tr.gseqs[0].live_word.empty());
-        ++I.replay_stats.recorded;
+        I.replay_recorded.fetch_add(1, std::memory_order_relaxed);
+        I.replay_kept.store(true, std::memory_order_relaxed);
     } catch (...) {
         slot.reset();  // aborts the stream; the next decode step records afresh
+        I.replay_kept.store(false, std::memory_order_relaxed);
         throw;
     }
 }
@@ -2016,14 +2023,17 @@ void Qwen35::forward(std::span<const SeqStep> steps, StepResult& out, const Forw
     commit_forward(steps);
 }
 
-ReplayStats Qwen35::replay_stats() const {
-    const std::lock_guard<std::mutex> lk(impl_->replay_mu);
-    return impl_->replay_stats;
+ReplayStats Qwen35::replay_stats() const noexcept {
+    return {.recorded = impl_->replay_recorded.load(std::memory_order_relaxed),
+            .replayed = impl_->replay_replayed.load(std::memory_order_relaxed),
+            .kept = impl_->replay_kept.load(std::memory_order_relaxed)};
 }
 
-void Qwen35::drop_replays() const {
+void Qwen35::drop_replays(const kv_cache::SequenceKv* only) const {
     const std::lock_guard<std::mutex> lk(impl_->replay_mu);
+    if (!impl_->decode_replay || (only != nullptr && impl_->decode_replay->kv != only)) return;
     impl_->decode_replay.reset();
+    impl_->replay_kept.store(false, std::memory_order_relaxed);
 }
 
 Qwen35::~Qwen35() = default;

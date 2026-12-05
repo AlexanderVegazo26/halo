@@ -173,7 +173,7 @@ SPEED_FLAGS = (
     "HALO_STREAM_REUSE", "HALO_MTP_DEVICE_HIDDEN", "HALO_MTP_CHAIN", "HALO_MTP_TREE",
     "HALO_FUSE_GEMV", "HALO_FUSE_NORM", "HALO_COOPMAT", "HALO_REPACK", "HALO_KV_FP16",
     "HALO_KV_TYPE", "HALO_NGRAM_DRAFT", "HALO_VK_GEMV_WG", "HALO_VK_SYNC_EVERY", "HALO_VK_OP_TIMINGS",
-    "HALO_VK_PUSH_DESCRIPTORS",
+    "HALO_VK_PUSH_DESCRIPTORS", "HALO_REPLAY_DECODE",
 )
 
 
@@ -201,6 +201,8 @@ VARIANTS = (
     Variant("push-descriptors", "4", {"HALO_VK_PUSH_DESCRIPTORS": "1"}),
     Variant("mtp-device-hidden", "4", {"HALO_MTP_DEVICE_HIDDEN": "1"}),
     Variant("mtp-chain", "4", {"HALO_MTP_CHAIN": "1"}),
+    # Plain decode (MTP off) replaying its kept recording: compare with "plain", not the MTP baseline.
+    Variant("replay-decode", "4", {"HALO_REPLAY_DECODE": "1"}, ("--mtp-draft", "0")),
     Variant("mtp-tree", "5", {"HALO_MTP_TREE": "1"}),
     Variant("fuse-gemv", "6", {"HALO_FUSE_GEMV": "all"}),
     Variant("coopmat", "7", {"HALO_COOPMAT": "1"}, bitwise=False),

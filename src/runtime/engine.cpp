@@ -305,6 +305,11 @@ private:
         const char* e = std::getenv("HALO_NGRAM_DRAFT");
         return e != nullptr && e[0] == '1';
     }());
+    /// Decode-step replay (opt-in: CpuEngineOptions::replay_decode, else HALO_REPLAY_DECODE=1; next.md step 4).
+    bool replay_decode_ = opts_.replay_decode.value_or([] {
+        const char* e = std::getenv("HALO_REPLAY_DECODE");
+        return e != nullptr && e[0] == '1';
+    }());
     std::size_t threads_ = 1;
     std::size_t gdn_chunk_ = 64;
     std::size_t prefill_chunk_ = 256;
@@ -391,6 +396,7 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
     models::Qwen35Options mo;
     mo.gdn_chunk = gdn_chunk_;
     mo.valid_vocab = tok_->vocab_size();
+    mo.replay_form = mo.replay_decode = replay_decode_;
     if (cpu_path) {
         model_ = std::make_unique<models::Qwen35>(*nm_, pool_.get(), mo);
     } else {
@@ -404,6 +410,13 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
 #endif
         }
         HALO_INFO("runtime", "backend '{}' selected; GDN + KV state is device-resident (WS-BI-2)", cfg_.backend);
+        // The replay forms exist on the CPU and Vulkan backends only (Qwen35 refuses HIP with Unsupported): name
+        // the knob instead, the way the other opt-in contradictions below are refused.
+        HALO_CHECK(!replay_decode_ || backend_->kind() == backend::Kind::Vulkan || backend_->kind() == backend::Kind::Cpu,
+                   ErrorCode::Config,
+                   "HALO_REPLAY_DECODE=1 (decode-step replay) is implemented only on the Vulkan and CPU backends; this run "
+                   "uses the {} backend (unset the variable or select --backend vulkan)",
+                   backend::to_string(backend_->kind()));
         model_ = std::make_unique<models::Qwen35>(*nm_, *backend_, mo);
     }
     const auto piece = [&](std::optional<std::int32_t> id) { return id ? tok_->token_to_piece(*id) : std::string(); };
@@ -454,6 +467,15 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
                    "(HALO_KV_FP16 / HALO_KV_TYPE): unset one of them",
                    backend::to_string(kv_type));
         HALO_INFO("runtime", "KV cache stored as {} (opt-in)", backend::to_string(kv_type));
+    }
+    if (replay_decode_ && max_draft_ > 0) {
+        // MTP decode ticks verify drafts (rollback slots), a shape the kept recording does not cover yet (next.md
+        // step 4 slice 3d): every forward pays for the replay forms and nothing replays.
+        HALO_WARN("runtime", "HALO_REPLAY_DECODE=1 replays plain decode steps only; with MTP drafting on (--mtp-draft {}) "
+                  "nothing replays yet: use --mtp-draft 0 to measure it",
+                  max_draft_);
+    } else if (replay_decode_) {
+        HALO_INFO("runtime", "plain decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in)");
     }
     pr.kv_dtype = kv_type == backend::KvType::F16 ? memory::DtypeSize::f16()
                   : kv_type == backend::KvType::Q8 ? memory::DtypeSize{"q8_kv", 32, 36}  // [fp32 scale | 32 x int8]
@@ -666,8 +688,13 @@ CpuEngine::~CpuEngine() {
 }
 
 EngineStats CpuEngine::stats() const {
+    const models::ReplayStats rs = model_->replay_stats();  // lock-free: never waits for or disturbs a forward
     const std::lock_guard lk(mu_);
     EngineStats s = stats_;
+    s.replay_decode = model_->replay_decode();
+    s.replay_recorded = rs.recorded;
+    s.replay_replayed = rs.replayed;
+    s.replay_kept = rs.kept;
     s.queued_requests = pending_.size();
     // What is actually in effect (not what was requested): the live pool and model.
     s.threads = static_cast<std::uint32_t>(pool_ != nullptr ? pool_->size() : 0);
@@ -1404,6 +1431,16 @@ void CpuEngine::retire(Active& a, FinishReason why, std::string error) noexcept 
     }
     if (!cached) ckpts_->erase_owner(a.r->id);
     seq.reset();
+    // The kept decode recording (replay_decode) holds device buffers and binds this sequence's KV pool and GDN slab:
+    // free it with the sequence (another sequence's recording stays). Memory only: if dropping fails, a later replay
+    // still matches only the same pool, slab and block-table storage, and re-reads the block table every step.
+    try {
+        model_->drop_replays(&seq.kv);
+    } catch (const std::exception& e) {  // std::system_error from the replay mutex
+        HALO_WARN("runtime", "decode replay not dropped: {}", e.what());
+    } catch (...) {
+        HALO_WARN("runtime", "decode replay not dropped: unknown exception");
+    }
     free_slots_.push_back(a.slot);  // capacity reserved at construction: no allocation
     try {
         // Before the done event: a caller that returns from generate() never sees its own

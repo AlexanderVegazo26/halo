@@ -159,6 +159,11 @@ struct EngineStats {
     std::uint64_t ngram_accepted_draft_tokens = 0;
     std::uint32_t last_tick_weight_passes = 0;     ///< trunk + MTP weight passes of the last tick
     std::uint64_t last_tick_predicted_bytes = 0;   ///< cost-model weight bytes of the last tick (D-011)
+    // Additive (next.md step 4 slice 3c): CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE (zeros when off).
+    bool replay_decode = false;                    ///< plain decode steps keep and replay their recording
+    std::uint64_t replay_recorded = 0;             ///< decode steps recorded into the kept recording
+    std::uint64_t replay_replayed = 0;             ///< decode steps run by replaying it (never on the CPU)
+    bool replay_kept = false;                      ///< a decode recording is kept now (dropped when a sequence retires)
     // Additive (WS-G M4): kernel configuration in effect and where it came from (TRD §56).
     std::uint32_t threads = 0;                     ///< worker thread-pool size
     std::uint32_t gdn_chunk = 0;                   ///< chunked-GDN prefill chunk

@@ -992,6 +992,134 @@ TEST_F(VulkanEngine, TreeVerificationWithAnFp16OrQ8KvCacheIsRefusedAtCreation) {
 }
 
 
+// ---- decode-step replay through the engine (next.md step 4 slice 3c) -------------------------
+// CpuEngineOptions::replay_decode (HALO_REPLAY_DECODE=1) turns on Qwen35Options::replay_form + replay_decode:
+// a plain decode tick (one sequence, one token, no drafts) replays the kept recording instead of recording the
+// forward again. The engine must produce the plain engine's tokens bit for bit, actually replay on Vulkan, and
+// drop the kept recording when a sequence retires (the next request records first, then replays again).
+
+namespace {
+
+/// Engine with MTP drafting off (plain decode ticks only) and replay_decode set as given.
+std::unique_ptr<Engine> make_replay(const char* backend, std::optional<bool> replay) {
+    EngineConfig c = base_cfg();
+    c.backend = backend;
+    c.mtp_enabled = false;
+    c.mtp_max_draft = 0;
+    CpuEngineOptions o;
+    o.replay_decode = replay;
+    return make(o, c);
+}
+
+}  // namespace
+
+TEST_F(VulkanEngine, ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTicks) {
+#if defined(HALO_TEST_VULKAN)
+    std::unique_ptr<Engine> plain;
+    std::unique_ptr<Engine> rep;
+    try {
+        plain = make_replay("vulkan", false);
+        rep = make_replay("vulkan", true);
+    } catch (const halo::Error& x) {
+        if (x.code() == halo::ErrorCode::Device || x.code() == halo::ErrorCode::Unsupported) {
+            GTEST_SKIP() << "no Vulkan device in this environment: " << x.what();
+        }
+        throw;
+    }
+    ASSERT_TRUE(rep->stats().replay_decode) << "replay_decode = true must turn the replay on";
+    ASSERT_FALSE(plain->stats().replay_decode) << "replay_decode = false must leave it off (env ignored)";
+    constexpr std::size_t n = 40;
+    std::uint64_t last_recorded = 0;
+    std::uint64_t last_replayed = 0;
+    // Three requests in a row on the same slot: each must record afresh (the previous one's recording was dropped
+    // at retire), then replay its own decode steps.
+    for (const char* p : {"p0", "p1", "p0"}) {
+        const GenerateResult want = run(*plain, greedy(prompt(p), n));
+        const GenerateResult got = run(*rep, greedy(prompt(p), n));
+        ASSERT_EQ(want.tokens.size(), n) << p << ": the plain engine must generate " << n << " tokens";
+        EXPECT_EQ(got.tokens, want.tokens) << p << ": decode-step replay must be bit for bit the plain engine's greedy output";
+        EXPECT_EQ(got.finish, want.finish) << p;
+        const auto s = rep->stats();
+        const std::uint64_t recorded = s.replay_recorded - last_recorded;
+        const std::uint64_t replayed = s.replay_replayed - last_replayed;
+        EXPECT_GE(recorded, 1u) << p << ": the request's first decode step must record (the kept recording was dropped)";
+        // n tokens = 1 from the prefill + n - 1 plain decode steps, each recorded into or replayed from the kept
+        // recording; only the first step and the block-table growths record (4 of 39 on tiny-f32 when written).
+        EXPECT_EQ(recorded + replayed, n - 1) << p << ": every plain decode step must take the kept-recording path";
+        EXPECT_GE(replayed, n - 1 - 8) << p << ": all but the first step and the block-table growths must replay, recorded "
+                                       << recorded << " replayed " << replayed;
+        EXPECT_FALSE(s.replay_kept) << p << ": the kept recording must be dropped when the request's sequence retires";
+        last_recorded = s.replay_recorded;
+        last_replayed = s.replay_replayed;
+    }
+    EXPECT_EQ(plain->stats().replay_recorded + plain->stats().replay_replayed, 0u) << "replay off counts nothing";
+    // Concurrent sequences (overlap is likely, not forced): whatever mix of batched ticks (never the kept shape) and
+    // lone decode steps they get, each must match its solo greedy output.
+    const Toks p0 = prompt("p0");
+    const Toks p1 = prompt("p1");
+    const Toks w0 = run(*plain, greedy(p0, 24)).tokens;
+    const Toks w1 = run(*plain, greedy(p1, 24)).tokens;
+    auto f0 = std::async(std::launch::async, [&] { return run(*rep, greedy(p0, 24)).tokens; });
+    auto f1 = std::async(std::launch::async, [&] { return run(*rep, greedy(p1, 24)).tokens; });
+    EXPECT_EQ(f0.get(), w0) << "p0 decoded beside p1 with replay on vs plain";
+    EXPECT_EQ(f1.get(), w1) << "p1 decoded beside p0 with replay on vs plain";
+#else
+    GTEST_SKIP() << "built without the Vulkan backend";
+#endif
+}
+
+TEST_F(EngineTest, ReplayDecodeOnTheCpuRecordsEveryDecodeStepAndMatchesThePlainEngine) {
+    const auto plain = make_replay("cpu", false);
+    const auto rep = make_replay("cpu", true);
+    const GenerateResult want = run(*plain, greedy(prompt("p0"), 12));
+    const GenerateResult got = run(*rep, greedy(prompt("p0"), 12));
+    EXPECT_EQ(got.tokens, want.tokens) << "replay_decode on the CPU must not change greedy output";
+    const auto s = rep->stats();
+    EXPECT_TRUE(s.replay_decode);
+    EXPECT_EQ(s.replay_replayed, 0u) << "CPU streams never replay";
+    EXPECT_EQ(s.replay_recorded, 11u) << "every one of the 11 decode steps records on the CPU (12 tokens, 1 from prefill)";
+}
+
+TEST_F(EngineTest, ReplayDecodeFollowsTheEnvFlagUnlessTheOptionIsSet) {
+    {
+        const ScopedEnv on("HALO_REPLAY_DECODE", "1");
+        EXPECT_TRUE(make_replay("cpu", std::nullopt)->stats().replay_decode) << "HALO_REPLAY_DECODE=1 must turn it on";
+        EXPECT_FALSE(make_replay("cpu", false)->stats().replay_decode) << "replay_decode = false overrides the env";
+    }
+    {
+        const ScopedEnv off("HALO_REPLAY_DECODE", "0");
+        EXPECT_FALSE(make_replay("cpu", std::nullopt)->stats().replay_decode) << "HALO_REPLAY_DECODE=0 leaves it off";
+    }
+    const ScopedEnv unset("HALO_REPLAY_DECODE", nullptr);
+    EXPECT_FALSE(make_replay("cpu", std::nullopt)->stats().replay_decode) << "off by default";
+}
+
+TEST_F(EngineTest, ReplayDecodeOnHipIsRefusedAtCreationNamingTheFlag) {
+#if defined(HALO_TEST_HIP)
+    CpuEngineOptions o;
+    o.replay_decode = true;
+    o.backend_factory = [] {
+        halo::backend::HipBackendOptions ho;
+        ho.mode = halo::backend::HipMode::Emulation;
+        ho.defaults = halo::backend::hip_bitwise_defaults();
+        return halo::backend::make_hip_backend(ho);
+    };
+    EngineConfig c = base_cfg();
+    c.backend = "hip";
+    c.mtp_enabled = false;
+    try {
+        (void)make(o, c);
+        ADD_FAILURE() << "replay_decode on HIP must throw Error(Config), it constructed";
+    } catch (const halo::Error& x) {
+        EXPECT_EQ(x.code(), halo::ErrorCode::Config) << x.what();
+        EXPECT_NE(std::string_view(x.what()).find("HALO_REPLAY_DECODE"), std::string_view::npos)
+            << "the error must name HALO_REPLAY_DECODE, got: " << x.what();
+    }
+#else
+    GTEST_SKIP() << "built without the HIP backend";
+#endif
+}
+
 // ---- per-request draft accounting (GenerateResult n-gram / fallback counters) ----------------
 // GenerateResult splits the request's drafts by source: ngram_* is the prompt-lookup share of
 // draft_tokens / accepted_draft_tokens (the rest is MTP) plus this request's lookups, hits and

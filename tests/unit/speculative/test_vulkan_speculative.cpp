@@ -451,6 +451,12 @@ TEST_F(VulkanSpec, ReplayedDecodeStepsAreBitwiseThePlainForward) {
     EXPECT_EQ(st.recorded + st.replayed, decode_steps) << "every plain decode step goes through the kept recording";
     EXPECT_GE(st.replayed, lone.replayed + 5) << "the steps after the alternation and the hidden step should replay";
     EXPECT_EQ(plain.model->replay_stats().recorded + plain.model->replay_stats().replayed, 0u);
+    EXPECT_TRUE(st.kept) << "the last decode step's recording must be kept";
+    EXPECT_FALSE(plain.model->replay_stats().kept) << "replay_decode off keeps nothing";
+    rep.model->drop_replays(&rb->kv);
+    EXPECT_TRUE(rep.model->replay_stats().kept) << "drop_replays(other sequence) must keep sequence a's recording";
+    rep.model->drop_replays(&ra->kv);
+    EXPECT_FALSE(rep.model->replay_stats().kept) << "drop_replays(its sequence) must free the kept recording";
     for (const auto& [p, r, name] : {std::tuple{pa.get(), ra.get(), "a"}, std::tuple{pb.get(), rb.get(), "b"}}) {
         SCOPED_TRACE(std::string("sequence ") + name);
         EXPECT_EQ(r->length(), p->length());

@@ -227,7 +227,7 @@ struct Qwen35Options {
     /// layout (Vulkan only; LM-head / embedding tables and fused-projection buffers stay raw).
     /// nullopt = the HALO_REPACK env var (default off).
     std::optional<bool> repack = std::nullopt;
-    /// next.md step 4 slice 3 (opt-in, no env knob yet): record every trunk forward in the backends' replay form,
+    /// next.md step 4 slice 3 (opt-in; the engine sets it with replay_decode, HALO_REPLAY_DECODE): record every trunk forward in the backends' replay form,
     /// so its per-step scalars are read from step-import words on the device instead of being baked into the
     /// recording: RoPE gets RopeArgs::replay_positions (the batch's largest block-table capacity in rows), each
     /// linear (non-tree) sequence's KV write and attention read their start row / history length from its first
@@ -236,11 +236,11 @@ struct Qwen35Options {
     /// (StateRing::live_word). Tree rows keep the plain forms, a chunked step keeps the plain GDN and conv ring,
     /// and RoPE keeps the plain form when the capacity's indexed table would pass the backend's
     /// Limits::max_rope_replay_table_bytes (Vulkan: 64 MiB, 262144 positions at rot_dims 64), as does a KV write /
-    /// attention whose table covers 2^32 rows or more. Results are bit for bit the plain form's; nothing replays a
-    /// recording yet. CPU and Vulkan backends only (Error(Unsupported) at construction otherwise: HIP refuses the
+    /// attention whose table covers 2^32 rows or more. Results are bit for bit the plain form's; replay_decode replays
+    /// them. CPU and Vulkan backends only (Error(Unsupported) at construction otherwise: HIP refuses the
     /// replay forms).
     bool replay_form = false;
-    /// next.md step 4 slice 3b (opt-in, no env knob yet; needs replay_form, Error(Api) at construction
+    /// next.md step 4 slice 3b (opt-in: CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE; needs replay_form, Error(Api) at construction
     /// otherwise): forward() keeps the recording of its last plain decode step (one sequence, one token, Argmax of
     /// row 0, no hidden, no prefill, no tree, no layer capture, the recurrent GDN path with no rollback slots) with
     /// every per-step buffer at a fixed address, and runs the next such step by rewriting its token, position and
@@ -258,6 +258,7 @@ struct Qwen35Options {
 struct ReplayStats {
     std::uint64_t recorded = 0;  ///< decode steps recorded into the kept stream (first use, shape change, CPU)
     std::uint64_t replayed = 0;  ///< decode steps run by Stream::replay()
+    bool kept = false;           ///< a decode recording is kept now (drop_replays() clears it)
 };
 
 /// Which fused projection forms the loaded layers actually contain (Qwen35Options::fuse_gemv).
@@ -297,11 +298,13 @@ public:
     [[nodiscard]] bool replay_form() const noexcept;
     /// Whether plain decode steps keep and replay their recording (Qwen35Options::replay_decode).
     [[nodiscard]] bool replay_decode() const noexcept;
-    /// Recorded / replayed decode steps since construction (Qwen35Options::replay_decode; zeros when off).
-    [[nodiscard]] ReplayStats replay_stats() const;
+    /// Recorded / replayed decode steps since construction and whether a recording is kept
+    /// (Qwen35Options::replay_decode; zeros when off). Lock-free: never waits for a forward.
+    [[nodiscard]] ReplayStats replay_stats() const noexcept;
     /// Drops the kept decode recording and its buffers (Qwen35Options::replay_decode; a no-op otherwise), e.g.
-    /// when the sequence it last decoded ends.
-    void drop_replays() const;
+    /// when the sequence it last decoded ends. With `only` set, drops it only when it was recorded for that
+    /// sequence (another sequence's recording stays).
+    void drop_replays(const kv_cache::SequenceKv* only = nullptr) const;
     /// Fused projection forms present in the loaded layers (all false unless fuse_gemv / HALO_FUSE_GEMV asked).
     [[nodiscard]] FusedProjections fused_projections() const noexcept;
     /// Token rows an Argmax MTP draft scores: the gathered list's length (mtp_draft_ids / HALO_MTP_DRAFT_IDS; its

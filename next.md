@@ -349,9 +349,28 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     vector and the storage check already differs; kept as a guard) (~/.cache/halo-loop/q65decode/mutants.py). Not
     covered: the HIP path (replay_form refuses HIP). Nothing outside the tests sets replay_decode yet; tok/s not
     measured (default path unchanged).
-    **Next slices:** (3c) wire `replay_decode` into the engine / CLI (an opt-in flag + `scripts/bench_decode.py`
-    variant, `drop_replays()` when a sequence ends) so it can be measured; (3d) the same kept recording for the MTP
-    verify shape (R = k + 1, rollback slots) and the drafting chain.
+    **Done 2026-12-05, slice 3c, the engine replays plain decode ticks (opt-in):** `CpuEngineOptions::replay_decode`
+    (nullopt = the `HALO_REPLAY_DECODE=1` env flag, default off) builds the model with `replay_form` + `replay_decode`,
+    so `halo run` / `serve` / `bench` with MTP off (`--mtp-draft 0`) replay every plain decode tick of a lone sequence;
+    HIP is refused at engine creation with Error(Config) naming the flag. `retire()` calls `drop_replays()`, so the
+    kept recording (it binds the sequence's KV blocks and GDN slab) never outlives its sequence. `EngineStats` gains
+    `replay_decode`, `replay_recorded`, `replay_replayed` and `replay_kept` (`ReplayStats::kept` on the model);
+    `Qwen35::replay_stats()` is lock-free now (atomics), so a `/metrics` scrape never waits for a decode step nor makes
+    its try_lock fall back to the plain path, and `drop_replays(&seq.kv)` drops only the retiring sequence's recording.
+    With MTP drafting on the engine warns that nothing replays yet (slice 3d).
+    `scripts/bench_decode.py --variants replay-decode` (`HALO_REPLAY_DECODE=1 --mtp-draft 0`, in SPEED_FLAGS; compare
+    with `plain`). Tests: VulkanEngine.ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTicks (three 40-token
+    greedy requests in a row = the plain engine bit for bit, all 39 decode steps through the kept recording, 4
+    recorded / 35 replayed each, the recording dropped after each request; two concurrent sequences = their solo
+    output), EngineTest.ReplayDecodeOnTheCpuRecordsEveryDecodeStepAndMatchesThePlainEngine,
+    .ReplayDecodeFollowsTheEnvFlagUnlessTheOptionIsSet, .ReplayDecodeOnHipIsRefusedAtCreationNamingTheFlag (needs a
+    HIP build: skipped here), and `kept` / `drop_replays()` in VulkanSpec.ReplayedDecodeStepsAreBitwiseThePlainForward.
+    14 hand mutants, 12 killed; the 2 survivors are engine-level and need a timed overlap to show (`kept` copied as
+    false into EngineStats; dropping every recording instead of the retiring sequence's): the model test covers
+    `kept` and the per-sequence drop (~/.cache/halo-loop/q65engine/mutants.py).
+    tok/s not measured (default path unchanged).
+    **Next slice:** (3d) the same kept recording for the MTP verify shape (R = k + 1, rollback slots) and the drafting
+    chain, so the default MTP decode replays too.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
@@ -523,8 +542,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   now keeps its staging buffers until the stream's next `wait()`, so peak host-visible memory, not tok/s, is the check.
   KV start, attention length and GDN/conv ring live words (2026-12-05): nothing to measure until slice 3 passes them;
   the default path only pushes a few more words per dispatch.
-  Slice 3b, `Qwen35Options::replay_decode` (2026-12-05): nothing to measure until slice 3c gives it a flag and a
-  bench variant; then plain decode (MTP off) with and without it: host time per token (record vs replay) and tok/s.
+  Slices 3b + 3c, decode-step replay (2026-12-05): `--variants plain,replay-decode` (`HALO_REPLAY_DECODE=1`, MTP off),
+  `--repeat 3`: tok/s and host time per token (record vs replay) against `plain`.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their
