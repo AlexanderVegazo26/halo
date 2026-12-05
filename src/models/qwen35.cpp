@@ -145,6 +145,10 @@ struct SeqRows {
     TensorRef table{};  // the block table (uint32); the pool image comes from KvPool::layer_image()
     // Tree verification (SeqStep::tree_parents): n int32 parents, imported per forward; empty = linear rows.
     TensorRef tree_parent{};
+    // Qwen35Options::replay_form, linear rows only: one int32 word holding the start row / history length (this
+    // sequence's first position) and the rows its block table covers; empty / 0 = the plain form.
+    TensorRef row_word{};
+    std::uint32_t replay_rows = 0;
 };
 
 std::uint64_t vec_bytes(const WeightRef& w) { return w.present() ? w.n_bytes() : 0; }
@@ -197,6 +201,7 @@ struct Qwen35::Impl {
     // Only the engine worker thread drives a model, the mutex is defensive.
     static constexpr std::size_t kMaxPooledStreams = 4;
     bool reuse_streams = false;
+    bool replay_form = false;  ///< Qwen35Options::replay_form
 // HALO_FUSE_NORM=1 (default off, read once in the constructor; only where Limits::max_fused_norm_cols > 0):
 // the post-attention add + rms_norm feeding the FFN gate/up gemvs becomes a plain add, and those
 // gemvs (R == 1, unfused non-repacked Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
@@ -613,8 +618,9 @@ bool fuse_norm = false;
 
     /// Full-attention mixer (D-004): y[R, E] from normed input xn[R, E]. Writes the K/V
     /// rows of every sequence into its KV cache at rows [kv.length(), + n) of kv_layer.
+    /// `replay_positions` > 0: RoPE in its replay form (RopeArgs::replay_positions).
     void attention(Step& st, const Acts& a, const AttnW& w, std::size_t kv_layer, std::size_t R, std::span<const SeqRows> seqs,
-                   TensorRef pos) const {
+                   TensorRef pos, std::uint32_t replay_positions) const {
         StepCost& cost = st.cost;
         const std::size_t qd = nh * hd;
         const std::size_t kvd = nkv * hd;
@@ -641,8 +647,8 @@ bool fuse_norm = false;
         // 2 * hd) into a dense q: row r of [R * nh, hd] is token r / nh, head r % nh.
         rms_norm(st, qg.with_stride(2 * hd * kF32), R * nh, hd, w.q_norm, a.q);
         rms_norm(st, k, R * nkv, hd, w.k_norm, a.kn);
-        be->partial_rope(*st.s, backend::RopeArgs{a.q, pos, u32(R), u32(nh), u32(hd), u32(rot), theta, 0, {}});
-        be->partial_rope(*st.s, backend::RopeArgs{a.kn, pos, u32(R), u32(nkv), u32(hd), u32(rot), theta, 0, {}});
+        be->partial_rope(*st.s, backend::RopeArgs{a.q, pos, u32(R), u32(nh), u32(hd), u32(rot), theta, 0, {}, replay_positions});
+        be->partial_rope(*st.s, backend::RopeArgs{a.kn, pos, u32(R), u32(nkv), u32(hd), u32(rot), theta, 0, {}, replay_positions});
         cost.activation_bytes += cpu::traffic_partial_rope(R, nh, rot).total() + cpu::traffic_partial_rope(R, nkv, rot).total();
 
         const cpu::AttentionDims dims{nh, nkv, hd};
@@ -655,9 +661,13 @@ bool fuse_norm = false;
             // The buffer holding this layer and the (n_layers, layer) pair to address it with:
             // the whole pool image for a Single pool, the layer's own segment (1, 0) for a PerLayer one.
             const kv_cache::KvPool::LayerImage img = s.kv->pool().layer_image(kv_layer);
+            // Replay form (s.row_word): the start row and the history length are read from the word (start /
+            // q_offset 0), bit for bit the plain form at the word's value.
+            const bool word = !s.row_word.empty();
             be->kv_write(*st.s, backend::KvWriteArgs{img.ref, s.table, rows_at(a.kn, s.r0, kvd), rows_at(v, s.r0, kvd),
-                                                     n_pool_blocks, img.n_layers, img.layer, u32(l.block_tokens),
-                                                     u32(kvd), n_table, u32(len), u32(s.n), {}, {}, l.type});
+                                                     n_pool_blocks, img.n_layers, img.layer, u32(l.block_tokens), u32(kvd),
+                                                     n_table, word ? 0U : u32(len), u32(s.n), {}, {}, l.type, s.row_word,
+                                                     word ? s.replay_rows : 0U});
             cost.kv_bytes += 2ULL * 4 * s.n * kvd;
             backend::AttentionArgs at{};
             at.q = rows_at(a.q, s.r0, qd);
@@ -673,7 +683,9 @@ bool fuse_norm = false;
             at.n_kv_head = u32(nkv);
             at.head_dim = u32(hd);
             at.n_tokens = u32(s.n);
-            at.q_offset = u32(len);
+            at.q_offset = word ? 0U : u32(len);
+            at.q_offset_word = s.row_word;
+            at.replay_rows = word ? s.replay_rows : 0U;
             at.scale = scale;
             at.kv_type = l.type;
             at.tree_parent = s.tree_parent;
@@ -694,6 +706,9 @@ bool fuse_norm = false;
         std::size_t n_slots = 0;
         bool chunked = false;
         bool tree = false;  ///< SeqStep::tree_parents (chain + root leaf): the last row is a separate 1-row chain
+        /// Qwen35Options::replay_form, recurrent non-tree chains only: one int32 word holding the ring's live
+        /// slot (StateRing::live_word); empty = the plain ring.
+        TensorRef live_word{};
     };
 
     /// Gated DeltaNet mixer (D-004 items 1-7).
@@ -746,9 +761,12 @@ bool fuse_norm = false;
             // rollback slots to other physical slots (no host import/export per forward).
             const auto chain = [&](std::size_t row0, std::size_t nrows, std::size_t nslots, const backend::StateRing& ring) {
                 const TensorRef xs = rows_at(a.conv, row0, conv_c);
+                // A kernel-1 conv has no state, so no ring replay form (Error(Kernel)): it keeps the plain ring.
+                const backend::StateRing conv_ring =
+                    ring.live_word.empty() || conv_k >= 2 ? ring : backend::StateRing{ring.p, gdn_st.live(), {}};
                 be->conv1d_silu(*st.s, backend::Conv1dArgs{rows_at(a.qkv, row0, conv_c), w.conv.ref(),
                                                            gdn_st.conv_ref(gdn_layer), xs, {},
-                                                           u32(nrows), u32(conv_c), u32(conv_k), u32(nslots), ring, {}});
+                                                           u32(nrows), u32(conv_c), u32(conv_k), u32(nslots), conv_ring, {}});
                 const cpu::OpTraffic tc = cpu::traffic_causal_conv1d(nrows, conv_c, conv_k, nslots);
                 const std::uint64_t conv_state_bytes = 4ULL * (conv_k - 1) * conv_c;
                 const std::uint64_t conv_slot_bytes = std::min(nrows, nslots) * conv_state_bytes;
@@ -786,7 +804,9 @@ bool fuse_norm = false;
             };
             const std::uint32_t ring_p = u32(gdn_st.ring_size());
             if (!g.tree) {
-                chain(s.r0, s.n, g.n_slots, backend::StateRing{ring_p, gdn_st.live()});
+                // Replay form: the live slot is read from the word (ring.live 0), bit for bit the plain ring.
+                chain(s.r0, s.n, g.n_slots,
+                      g.live_word.empty() ? backend::StateRing{ring_p, gdn_st.live(), {}} : backend::StateRing{ring_p, 0, g.live_word});
                 continue;
             }
             // Tree step (SeqStep::tree_parents, chain + one root leaf): rows [x, d1..dk] are the chain of
@@ -1036,6 +1056,10 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
     } else if (const char* e = std::getenv("HALO_REPACK")) {
         I.repack = *e != '\0' && std::string_view(e) != "0";
     }
+    I.replay_form = options.replay_form;
+    HALO_CHECK(!I.replay_form || I.be->kind() == backend::Kind::Cpu || I.be->kind() == backend::Kind::Vulkan,
+               ErrorCode::Unsupported, "qwen35: replay_form needs the CPU or Vulkan backend, not {}",
+               backend::to_string(I.be->kind()));
     I.parse_fuse_env(options.fuse_gemv ? options.fuse_gemv->c_str() : std::getenv("HALO_FUSE_GEMV"));
     const auto& hp = m.hparams();
     I.hp = &hp;
@@ -1136,6 +1160,7 @@ Qwen35::~Qwen35() = default;
 const model::Qwen35HParams& Qwen35::hparams() const noexcept { return *impl_->hp; }
 bool Qwen35::has_mtp() const noexcept { return impl_->mtp.has_value(); }
 bool Qwen35::reuse_streams() const noexcept { return impl_->reuse_streams; }
+bool Qwen35::replay_form() const noexcept { return impl_->replay_form; }
 FusedProjections Qwen35::fused_projections() const noexcept {
     return {.ffn = impl_->has_fused_ffn,
             .ba = impl_->has_fused_ba,
@@ -1237,6 +1262,7 @@ struct TrunkRec {
     std::size_t R = 0;
     std::vector<std::int32_t> ids, pos;
     std::vector<std::vector<std::int32_t>> tree_par;  // per-step copies of tree_parents (imported)
+    std::vector<std::int32_t> live;                   // Qwen35Options::replay_form: per-step GDN ring live slots (imported)
 };
 
 /// Every check of a trunk step, before any state is touched.
@@ -1360,6 +1386,36 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
     for (std::size_t si = 0; si < steps.size(); ++si) {
         if (!tr.tree_par[si].empty()) seqs[si].tree_parent = st.import_ro(std::as_bytes(std::span(tr.tree_par[si])));
     }
+    // Qwen35Options::replay_form: the per-step scalars become step-import words read on the device. A linear
+    // sequence's first position word is its start row and history length (pos[r0] = KV length); its table covers
+    // n_table * block_tokens rows. RoPE may then see any position below the batch's largest such capacity.
+    std::uint32_t replay_positions = 0;
+    if (I.replay_form) {
+        const auto word_at = [](TensorRef t, std::size_t i) {
+            return TensorRef{t.buffer, t.offset + i * sizeof(std::int32_t), sizeof(std::int32_t), 0};
+        };
+        tr.live.assign(steps.size(), 0);
+        for (std::size_t si = 0; si < steps.size(); ++si) tr.live[si] = static_cast<std::int32_t>(steps[si].gdn->live());
+        const TensorRef rlive = st.import_ro(std::as_bytes(std::span(tr.live)));
+        std::uint64_t max_cap = 0;
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            SeqRows& s = seqs[si];
+            const std::uint64_t cap = std::uint64_t{s.kv->blocks().size()} * s.kv->pool().layout().block_tokens;
+            max_cap = std::max(max_cap, cap);
+            if (!tr.tree_par[si].empty()) continue;  // tree attention has no replay form; its GDN leaf ring neither
+            if (!tr.gseqs[si].chunked) tr.gseqs[si].live_word = word_at(rlive, si);
+            if (cap > std::numeric_limits<std::uint32_t>::max()) continue;  // no uint32 replay_rows: plain KV / attention
+            s.row_word = word_at(rpos, s.r0);
+            s.replay_rows = static_cast<std::uint32_t>(cap);
+        }
+        // RoPE: plain past the backend's indexed-table cap (Limits::max_rope_replay_table_bytes), which a replayable
+        // call may not exceed (Vulkan: Error(Unsupported)); the plain form there is the per-step staged table.
+        const std::uint64_t table_cap = I.limits.max_rope_replay_table_bytes;
+        if (max_cap <= std::numeric_limits<std::uint32_t>::max() &&
+            (table_cap == 0 || max_cap * std::uint64_t{I.rot} * 4 <= table_cap)) {
+            replay_positions = static_cast<std::uint32_t>(max_cap);
+        }
+    }
     const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
     const Impl::Acts a = I.make_acts(st, R, any_gdn);
     const TensorRef hbuf = st.alloc(R * E);
@@ -1404,7 +1460,8 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         const Vec& next_norm = last ? I.output_norm : I.layers[li + 1].attn_norm;
         const TensorRef next_out = last ? hbuf : a.xn;
         if (l.kind == LayerKind::FullAttention) {
-            I.decoder_layer(st, a, l, R, [&] { I.attention(st, a, *l.attn, l.kind_index, R, seqs, rpos); }, next_norm, next_out);
+            I.decoder_layer(st, a, l, R, [&] { I.attention(st, a, *l.attn, l.kind_index, R, seqs, rpos, replay_positions); },
+                            next_norm, next_out);
         } else {
             I.decoder_layer(st, a, l, R, [&] { I.gdn(st, a, *l.gdn, l.kind_index, R, seqs, tr.gseqs); }, next_norm, next_out);
         }
@@ -1565,7 +1622,7 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
         I.rms_norm(st, hh, Rd, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
         I.gemv(st, cat, Rd, M.eh_proj, a.x);
         I.rms_norm(st, a.x, Rd, E, M.block.attn_norm, a.xn);
-        I.decoder_layer(st, a, M.block, Rd, [&] { I.attention(st, a, *M.block.attn, 0, Rd, sd, rpos); }, M.head_norm, hbuf);
+        I.decoder_layer(st, a, M.block, Rd, [&] { I.attention(st, a, *M.block.attn, 0, Rd, sd, rpos, 0); }, M.head_norm, hbuf);
         return hbuf;
     };
 
@@ -1859,7 +1916,7 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     I.rms_norm(st, hh, R, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
     I.gemv(st, cat, R, M.eh_proj, a.x);
     I.rms_norm(st, a.x, R, E, M.block.attn_norm, a.xn);
-    I.decoder_layer(st, a, M.block, R, [&] { I.attention(st, a, *M.block.attn, 0, R, seqs, rpos); }, M.head_norm, hbuf);
+    I.decoder_layer(st, a, M.block, R, [&] { I.attention(st, a, *M.block.attn, 0, R, seqs, rpos, 0); }, M.head_norm, hbuf);
     // No sync: the head is recorded into the same command buffer (see Qwen35::forward).
 
     // H1/M1: see the matching comment in Qwen35::forward -- commit after head() succeeds.

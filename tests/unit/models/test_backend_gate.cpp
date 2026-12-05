@@ -462,7 +462,7 @@ INSTANTIATE_TEST_SUITE_P(
 /// The CPU backend with other Limits (every call forwards to it); records the host spans of its
 /// read-only weight imports (import_host_readonly; a forward's import_step_readonly inputs are
 /// forwarded unrecorded).
-class LimitedBackend final : public hb::Backend {
+class LimitedBackend : public hb::Backend {
 public:
     LimitedBackend(hb::Backend& inner, hb::Limits limits) : in_(inner), lim_(limits) {}
     [[nodiscard]] hb::Kind kind() const noexcept override { return in_.kind(); }
@@ -712,6 +712,163 @@ TEST_F(BackendLimits, BackendWithoutChunkedFormRunsRecurrent) {
     }
     EXPECT_EQ(qn.kv.length(), 12u);
     EXPECT_TRUE(same_bits(qn.gdn.recurrent(0), before, "state after the rejected call"));
+}
+
+// ---------------------------------------------------------------------------------------
+// Qwen35Options::replay_form (next.md step 4 slice 3): the same scenario, recorded in the replay forms.
+// ---------------------------------------------------------------------------------------
+
+/// The CPU backend, counting each op recorded in its replay form (and in its plain form), optionally
+/// reporting another backend kind.
+class ReplaySpy final : public LimitedBackend {
+public:
+    ReplaySpy(hb::Backend& inner, std::optional<hb::Kind> kind = std::nullopt)
+        : LimitedBackend(inner, inner.limits()), kind_(kind) {}
+    [[nodiscard]] hb::Kind kind() const noexcept override { return kind_.value_or(LimitedBackend::kind()); }
+    void partial_rope(hb::Stream& s, const hb::RopeArgs& a) override {
+        ++(a.replay_positions > 0 ? rope.replay : rope.plain);
+        LimitedBackend::partial_rope(s, a);
+    }
+    void kv_write(hb::Stream& s, const hb::KvWriteArgs& a) override {
+        ++(a.start_row.empty() ? kv.plain : kv.replay);
+        LimitedBackend::kv_write(s, a);
+    }
+    void attention(hb::Stream& s, const hb::AttentionArgs& a) override {
+        ++(a.q_offset_word.empty() ? att.plain : att.replay);
+        LimitedBackend::attention(s, a);
+    }
+    void conv1d_silu(hb::Stream& s, const hb::Conv1dArgs& a) override {
+        ++(a.ring && !a.ring->live_word.empty() ? conv.replay : conv.plain);
+        LimitedBackend::conv1d_silu(s, a);
+    }
+    void gated_delta_rule(hb::Stream& s, const hb::GdnArgs& a) override {
+        ++(a.ring && !a.ring->live_word.empty() ? (a.form == hb::GdnForm::Chunked ? gdn_chunked_replay : gdn.replay) : gdn.plain);
+        LimitedBackend::gated_delta_rule(s, a);
+    }
+    struct Count {
+        std::size_t plain = 0, replay = 0;
+    };
+    Count rope, kv, att, conv, gdn;
+    std::size_t gdn_chunked_replay = 0;
+
+private:
+    std::optional<hb::Kind> kind_;
+};
+
+class BackendGateReplay : public ::testing::TestWithParam<GateParam> {};
+
+// With replay_form on, every trunk forward of the gate scenario (prefill, decode, ragged batches, chunked and
+// recurrent GDN, verify with rollback slots, a copy-on-write shared block) stays bit for bit the legacy model,
+// and the spy shows the trunk ops really took the replay forms: RoPE, KV write and attention always (no tree
+// rows here; the MTP block keeps the plain form), the GDN ring and conv except on chunked steps.
+TEST_P(BackendGateReplay, ReplayFormForwardIsBitIdenticalToLegacy) {
+    const GateParam& p = GetParam();
+    const auto path = halo::test::tiny_dir() / p.file;
+    if (!std::filesystem::exists(path)) GTEST_SKIP() << path << " missing";
+    const auto nm = halo::model::NormalizedModel::load(path);
+    std::unique_ptr<halo::cpu::ThreadPool> pool;
+    if (p.threads) pool = std::make_unique<halo::cpu::ThreadPool>(halo::cpu::ThreadPool::default_threads());
+    const auto cpu = hb::make_cpu_backend(pool.get());
+    ReplaySpy spy(*cpu);
+    Qwen35Options opts{p.chunk};
+    opts.replay_form = true;
+    const Qwen35 nw(nm, spy, opts);
+    ASSERT_TRUE(nw.replay_form()) << "Qwen35Options::replay_form = true was not applied";
+    const LegacyQwen35 lg(nm, pool.get(), Qwen35Options{p.chunk});
+    Gate g(nw, lg);
+    run_scenario(g, nw.n_vocab(), nw.has_mtp());
+    if (::testing::Test::HasFailure()) return;
+
+    EXPECT_GT(spy.kv.replay, 0u) << "no KV write took the replay form (start_row)";
+    EXPECT_GT(spy.att.replay, 0u) << "no attention took the replay form (q_offset_word)";
+    EXPECT_GT(spy.rope.replay, 0u) << "no RoPE took the replay form (replay_positions)";
+    EXPECT_GT(spy.gdn.replay, 0u) << "no recurrent GDN took the ring replay form (live_word)";
+    EXPECT_GT(spy.conv.replay, 0u) << "no conv took the ring replay form (live_word)";
+    EXPECT_EQ(spy.gdn_chunked_replay, 0u) << "the chunked GDN has no replay form";
+    EXPECT_GT(spy.gdn.plain, 0u) << "the scenario's chunked steps must keep the plain ring";
+    // Plain KV writes / attention / RoPE come only from the MTP block: run_scenario's three MTP calls (catch-up of 2
+    // sequences, then two 1-sequence drafts) record 2 RoPE calls each and one KV write + attention per sequence.
+    const std::size_t mtp_calls = nw.has_mtp() ? 3 : 0, mtp_seqs = nw.has_mtp() ? 4 : 0;
+    EXPECT_EQ(spy.rope.plain, 2 * mtp_calls) << "plain RoPE calls must be the MTP block's only";
+    EXPECT_EQ(spy.kv.plain, mtp_seqs) << "plain KV writes must be the MTP block's only";
+    EXPECT_EQ(spy.att.plain, mtp_seqs) << "plain attention calls must be the MTP block's only";
+
+    // Without the option nothing takes a replay form.
+    ReplaySpy plain_spy(*cpu);
+    const Qwen35 pl(nm, plain_spy, Qwen35Options{p.chunk});
+    ASSERT_FALSE(pl.replay_form());
+    Gate g2(pl, lg);
+    run_scenario(g2, pl.n_vocab(), pl.has_mtp());
+    EXPECT_EQ(plain_spy.kv.replay + plain_spy.att.replay + plain_spy.rope.replay + plain_spy.gdn.replay + plain_spy.conv.replay, 0u)
+        << "replay_form off must record only plain forms";
+}
+
+INSTANTIATE_TEST_SUITE_P(TinyFiles, BackendGateReplay,
+                         ::testing::Values(GateParam{"tiny-f32.gguf", 64, true, Ctor::Backend},
+                                           GateParam{"tiny-f32.gguf", 8, false, Ctor::Backend},
+                                           GateParam{"tiny-q4_k_m.gguf", 8, true, Ctor::Backend}),
+                         param_name);
+
+// The replay forms exist on the CPU and Vulkan backends only (HIP refuses them): any other backend kind is
+// refused when the model is built, not at the first forward.
+TEST_F(BackendLimits, ReplayFormNeedsTheCpuOrVulkanBackend) {
+    Qwen35Options opts;
+    opts.replay_form = true;
+    for (const hb::Kind k : {hb::Kind::Hip, hb::Kind::HipEmulation}) {
+        SCOPED_TRACE(std::string(hb::to_string(k)));
+        ReplaySpy be(*cpu_, k);
+        try {
+            const Qwen35 m(*nm_, be, opts);
+            ADD_FAILURE() << "replay_form over a " << hb::to_string(k) << " backend must throw Error(Unsupported)";
+        } catch (const halo::Error& e) {
+            EXPECT_EQ(e.code(), halo::ErrorCode::Unsupported) << e.what();
+        }
+        EXPECT_NO_THROW({ const Qwen35 m(*nm_, be, Qwen35Options{}); }) << "without replay_form any backend kind is fine";
+    }
+    ReplaySpy cpu_be(*cpu_);
+    EXPECT_NO_THROW({ const Qwen35 m(*nm_, cpu_be, opts); });
+}
+
+// RoPE keeps its plain form when the capacity's indexed cos/sin table would pass the backend's
+// Limits::max_rope_replay_table_bytes (a replayable call past Vulkan's 64 MiB cap is Error(Unsupported)); the KV
+// write, attention and GDN ring still take their replay forms, and the result is still bit for bit the plain model.
+TEST_F(BackendLimits, ReplayFormKeepsThePlainRopePastTheIndexedTableCap) {
+    const std::size_t rot = nm_->hparams().rope_dim;
+    struct Case {
+        const char* name;
+        std::uint64_t table_rows;  // the cap, in table rows (0 = no cap)
+        bool rope_replay;
+    };
+    // A 12-token prefill reserves one 16-row block: capacity 16 positions.
+    for (const Case c : {Case{"no cap", 0, true}, Case{"cap = capacity", 16, true}, Case{"cap one row short", 15, false}}) {
+        SCOPED_TRACE(c.name);
+        hb::Limits lim = full_;
+        lim.max_rope_replay_table_bytes = c.table_rows * rot * 4;
+        ReplaySpy spy(*cpu_);
+        LimitedBackend capped(spy, lim);
+        Qwen35Options opts;
+        opts.replay_form = true;
+        const Qwen35 nw(*nm_, capped, opts);
+        const Qwen35 pl(*nm_, *cpu_);
+        KvPool pn(nw.kv_layout(), 8), pp(pl.kv_layout(), 8), mn(nw.mtp_kv_layout(), 1), mp(pl.mtp_kv_layout(), 1);
+        ASSERT_EQ(pn.layout().block_tokens, 16u) << "the capacities above assume 16-row blocks";
+        TestSeq qn(pn, mn, nw.gdn_shape(), 1), qp(pp, mp, pl.gdn_shape(), 1);
+        Tokens gen(nw.n_vocab());
+        const auto t = gen.next(12);
+        const std::vector<std::size_t> rows{11};
+        StepResult rn, rp;
+        nw.forward(std::vector{seq_step(qn, t, rows, LogitsMode::Full, false, 0, GdnPath::Recurrent)}, rn);
+        pl.forward(std::vector{seq_step(qp, t, rows, LogitsMode::Full, false, 0, GdnPath::Recurrent)}, rp);
+        EXPECT_EQ(spy.rope.replay > 0, c.rope_replay) << "RoPE replay calls " << spy.rope.replay << ", plain " << spy.rope.plain;
+        EXPECT_EQ(spy.rope.plain > 0, !c.rope_replay) << "RoPE replay calls " << spy.rope.replay << ", plain " << spy.rope.plain;
+        EXPECT_GT(spy.kv.replay, 0u) << "the KV write keeps its replay form whatever the RoPE cap";
+        EXPECT_GT(spy.att.replay, 0u) << "attention keeps its replay form whatever the RoPE cap";
+        EXPECT_GT(spy.gdn.replay, 0u) << "the GDN ring keeps its replay form whatever the RoPE cap";
+        EXPECT_TRUE(halo::test::bitwise(rn.seqs[0].logits, rp.seqs[0].logits, "logits (replay form vs plain model)"));
+        for (std::size_t layer = 0; layer < qn.gdn.shape().n_layers; ++layer) {
+            EXPECT_TRUE(halo::test::bitwise(qn.gdn.recurrent(layer), qp.gdn.recurrent(layer), "recurrent " + std::to_string(layer)));
+        }
+    }
 }
 
 }  // namespace

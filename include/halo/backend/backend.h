@@ -249,6 +249,10 @@ struct Limits {
     /// row slabs, so a larger W must keep gemv + swiglu. Models run each fused gate|up gemv within it with the
     /// epilogue instead of gemv + swiglu (no [R, 2 n_ff] intermediate, one dispatch less per layer).
     std::uint64_t max_gemv_swiglu_bytes = 0;
+    /// Largest indexed cos/sin table a PARTIAL_ROPE with RopeArgs::replay_positions may need, in bytes
+    /// (replay_positions * rot_dims * 4; Vulkan: 64 MiB, past it the call is Error(Unsupported)); 0 = unlimited.
+    /// Models recording a replayable forward keep the plain RoPE form past it.
+    std::uint64_t max_rope_replay_table_bytes = 0;
 };
 
 // ---------------------------------------------------------------------------------------

@@ -227,6 +227,19 @@ struct Qwen35Options {
     /// layout (Vulkan only; LM-head / embedding tables and fused-projection buffers stay raw).
     /// nullopt = the HALO_REPACK env var (default off).
     std::optional<bool> repack = std::nullopt;
+    /// next.md step 4 slice 3 (opt-in, no env knob yet): record every trunk forward in the backends' replay form,
+    /// so its per-step scalars are read from step-import words on the device instead of being baked into the
+    /// recording: RoPE gets RopeArgs::replay_positions (the batch's largest block-table capacity in rows), each
+    /// linear (non-tree) sequence's KV write and attention read their start row / history length from its first
+    /// position word (KvWriteArgs::start_row, AttentionArgs::q_offset_word, replay_rows = its table's capacity),
+    /// and each recurrent non-tree sequence's GDN and conv read the ring's live slot from a word
+    /// (StateRing::live_word). Tree rows keep the plain forms, a chunked step keeps the plain GDN and conv ring,
+    /// and RoPE keeps the plain form when the capacity's indexed table would pass the backend's
+    /// Limits::max_rope_replay_table_bytes (Vulkan: 64 MiB, 262144 positions at rot_dims 64), as does a KV write /
+    /// attention whose table covers 2^32 rows or more. Results are bit for bit the plain form's; nothing replays a
+    /// recording yet. CPU and Vulkan backends only (Error(Unsupported) at construction otherwise: HIP refuses the
+    /// replay forms).
+    bool replay_form = false;
 };
 
 /// Which fused projection forms the loaded layers actually contain (Qwen35Options::fuse_gemv).
@@ -262,6 +275,8 @@ public:
     Qwen35& operator=(const Qwen35&) = delete;
     /// Whether forwards reuse pooled streams (Qwen35Options::reuse_streams, else HALO_STREAM_REUSE).
     [[nodiscard]] bool reuse_streams() const noexcept;
+    /// Whether trunk forwards record in the backends' replay form (Qwen35Options::replay_form).
+    [[nodiscard]] bool replay_form() const noexcept;
     /// Fused projection forms present in the loaded layers (all false unless fuse_gemv / HALO_FUSE_GEMV asked).
     [[nodiscard]] FusedProjections fused_projections() const noexcept;
     /// Token rows an Argmax MTP draft scores: the gathered list's length (mtp_draft_ids / HALO_MTP_DRAFT_IDS; its

@@ -301,9 +301,33 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     a refused record-time word leaves its step import marked busy until the stream's `abort()`/`wait()` (the same
     as KV_WRITE's start word and ATTENTION's length word). Nothing passes it yet; tok/s not measured (default path
     unchanged).
-    **Next slices:** (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Done 2026-12-05, slice 3a, the model records its trunk forwards in the replay forms (opt-in):**
+    `Qwen35Options::replay_form` (default off, no env knob yet; CPU and Vulkan only, Error(Unsupported) at
+    construction on any other backend) makes every trunk forward (`forward`, the verify half of
+    `mtp_draft_chain_verify`) pass its per-step scalars as step-import words instead of baking them into the recording:
+    RoPE gets `replay_positions` = the batch's largest block-table capacity (n_table * block_tokens rows), each linear
+    sequence's KV write and attention read the start row / history length from its first position word
+    (`KvWriteArgs::start_row`, `AttentionArgs::q_offset_word`, `replay_rows` = its table's capacity; start / q_offset
+    0), and each recurrent linear sequence's GDN and conv read the ring's live slot from a per-sequence word
+    (`StateRing::live_word`, one int32 import per call). Tree rows keep the plain attention and leaf ring (tree
+    attention has no replay form), the chunked GDN keeps the plain ring, and the MTP block keeps the plain forms.
+    Bit for bit the plain forms: the whole backend-gate scenario (prefill, decode, ragged batches, chunked and
+    recurrent GDN, verify with rollback slots, copy-on-write) against the legacy model with a spy backend counting
+    each form (BackendGateReplay.ReplayFormForwardIsBitIdenticalToLegacy, 3 tiny models/chunks), the construction
+    refusal (BackendLimits.ReplayFormNeedsTheCpuOrVulkanBackend), and on RADV greedy decode, per-depth and chained
+    MTP verify and tree verify against the plain forms, tokens, drafts and state
+    (VulkanSpec.ReplayFormForwardsAreBitwiseThePlainForms). RoPE keeps the plain form when the capacity's indexed
+    table would pass the new `Limits::max_rope_replay_table_bytes` (Vulkan 64 MiB; a replayable RoPE past it is
+    Error(Unsupported)), as do a KV write / attention whose table covers 2^32 rows or more
+    (BackendLimits.ReplayFormKeepsThePlainRopePastTheIndexedTableCap). 14 hand mutants (start word at the last row,
+    every sequence on the first live word, form never on, no backend-kind check, no / one-short RoPE range, ring
+    word on chunked steps, plain start beside the word, tree rows taking the word, no / off-by-one table-cap check)
+    all fail them (~/.cache/halo-loop/q65form/mutants.py). Not covered on the CPU: a tree step under the replay form
+    (the Vulkan test covers it). Nothing replays a recording yet; tok/s not measured (default path unchanged).
+    **Next slices:** (3b) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
-    capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
+    capacity hold, re-recording otherwise (rewriting ids/positions/live words with `refresh_step_input`, with
+    `replay_form` recordings only); bitwise equal to the recorded path on RADV.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.

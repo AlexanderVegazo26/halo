@@ -328,6 +328,53 @@ TEST_F(VulkanSpec, StreamReuseIsBitwiseNeutral) {
     }
 }
 
+// next.md step 4 slice 3: trunk forwards recorded in the replay forms (Qwen35Options::replay_form: RoPE over the
+// indexed table sized to the block-table capacity, KV write start / attention length / GDN and conv ring live slot
+// read from step-import words on the device, each with its status word) must give the same tokens, drafts and
+// sequence state as the plain forms: plain decode (R = 1), MTP verify forwards (R = 4) on the per-depth and the
+// chained draft paths, and tree verification (tree rows keep the plain attention and GDN leaf ring).
+TEST_F(VulkanSpec, ReplayFormForwardsAreBitwiseThePlainForms) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel replay(ctx, *nm_,
+                         hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true});
+    ASSERT_TRUE(replay.model->replay_form()) << "Qwen35Options::replay_form = true was not applied";
+    ASSERT_FALSE(plain.model->replay_form());
+    for (const char* p : {"p0", "p1", "p2"}) {
+        SCOPED_TRACE(p);
+        const Toks pr = prompt(p);
+        for (const Flags& f : {k_host, k_variants[1]}) {
+            for (const std::size_t k : {std::size_t{0}, std::size_t{3}}) {
+                SCOPED_TRACE(std::string(f.name) + " k=" + std::to_string(k));
+                const GateMode mode = k == 0 ? GateMode::Off : GateMode::Always;
+                auto sa = plain.spec(mode, f.device_hidden, f.chain);
+                auto sb = replay.spec(mode, f.device_hidden, f.chain);
+                auto qa = plain.seq();
+                auto qb = replay.seq();
+                const SpecRun a = generate(sa, *qa, pr, k_tokens, k);
+                const SpecRun b = generate(sb, *qb, pr, k_tokens, k);
+                ASSERT_EQ(a.tokens.size(), k_tokens);
+                EXPECT_EQ(b.tokens, a.tokens) << "replay form " << str(b.tokens) << " != plain form " << str(a.tokens);
+                const auto d = first_draft_diff(b.drafts, a.drafts);
+                EXPECT_EQ(d, -1) << "replay-form drafts of tick " << d << " differ from the plain form";
+                expect_same_state(sb, *qb, sa, *qa, "replay form vs plain form");
+            }
+        }
+        SCOPED_TRACE("tree k=2");
+        auto ta = plain.spec_tree(2, false);
+        auto tb = replay.spec_tree(2, false);
+        auto qa = plain.seq(4);
+        auto qb = replay.seq(4);
+        const SpecRun a = generate(ta, *qa, pr, k_tokens, 2);
+        const SpecRun b = generate(tb, *qb, pr, k_tokens, 2);
+        EXPECT_GT(tb.metrics().tree_steps, 0u) << "no tick verified a tree (tree_ok refused?)";
+        EXPECT_EQ(b.tokens, a.tokens) << "tree, replay form " << str(b.tokens) << " != plain form " << str(a.tokens);
+        const auto d = first_draft_diff(b.drafts, a.drafts);
+        EXPECT_EQ(d, -1) << "tree: replay-form drafts of tick " << d << " differ from the plain form";
+        expect_same_state(tb, *qb, ta, *qa, "tree: replay form vs plain form");
+    }
+}
+
 // next.md step 6: each fused projection form (and all three) must give the same tokens, drafts and
 // sequence state as the separate gemvs, with MTP off (R == 1 decode ticks) and k = 3 (R = 4 verify
 // forwards); the prompt prefill runs R > 1 in both.
@@ -946,6 +993,8 @@ hm::Qwen35Options draft_ids_options(std::vector<std::int32_t> ids, std::size_t v
 std::vector<std::int32_t> scattered_ids(std::size_t V, std::size_t n) {
     std::vector<std::int32_t> all(V);
     for (std::size_t i = 0; i < V; ++i) all[i] = static_cast<std::int32_t>(i);
+    // A fixed seed on purpose: the test needs the same scattered list every run (deterministic suite).
+    // NOLINTNEXTLINE(bugprone-random-generator-seed)
     std::mt19937 rng(20261204);
     std::shuffle(all.begin(), all.end(), rng);
     std::vector<std::int32_t> ids{static_cast<std::int32_t>(V - 1)};

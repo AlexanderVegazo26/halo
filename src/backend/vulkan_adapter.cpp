@@ -485,6 +485,7 @@ public:
         l.max_conv_k = kMaxConvK;
         l.max_top_k = kMaxTopK;
         l.max_rope_dims = std::numeric_limits<std::uint32_t>::max();  // host cos/sin table; rot <= head_dim
+        l.max_rope_replay_table_bytes = kRopeTableMaxBytes;  // RopeArgs::replay_positions never stages past it
         l.gdn_chunked = true;
         l.lm_head_ids = true;
         l.gemv_gdn_gates = true;  // Ops gemv with GemvArgs::gate_n_v (matvec_{f32,q8_0}_gates)
