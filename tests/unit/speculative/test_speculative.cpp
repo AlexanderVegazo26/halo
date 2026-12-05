@@ -660,6 +660,68 @@ TEST_F(Spec, ReplayFormDraftChainVerifyEqualsThePlainModel) {
     }
 }
 
+// next.md step 4 slice 3e-ii on the CPU (streams never replay there): a one-sequence fused tick under
+// Qwen35Options::replay_decode records into the kept chain recording and equals the plain model's fused tick bit for
+// bit (drafts, verify rows, hidden, costs, trunk KV, GDN state, MTP KV); a two-sequence tick is not a kept shape and
+// takes the plain path; drop_mtp_replays() frees the recording.
+TEST_F(Spec, ReplayDecodeKeepsTheOneSequenceFusedTickAndMatchesThePlainModel) {
+    halo::models::Qwen35Options opts;
+    opts.replay_form = true;
+    opts.replay_decode = true;
+    const halo::models::Qwen35 rf(*tiny_->nm, tiny_->pool.get(), opts);
+    halo::kv_cache::KvPool rkv(rf.kv_layout(), 1024), rmtp(rf.mtp_kv_layout(), 1024);
+    SpecConfig c;
+    c.max_draft = 3;
+    c.gate.mode = GateMode::Always;
+    Speculator sr(rf, c);
+    auto sp = spec(GateMode::Always);
+    struct Side {
+        std::vector<std::unique_ptr<SequenceState>> s;
+        std::vector<halo::test::ChainVerifySeq> in;
+    };
+    const auto make = [&](Speculator& spec_of, const halo::models::Qwen35& m, halo::kv_cache::KvPool& kv,
+                          halo::kv_cache::KvPool* mtp, std::span<const std::pair<const char*, std::size_t>> plan) {
+        Side side;
+        for (const auto& [p, k] : plan) {
+            side.s.push_back(std::make_unique<SequenceState>(kv, mtp, m.gdn_shape(), 4));
+            const Toks first = prefill(spec_of, *side.s.back(), prompt(p));
+            SequenceState* one[] = {side.s.back().get()};
+            spec_of.flush_mtp(one);
+            side.in.push_back({side.s.back().get(), first.at(0), k});
+        }
+        return side;
+    };
+    struct Drop {  // the kept recording binds the replaying side's KVs: drop it before they go
+        const halo::models::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{rf};
+    {
+        const std::array<std::pair<const char*, std::size_t>, 1> plan{{{"p0", 3}}};
+        Side rep = make(sr, rf, rkv, &rmtp, plan), pl = make(sp, model(), *tiny_->kv_pool, tiny_->mtp_pool.get(), plan);
+        const halo::models::ReplayStats r0 = rf.replay_stats();
+        const auto tf = halo::test::run_chain_verify_tick(rf, rep.in, /*fused=*/true);
+        const auto tp = halo::test::run_chain_verify_tick(model(), pl.in, /*fused=*/true);
+        const halo::models::ReplayStats r1 = rf.replay_stats();
+        EXPECT_EQ(r1.chain_recorded, r0.chain_recorded + 1) << "a one-sequence fused tick records into the kept chain recording";
+        EXPECT_EQ(r1.chain_replayed, 0u) << "CPU streams never replay";
+        EXPECT_TRUE(r1.chain_kept) << "the fused tick leaves its recording kept";
+        EXPECT_EQ(r1.recorded + r1.mtp_recorded, r0.recorded + r0.mtp_recorded) << "the decode / MTP draft recordings stay unused";
+        halo::test::expect_same_tick(tf, tp, "kept fused tick vs plain model");
+        halo::test::expect_same_seq_state(*rep.s[0], *pl.s[0], dump_kv, "kept fused tick sequence");
+        rf.drop_mtp_replays();
+        EXPECT_FALSE(rf.replay_stats().chain_kept) << "drop_mtp_replays() frees the kept chain recording";
+    }
+    {
+        const std::array<std::pair<const char*, std::size_t>, 2> plan{{{"p0", 2}, {"p1", 1}}};
+        Side rep = make(sr, rf, rkv, &rmtp, plan), pl = make(sp, model(), *tiny_->kv_pool, tiny_->mtp_pool.get(), plan);
+        const halo::models::ReplayStats r0 = rf.replay_stats();
+        const auto tf = halo::test::run_chain_verify_tick(rf, rep.in, /*fused=*/true);
+        const auto tp = halo::test::run_chain_verify_tick(model(), pl.in, /*fused=*/true);
+        EXPECT_EQ(rf.replay_stats().chain_recorded, r0.chain_recorded) << "a two-sequence fused tick takes the plain path";
+        halo::test::expect_same_tick(tf, tp, "two-sequence fused tick vs plain model");
+    }
+}
+
 // A rejected mtp_draft_chain_verify changes nothing: a linked verify step whose row count is not 1 + k is
 // Error(Api) before any MTP KV row, trunk KV row or GDN step is touched.
 TEST_F(Spec, DraftChainVerifyRejectsAMislinkedStepBeforeTouchingState) {

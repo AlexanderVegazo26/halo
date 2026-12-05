@@ -452,9 +452,33 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     VulkanSpec.ReplayFormForwardsAreBitwiseThePlainForms's chain variant (fused draft + verify ticks) now drafts through
     the replay-form chain. 5 hand mutants all killed (~/.cache/halo-loop/q65chainform/mutants.py). Nothing replays the
     chain yet; tok/s not measured (default path unchanged).
-    **Next slice:** (3e-ii) the fused `HALO_MTP_CHAIN` tick kept and replayed (`mtp_draft_chain_verify`: one recording
-    for draft chain + verify, rewriting the chain's length / position / token / hidden words and the verify's), then the
-    `HALO_MTP_DEVICE_HIDDEN` draft depths (a fixed device hidden buffer in and out of the kept one-row recording).
+    **Done 2026-12-05, slice 3e-ii, the fused `HALO_MTP_CHAIN` tick replays (opt-in, `HALO_REPLAY_DECODE=1`):**
+    `mtp_draft_chain_verify` keeps one more recording (`Impl::ChainReplay`, under `mtp_replay_mu` since it binds the
+    MTP KV too) for one sequence's fused tick: one host-hidden chain step with k >= 1 drafts linked to a verify step of
+    the kept trunk shape (k + 1 linear rows, Argmax of every row, hidden optional, recurrent GDN). The key is the
+    verify's (`TrunkKey`, now shared with `DecodeReplay`) plus the MTP SequenceKv (pool storage id, block-table storage
+    and size after the chain's rows are reserved), the depth-1 row count, k and first_position - MTP KV length on
+    entry; a replay rewrites the chain's token, position (depth 1 and every deeper depth), per-depth length and hidden
+    words and the verify's token, position and ring live words, commits the chain's n + k - 1 MTP rows, and swaps
+    both costs' attention shares (chain: n rows at len0, one row per deeper depth; verify as the decode replay). For
+    that, `record_chain` now allocates its id / sequence-id / argmax-result buffers through the Step arena
+    (`alloc_bytes`, so a re-record reuses them and zero-fills none) and imports the depth-1 hidden rows of a kept chain
+    (`ChainRec::import_hidden`) instead of a staged upload. `Step::drop_spare()` frees the spare buffers a re-record
+    did not take back (all three kept recordings; code-review finding: a key change kept the old arena beside the new
+    one). `ReplayStats::chain_*`, `EngineStats::replay_chain_*`; `drop_replays()` (trunk or MTP KV) and
+    `drop_mtp_replays()` free it. Bit for bit the plain fused tick:
+    VulkanSpec.ReplayedFusedTicksAreBitwiseThePlainFusedTickOnEveryRow (48 forward-level ticks: every draft, every
+    verify row, hidden, both costs, trunk KV, GDN state and MTP KV; k, the depth-1 row count, want_hidden and the offset
+    each change alone after a replayable recording, so a key check that missed one would replay; drop paths),
+    VulkanSpec.ReplayedFusedTicksAreBitwiseThePlainChainSpeculator (the chain Speculator, k = 1 and 3, 48 tokens:
+    drafts, tokens, per-tick cost, state; every fused tick through the kept recording, at least half replayed) and on
+    the CPU Spec.ReplayDecodeKeepsTheOneSequenceFusedTickAndMatchesThePlainModel (records, a two-sequence tick takes
+    the plain path). 22 hand mutants, 20 killed, 2 equivalent guards: k in the key (a linked verify has k + 1 rows, so
+    the verify key already changes with it) and the MTP block count (same storage with fewer blocks only follows a
+    rollback, and the chain reserves its rows before the key check) (~/.cache/halo-loop/q65chainreplay/mutants.py). tok/s not measured
+    (`--variants mtp-chain,replay-mtp-chain`, To measure).
+    **Next slice:** (3f) the `HALO_MTP_DEVICE_HIDDEN` draft depths (a fixed device hidden buffer in and out of the
+    kept one-row MTP recording), then chained ticks of several sequences.
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -634,6 +658,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   every chain depth records replay-form RoPE / KV write / attention (status words and their barriers on RADV,
   capacity-sized RoPE table) and nothing replays the chain until slice 3e-ii, so check `replay-mtp` + chain against
   chain alone for a tok/s loss before 3e-ii lands.
+  Slice 3e-ii, the fused chain + verify tick replays (2026-12-05): `--variants mtp-chain,replay-mtp-chain`, `--repeat 3`
+  (`EngineStats::replay_chain_replayed` shows how many fused ticks replayed; host time per tick, record vs replay).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

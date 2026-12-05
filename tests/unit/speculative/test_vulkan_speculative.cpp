@@ -911,6 +911,286 @@ TEST_F(VulkanSpec, ReplayedMtpDraftsAreBitwiseThePlainMtpForward) {
     }
 }
 
+// next.md step 4 slice 3e-ii at the forward level: fused draft + verify ticks (mtp_draft_chain_verify of one
+// sequence, host hidden) through the replaying model's kept chain recording, against the plain model's fused tick.
+// The tokens, hidden rows and lengths change every tick (a replay must re-read every word), the trunk and MTP KVs are
+// rolled back as the Speculator would, the block tables grow every 16 rows, and each key field changes alone once per
+// cycle: k (3 -> 2), the depth-1 row count (a kept draft makes a 2-row catch-up), the verify's want_hidden and
+// first_position - MTP KV length. Every draft, every verify row (the tiny model rejects the drafts, so the
+// Speculator test below never reads rows 1..k), the hidden rows, both StepResult costs and the final trunk KV, GDN
+// state and MTP KV must equal the plain model's, and the repeated shape replays.
+TEST_F(VulkanSpec, ReplayedFusedTicksAreBitwiseThePlainFusedTickOnEveryRow) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    ASSERT_TRUE(plain.model->has_mtp()) << "the tiny model needs its MTP block for this test";
+    auto qp = plain.seq(), qr = rep.seq();
+    struct Drop {  // the kept recordings bind qr: drop them before qr goes, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const std::size_t E = plain.model->n_embd();
+    const auto vocab = static_cast<std::size_t>(plain.model->n_vocab());
+    struct Shape {
+        std::size_t k = 3;
+        bool hidden = true;
+        std::int32_t off = 1;  // first_position - MTP KV length (the Speculator's + 1)
+    };
+    // A key change re-records into fresh buffers, which the next tick records over again before anything replays,
+    // so each field changes after at least two ticks of the same key (a replayable recording): a key check that missed
+    // it would replay. Per 24 ticks: off on tick 1, k on 6-7, want_hidden on 12, the 2-row depth 1 on 18.
+    const auto shape_of = [](std::size_t i) {
+        switch (i % 24) {
+            case 1: return Shape{.off = 2};
+            case 6:
+            case 7: return Shape{.k = 2};
+            case 12: return Shape{.hidden = false};
+            default: return Shape{};
+        }
+    };
+    // The verify keeps one row (every draft rejected) except on tick 17 of each 24, which keeps two, so tick 18's
+    // depth 1 catches up 2 rows.
+    const auto kept_of = [](std::size_t i) { return i % 24 == 17 ? std::size_t{2} : std::size_t{1}; };
+    const Toks pr = prompt("p0");
+    std::int32_t next = 0;
+    {
+        const std::array<std::size_t, 1> last{pr.size() - 1};
+        hm::SeqStep s;
+        s.tokens = pr;
+        s.logit_rows = last;
+        s.prefill = true;
+        hm::StepResult op, orr;
+        s.kv = &qp->kv;
+        s.gdn = &qp->gdn;
+        plain.model->forward(std::vector{s}, op);
+        s.kv = &qr->kv;
+        s.gdn = &qr->gdn;
+        rep.model->forward(std::vector{s}, orr);
+        next = op.seqs.at(0).argmax.at(0).index;
+        ASSERT_EQ(orr.seqs.at(0).argmax.at(0).index, next) << "prefill argmax";
+        // The MTP KV one row behind the trunk (the first tick's depth 1 is x alone, at MTP position L).
+        const Toks mt(pr.size() - 1, 7);
+        const std::vector<float> mh(mt.size() * E, 0.125F);
+        hm::MtpStep m;
+        m.tokens = mt;
+        m.hidden = mh;
+        m.logits = hm::LogitsMode::None;
+        m.first_position = 1;
+        hm::StepResult mo;
+        m.kv = &*qp->mtp_kv;
+        plain.model->mtp_forward(std::vector{m}, mo);
+        m.kv = &*qr->mtp_kv;
+        rep.model->mtp_forward(std::vector{m}, mo);
+    }
+    const hm::ReplayStats before = rep.model->replay_stats();
+    constexpr std::size_t n_ticks = 48;
+    std::size_t n = 1;  // this tick's depth-1 rows: the previous tick's kept rows
+    std::optional<std::tuple<std::size_t, std::size_t, bool, std::int32_t>> last_key;
+    for (std::size_t i = 0; i < n_ticks; ++i) {
+        const Shape sh = shape_of(i);
+        const std::size_t T = qp->kv.length();
+        SCOPED_TRACE("fused tick " + std::to_string(i) + " (k " + std::to_string(sh.k) + ", depth-1 rows " + std::to_string(n) +
+                     (sh.hidden ? ", hidden" : "") + ", off " + std::to_string(sh.off) + ") at length " + std::to_string(T));
+        // The MTP KV ends n + off - 1 rows short of the trunk: depth 1's last row (x) sits at MTP position T.
+        const std::size_t mlen = T - n - static_cast<std::size_t>(sh.off - 1);
+        ASSERT_LE(mlen, qp->mtp_kv->length()) << "the MTP KV must only roll back";
+        qp->mtp_kv->truncate(mlen);
+        qr->mtp_kv->truncate(mlen);
+        Toks mt(n);
+        for (std::size_t j = 0; j + 1 < n; ++j) mt[j] = static_cast<std::int32_t>((i * 31 + j * 17 + 5) % vocab);
+        mt[n - 1] = next;
+        std::vector<float> mh(n * E);
+        for (std::size_t x = 0; x < mh.size(); ++x) mh[x] = std::sin(0.29F * static_cast<float>(x) + 0.7F * static_cast<float>(i));
+        hm::MtpStep m;
+        m.tokens = mt;
+        m.hidden = mh;
+        m.first_position = static_cast<std::int32_t>(T - n + 1);
+        Toks vt(sh.k + 1, 0);  // rows 1..k embed the chain's device ids
+        vt[0] = next;
+        std::vector<std::size_t> rows(sh.k + 1);
+        for (std::size_t j = 0; j < rows.size(); ++j) rows[j] = j;
+        hm::SeqStep v;
+        v.tokens = vt;
+        v.logit_rows = rows;
+        v.want_hidden = sh.hidden;
+        v.n_state_slots = sh.k + 1;
+        v.gdn_path = hm::GdnPath::Recurrent;
+        const std::array<std::size_t, 1> ks{sh.k};
+        const std::array<std::ptrdiff_t, 1> link{0};
+        hm::StepResult dp, vp, dr, vr;
+        m.kv = &*qp->mtp_kv;
+        v.kv = &qp->kv;
+        v.gdn = &qp->gdn;
+        plain.model->mtp_draft_chain_verify(std::vector{m}, ks, dp, std::vector{v}, link, vp);
+        m.kv = &*qr->mtp_kv;
+        v.kv = &qr->kv;
+        v.gdn = &qr->gdn;
+        const hm::ReplayStats r0 = rep.model->replay_stats();
+        rep.model->mtp_draft_chain_verify(std::vector{m}, ks, dr, std::vector{v}, link, vr);
+        const hm::ReplayStats r1 = rep.model->replay_stats();
+        EXPECT_EQ(r1.chain_recorded + r1.chain_replayed, r0.chain_recorded + r0.chain_replayed + 1)
+            << "a kept-shape fused tick must go through the kept chain recording";
+        EXPECT_EQ(r1.recorded + r1.replayed + r1.mtp_recorded + r1.mtp_replayed,
+                  r0.recorded + r0.replayed + r0.mtp_recorded + r0.mtp_replayed)
+            << "a fused tick must not touch the decode / MTP draft recordings";
+        const auto key = std::make_tuple(sh.k, n, sh.hidden, sh.off);
+        if (last_key && *last_key != key) {
+            EXPECT_EQ(r1.chain_recorded, r0.chain_recorded + 1) << "a new key must re-record the chain, not replay";
+        }
+        last_key = key;
+        ASSERT_EQ(dr.seqs.at(0).argmax.size(), sh.k) << "drafts";
+        ASSERT_EQ(dp.seqs.at(0).argmax.size(), sh.k) << "plain drafts";
+        for (std::size_t d = 0; d < sh.k; ++d) {
+            const auto& a = dp.seqs[0].argmax[d];
+            const auto& b = dr.seqs[0].argmax[d];
+            EXPECT_EQ(b.index, a.index) << "depth " << d + 1 << " draft id";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                << "depth " << d + 1 << " draft logit bits, replay_decode " << b.value << " vs plain " << a.value;
+        }
+        ASSERT_EQ(vr.seqs.at(0).argmax.size(), sh.k + 1) << "verify rows";
+        for (std::size_t j = 0; j <= sh.k; ++j) {
+            const auto& a = vp.seqs.at(0).argmax.at(j);
+            const auto& b = vr.seqs[0].argmax[j];
+            EXPECT_EQ(b.index, a.index) << "verify row " << j << " argmax token";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                << "verify row " << j << " argmax logit bits, replay_decode " << b.value << " vs plain " << a.value;
+        }
+        EXPECT_EQ(vr.seqs[0].hidden.size(), vp.seqs[0].hidden.size()) << "verify hidden rows";
+        EXPECT_TRUE(vr.seqs[0].hidden == vp.seqs[0].hidden) << "the verify hidden rows differ from the plain model's";
+        halo::test::expect_same_cost(dr.cost, dp.cost, "draft cost");
+        halo::test::expect_same_cost(vr.cost, vp.cost, "verify cost");
+        ASSERT_EQ(qr->mtp_kv->length(), qp->mtp_kv->length()) << "MTP KV length after the chain";
+        ASSERT_EQ(qr->kv.length(), qp->kv.length()) << "trunk KV length after the verify";
+        // The Speculator's commit: keep 1 or 2 rows, continue from the last kept row's argmax.
+        const std::size_t kept = kept_of(i);
+        for (SequenceState* q : {qp.get(), qr.get()}) {
+            q->kv.truncate(q->kv.length() - (sh.k + 1) + kept);
+            q->gdn.commit_rows_kept(sh.k + 1, kept);
+        }
+        next = vp.seqs[0].argmax[kept - 1].index;
+        n = kept;
+    }
+    const hm::ReplayStats st = rep.model->replay_stats();
+    const std::uint64_t rec = st.chain_recorded - before.chain_recorded, played = st.chain_replayed - before.chain_replayed;
+    EXPECT_EQ(rec + played, n_ticks) << "every fused tick goes through the kept chain recording";
+    // Per 24 ticks 8 change a key field (each change and its return), each followed by a tick that is not replayable
+    // yet, and the tables grow every ~16 rows: at least an eighth replay.
+    EXPECT_GE(played, n_ticks / 8) << "the repeated k = 3 tick should replay between changes; recorded " << rec;
+    EXPECT_TRUE(st.chain_kept) << "the last fused tick leaves its recording kept";
+    EXPECT_EQ(qr->gdn.live(), qp->gdn.live()) << "GDN ring live slot";
+    EXPECT_TRUE(dump_kv(qr->kv) == dump_kv(qp->kv)) << "trunk KV rows differ from the plain model's";
+    EXPECT_TRUE(qr->gdn.snapshot().data == qp->gdn.snapshot().data) << "GDN recurrent/conv state differs";
+    EXPECT_TRUE(dump_kv(*qr->mtp_kv) == dump_kv(*qp->mtp_kv)) << "MTP KV rows differ from the plain model's";
+    // The chain recording binds both KVs: dropping either frees it, and drop_mtp_replays() frees it too.
+    rep.model->drop_replays(&qr->kv);
+    EXPECT_FALSE(rep.model->replay_stats().chain_kept) << "drop_replays(trunk KV) frees the kept chain recording";
+    {
+        // A k = 1 fused tick at the sequence's current length (MTP KV one row behind), committed as the Speculator
+        // would (the verify keeps row 0 only), so the next one starts from consistent trunk KV / GDN / MTP state.
+        const std::vector<float> mh(E, 0.5F);
+        const std::array<std::size_t, 2> rows{0, 1};
+        const std::array<std::size_t, 1> ks{1};
+        const std::array<std::ptrdiff_t, 1> link{0};
+        const auto tick = [&] {
+            const std::size_t T = qr->kv.length();
+            qr->mtp_kv->truncate(T - 1);
+            const Toks mt{next}, vt{next, 0};
+            hm::MtpStep m;
+            m.tokens = mt;
+            m.hidden = mh;
+            m.kv = &*qr->mtp_kv;
+            m.first_position = static_cast<std::int32_t>(T);
+            hm::SeqStep v;
+            v.tokens = vt;
+            v.logit_rows = rows;
+            v.n_state_slots = 2;
+            v.gdn_path = hm::GdnPath::Recurrent;
+            v.kv = &qr->kv;
+            v.gdn = &qr->gdn;
+            hm::StepResult d, o;
+            rep.model->mtp_draft_chain_verify(std::vector{m}, ks, d, std::vector{v}, link, o);
+            qr->kv.truncate(T + 1);
+            qr->gdn.commit_rows_kept(2, 1);
+            next = o.seqs.at(0).argmax.at(0).index;
+        };
+        tick();
+        EXPECT_TRUE(rep.model->replay_stats().chain_kept) << "a k = 1 fused tick keeps its recording again";
+        rep.model->drop_replays(&*qr->mtp_kv);
+        EXPECT_FALSE(rep.model->replay_stats().chain_kept) << "drop_replays(MTP KV) frees the kept chain recording";
+        tick();
+        EXPECT_TRUE(rep.model->replay_stats().chain_kept) << "a k = 1 fused tick keeps its recording again";
+        rep.model->drop_mtp_replays();
+        EXPECT_FALSE(rep.model->replay_stats().chain_kept) << "drop_mtp_replays() frees the kept chain recording";
+    }
+}
+
+// next.md step 4 slice 3e-ii through the Speculator: HALO_MTP_CHAIN ticks (host hidden, k = 1 and 3) on the replaying
+// model must emit the plain model's drafts and tokens with the same per-tick cost and end in the same state; every
+// fused tick goes through the kept chain recording and most of them replay.
+TEST_F(VulkanSpec, ReplayedFusedTicksAreBitwiseThePlainChainSpeculator) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    constexpr std::size_t n_tokens = 48;
+    for (const char* p : {"p0", "p1"}) {
+        for (const std::size_t k : {std::size_t{1}, std::size_t{3}}) {
+            SCOPED_TRACE(std::string(p) + " chain k=" + std::to_string(k));
+            auto sa = plain.spec(GateMode::Always, /*device_hidden=*/false, /*chain=*/true);
+            auto sb = rep.spec(GateMode::Always, /*device_hidden=*/false, /*chain=*/true);
+            auto qa = plain.seq();
+            auto qb = rep.seq();
+            struct Drop {  // the kept recordings bind qb: drop them before qb goes, even on an early return
+                const hm::Qwen35& m;
+                ~Drop() { m.drop_replays(); }
+            } const drop{*rep.model};
+            const hm::ReplayStats before = rep.model->replay_stats();
+            const std::uint64_t fused0 = sb.metrics().fused_ticks;
+            const Toks pr = prompt(p);
+            StepRequest pre;
+            pre.prefill = pr;
+            pre.seq = qa.get();
+            Toks ta = step1(sa, pre).out.at(0).tokens;
+            pre.seq = qb.get();
+            ASSERT_EQ(step1(sb, pre).out.at(0).tokens, ta) << "prefill token";
+            std::size_t ticks = 0;
+            while (ta.size() < n_tokens) {
+                StepRequest r;
+                r.token = ta.back();
+                r.max_draft = k;
+                r.max_emit = n_tokens - ta.size();
+                r.seq = qa.get();
+                const Tick a = step1(sa, r);
+                r.seq = qb.get();
+                const Tick b = step1(sb, r);
+                SCOPED_TRACE("tick " + std::to_string(ticks) + " at length " + std::to_string(qa->length()));
+                ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the plain speculator emitted no token";
+                EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, replay_decode vs plain";
+                ASSERT_EQ(b.out[0].tokens, a.out[0].tokens)
+                    << "emitted tokens, replay_decode " << str(b.out[0].tokens) << " vs plain " << str(a.out[0].tokens);
+                const hm::StepCost& ca = sa.metrics().last_cost;
+                const hm::StepCost& cb = sb.metrics().last_cost;
+                EXPECT_EQ(cb.kv_bytes, ca.kv_bytes) << "tick StepCost::kv_bytes";
+                EXPECT_EQ(cb.activation_bytes, ca.activation_bytes) << "tick StepCost::activation_bytes";
+                EXPECT_EQ(cb.total(), ca.total()) << "tick StepCost::total()";
+                ta.insert(ta.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+                ++ticks;
+            }
+            const hm::ReplayStats st = rep.model->replay_stats();
+            const std::uint64_t fused = sb.metrics().fused_ticks - fused0;
+            const std::uint64_t rec = st.chain_recorded - before.chain_recorded, played = st.chain_replayed - before.chain_replayed;
+            ASSERT_GT(fused, 0u) << "the chain Speculator ran no fused tick";
+            EXPECT_EQ(rec + played, fused) << "every fused tick goes through the kept chain recording";
+            EXPECT_GE(played * 2, fused) << "most fused ticks should replay: " << played << " of " << fused << " (recorded " << rec << ")";
+            expect_same_state(sb, *qb, sa, *qa, "replayed fused ticks vs plain");
+        }
+    }
+    EXPECT_EQ(plain.model->replay_stats().chain_recorded + plain.model->replay_stats().chain_replayed, 0u);
+}
+
 // next.md step 6: each fused projection form (and all three) must give the same tokens, drafts and
 // sequence state as the separate gemvs, with MTP off (R == 1 decode ticks) and k = 3 (R = 4 verify
 // forwards); the prompt prefill runs R > 1 in both.

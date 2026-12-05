@@ -486,10 +486,11 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
     } else if (replay_decode_ && max_draft_ > 0) {
         // Per-depth drafting (the default) verifies through forward(), whose greedy verify step (R = k + 1, rollback
         // slots, Argmax rows) the kept recording covers (next.md step 4 slice 3d), and drafts through mtp_forward(),
-        // whose host-hidden one-row-argmax steps the kept MTP recording covers (slice 3d-ii-b); the fused
-        // HALO_MTP_CHAIN tick, device-hidden draft steps and sampled requests (Full logits) don't.
+        // whose host-hidden one-row-argmax steps the kept MTP recording covers (slice 3d-ii-b); a lone sequence's fused
+        // HALO_MTP_CHAIN tick has its own kept recording (slice 3e-ii); device-hidden draft steps, fused ticks of
+        // several sequences and sampled requests (Full logits) don't replay.
         HALO_INFO("runtime", "greedy MTP draft and verify steps replay their kept recordings (HALO_REPLAY_DECODE, "
-                  "opt-in; not the fused HALO_MTP_CHAIN=1 tick, not the device-hidden draft steps of "
+                  "opt-in; HALO_MTP_CHAIN=1 ticks of one sequence too; not the device-hidden draft steps of "
                   "HALO_MTP_DEVICE_HIDDEN=1, not temperature > 0 yet)");
     } else if (replay_decode_) {
         HALO_INFO("runtime", "greedy decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not with "
@@ -716,6 +717,9 @@ EngineStats CpuEngine::stats() const {
     s.replay_mtp_recorded = rs.mtp_recorded;
     s.replay_mtp_replayed = rs.mtp_replayed;
     s.replay_mtp_kept = rs.mtp_kept;
+    s.replay_chain_recorded = rs.chain_recorded;
+    s.replay_chain_replayed = rs.chain_replayed;
+    s.replay_chain_kept = rs.chain_kept;
     s.queued_requests = pending_.size();
     // What is actually in effect (not what was requested): the live pool and model.
     s.threads = static_cast<std::uint32_t>(pool_ != nullptr ? pool_->size() : 0);

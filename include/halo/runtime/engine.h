@@ -167,6 +167,9 @@ struct EngineStats {
     std::uint64_t replay_mtp_recorded = 0;         ///< MTP draft steps recorded into the kept MTP recording (slice 3d-ii-b)
     std::uint64_t replay_mtp_replayed = 0;         ///< MTP draft steps run by replaying it (never on the CPU)
     bool replay_mtp_kept = false;                  ///< an MTP draft recording is kept now (dropped at every retire)
+    std::uint64_t replay_chain_recorded = 0;       ///< fused draft + verify ticks (HALO_MTP_CHAIN) recorded into the kept one (slice 3e-ii)
+    std::uint64_t replay_chain_replayed = 0;       ///< fused ticks run by replaying it (never on the CPU)
+    bool replay_chain_kept = false;                ///< a fused-tick recording is kept now (dropped at every retire)
     // Additive (WS-G M4): kernel configuration in effect and where it came from (TRD §56).
     std::uint32_t threads = 0;                     ///< worker thread-pool size
     std::uint32_t gdn_chunk = 0;                   ///< chunked-GDN prefill chunk

@@ -254,7 +254,7 @@ struct Qwen35Options {
     /// want_hidden) by rewriting its token, position and ring live words in place (Backend::refresh_step_input) and
     /// replaying it (Stream::replay()) while the sequence, its KV pool and its block table (same blocks storage,
     /// same length) are the recorded ones; any other step re-records (CPU streams never replay, so there every
-    /// step re-records). The fused draft + verify tick (mtp_draft_chain_verify) never replays yet. Results, state and
+    /// step re-records). The fused draft + verify tick (mtp_draft_chain_verify) has its own kept recording (below). Results, state and
     /// StepResult::cost are bit for bit the plain forward's. The kept recording binds the sequence's KV pool and
     /// GDN slab; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a new state at a
     /// destroyed one's address re-records instead of replaying. drop_replays() frees the kept recording and its
@@ -268,6 +268,14 @@ struct Qwen35Options {
     /// anything else re-records that slot. The hidden rows are a step import copied on the
     /// device (not a staged upload, which a replay would not read again). Results, MTP KV and cost are bit for bit
     /// the plain mtp_forward's; ReplayStats::mtp_* count it.
+    /// Slice 3e-ii: mtp_draft_chain_verify() keeps one more recording, its last fused tick of one sequence: one
+    /// host-hidden chain step with k >= 1 drafts linked to a verify step of the kept trunk shape above (k + 1 linear
+    /// rows, Argmax of every row, hidden optional). The next tick with the same trunk key, the same MTP SequenceKv
+    /// (pool storage id, block-table storage and size once the chain's rows are reserved), depth-1 row count, k and
+    /// first_position - MTP KV length rewrites the chain's token, position, per-depth length and hidden words and the
+    /// verify's token, position and live words, and replays; anything else re-records it. It binds the MTP KV as
+    /// well, so drop_mtp_replays() frees it too. Drafts, verify rows, both costs and every KV / GDN state are bit for
+    /// bit the plain fused tick's; ReplayStats::chain_* count it.
     bool replay_decode = false;
 };
 
@@ -280,6 +288,10 @@ struct ReplayStats {
     std::uint64_t mtp_recorded = 0;  ///< MTP draft steps recorded into the kept MTP stream
     std::uint64_t mtp_replayed = 0;  ///< MTP draft steps run by Stream::replay()
     bool mtp_kept = false;           ///< an MTP draft recording is kept now (drop_replays() / drop_mtp_replays() clear it)
+    /// The kept fused draft + verify tick (slice 3e-ii; mtp_draft_chain_verify of one sequence, see replay_decode).
+    std::uint64_t chain_recorded = 0;  ///< fused ticks recorded into the kept chain stream
+    std::uint64_t chain_replayed = 0;  ///< fused ticks run by Stream::replay()
+    bool chain_kept = false;           ///< a fused-tick recording is kept now (drop_replays() / drop_mtp_replays() clear it)
 };
 
 /// Which fused projection forms the loaded layers actually contain (Qwen35Options::fuse_gemv).

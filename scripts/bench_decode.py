@@ -205,6 +205,8 @@ VARIANTS = (
     Variant("replay-decode", "4", {"HALO_REPLAY_DECODE": "1"}, ("--mtp-draft", "0")),
     # MTP on (per-depth drafting, the default): the greedy verify steps replay; compare with the MTP baseline.
     Variant("replay-mtp", "4", {"HALO_REPLAY_DECODE": "1"}),
+    # Chained drafting with the fused draft + verify tick replaying its kept recording: compare with "mtp-chain".
+    Variant("replay-mtp-chain", "4", {"HALO_REPLAY_DECODE": "1", "HALO_MTP_CHAIN": "1"}),
     Variant("mtp-tree", "5", {"HALO_MTP_TREE": "1"}),
     Variant("fuse-gemv", "6", {"HALO_FUSE_GEMV": "all"}),
     Variant("coopmat", "7", {"HALO_COOPMAT": "1"}, bitwise=False),
