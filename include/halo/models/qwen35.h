@@ -240,6 +240,24 @@ struct Qwen35Options {
     /// recording yet. CPU and Vulkan backends only (Error(Unsupported) at construction otherwise: HIP refuses the
     /// replay forms).
     bool replay_form = false;
+    /// next.md step 4 slice 3b (opt-in, no env knob yet; needs replay_form, Error(Api) at construction
+    /// otherwise): forward() keeps the recording of its last plain decode step (one sequence, one token, Argmax of
+    /// row 0, no hidden, no prefill, no tree, no layer capture, the recurrent GDN path with no rollback slots) with
+    /// every per-step buffer at a fixed address, and runs the next such step by rewriting its token, position and
+    /// ring live words in place (Backend::refresh_step_input) and replaying it (Stream::replay()) while the
+    /// sequence, its KV pool and its block table (same blocks storage, same length) are the recorded ones; any
+    /// other step re-records (CPU streams never replay, so there every step re-records). Results, state and
+    /// StepResult::cost are bit for bit the plain forward's. The kept recording binds the sequence's KV pool and
+    /// GDN slab; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a new state at a
+    /// destroyed one's address re-records instead of replaying. drop_replays() frees the kept recording and its
+    /// buffers (e.g. when the sequence ends).
+    bool replay_decode = false;
+};
+
+/// Counters of Qwen35Options::replay_decode (Qwen35::replay_stats()).
+struct ReplayStats {
+    std::uint64_t recorded = 0;  ///< decode steps recorded into the kept stream (first use, shape change, CPU)
+    std::uint64_t replayed = 0;  ///< decode steps run by Stream::replay()
 };
 
 /// Which fused projection forms the loaded layers actually contain (Qwen35Options::fuse_gemv).
@@ -277,6 +295,13 @@ public:
     [[nodiscard]] bool reuse_streams() const noexcept;
     /// Whether trunk forwards record in the backends' replay form (Qwen35Options::replay_form).
     [[nodiscard]] bool replay_form() const noexcept;
+    /// Whether plain decode steps keep and replay their recording (Qwen35Options::replay_decode).
+    [[nodiscard]] bool replay_decode() const noexcept;
+    /// Recorded / replayed decode steps since construction (Qwen35Options::replay_decode; zeros when off).
+    [[nodiscard]] ReplayStats replay_stats() const;
+    /// Drops the kept decode recording and its buffers (Qwen35Options::replay_decode; a no-op otherwise), e.g.
+    /// when the sequence it last decoded ends.
+    void drop_replays() const;
     /// Fused projection forms present in the loaded layers (all false unless fuse_gemv / HALO_FUSE_GEMV asked).
     [[nodiscard]] FusedProjections fused_projections() const noexcept;
     /// Token rows an Argmax MTP draft scores: the gathered list's length (mtp_draft_ids / HALO_MTP_DRAFT_IDS; its

@@ -149,6 +149,9 @@ public:
     /// Error(Memory) on allocation failure.
     void attach(backend::Backend& be);
     [[nodiscard]] bool attached() const noexcept { return be_ != nullptr; }
+    /// Process-unique id of this pool, issued at construction (never reused; a move takes it along). Identifies
+    /// the storage a recording binds where an address could be reused (Qwen35Options::replay_decode).
+    [[nodiscard]] std::uint64_t storage_id() const noexcept { return storage_id_; }
     /// True when the host storage is the image (unattached, or a zero-copy attachment), so
     /// the host accessors are valid. False on a device-resident pool (accessors then throw
     /// Error(Unsupported), per ADR-001 §5.2).
@@ -177,6 +180,8 @@ public:
     void copy_block_host(BlockId dst, BlockId src);
 
 private:
+    static std::uint64_t next_storage_id() noexcept;
+    std::uint64_t storage_id_ = next_storage_id();
     [[nodiscard]] std::size_t offset(BlockId id, std::size_t layer, std::size_t kv) const noexcept;
     [[nodiscard]] float* host_storage(const char* what) const;  // Error(Unsupported) if device-resident
     [[nodiscard]] std::size_t image_bytes() const noexcept { return block_bytes_ * total_blocks(); }

@@ -15,6 +15,7 @@
 #include "halo/models/qwen35.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -213,6 +214,14 @@ struct Qwen35::Impl {
 bool fuse_norm = false;
     mutable std::mutex stream_mu;
     mutable std::vector<std::unique_ptr<backend::Stream>> stream_pool;
+
+    // ---- kept decode recording (Qwen35Options::replay_decode; default off) ---------------------------
+    // Declared after stream_pool: its Step gives its stream back to the pool when destroyed.
+    struct DecodeReplay;  // defined after TrunkRec
+    bool replay_decode = false;
+    mutable std::mutex replay_mu;  // forward() only try_locks it: a busy cache means the plain path
+    mutable std::shared_ptr<DecodeReplay> decode_replay;  // shared_ptr: deletable while DecodeReplay is incomplete
+    mutable ReplayStats replay_stats;
 
     std::unique_ptr<backend::Stream> acquire_stream() const {
         if (reuse_streams) {
@@ -465,6 +474,15 @@ bool fuse_norm = false;
         const Impl& I;
         std::unique_ptr<backend::Stream> s;
         std::vector<std::unique_ptr<Buffer>> arena;  // lives until the call returns (after wait)
+        std::vector<std::unique_ptr<Buffer>> imports;  // step imports of host memory (import_ro), as long as arena
+        /// Qwen35Options::replay_decode re-recording: the previous recording's arena, handed out again by
+        /// alloc_bytes() in allocation order while sizes and tiers match (a recording that reuses its buffers
+        /// zero-fills none of them, which the backend requires of a replayable recording).
+        std::vector<std::unique_ptr<Buffer>> spare;
+        std::size_t spare_next = 0;
+        /// Qwen35Options::replay_decode: head() downloads the argmax words here (fixed host memory a replay writes
+        /// again) instead of a local vector.
+        std::vector<std::byte>* head_words = nullptr;
         StepCost& cost;
         /// The last sync() completed (fence waited without throwing). Only then may the stream be
         /// pooled: after a failed submit/wait (e.g. device lost) it is destroyed instead.
@@ -482,13 +500,27 @@ bool fuse_norm = false;
             if (clean) I.release_stream(std::move(s));
         }
 
-        TensorRef alloc(std::size_t floats) {
-            arena.push_back(I.be->allocate(floats * kF32, backend::Tier::Vram));
+        TensorRef alloc(std::size_t floats) { return alloc_bytes(floats * kF32, backend::Tier::Vram); }
+        TensorRef alloc_bytes(std::uint64_t bytes, backend::Tier tier) {
+            if (spare_next < spare.size() && spare[spare_next] && spare[spare_next]->bytes() == bytes &&
+                spare[spare_next]->tier() == tier) {
+                arena.push_back(std::move(spare[spare_next++]));
+            } else {
+                spare_next = spare.size();  // the order diverged: allocate the rest fresh
+                arena.push_back(I.be->allocate(bytes, tier));
+            }
             return TensorRef::of(*arena.back());
         }
         TensorRef import_ro(std::span<const std::byte> v) {
-            arena.push_back(I.be->import_step_readonly(v));
-            return TensorRef::of(*arena.back());
+            imports.push_back(I.be->import_step_readonly(v));
+            return TensorRef::of(*imports.back());
+        }
+        /// Before recording again into this (idle) Step: the arena becomes the spare list, imports go.
+        void recycle() {
+            spare = std::move(arena);
+            arena.clear();
+            spare_next = 0;
+            imports.clear();
         }
         void sync() {
             clean = false;
@@ -616,6 +648,15 @@ bool fuse_norm = false;
         st.cost.activation_bytes += cpu::traffic_matmul(R, w.cols, nrows, 0).total();
     }
 
+    /// The part of one sequence's attention cost that depends on its history length `len` (n rows); a replayed
+    /// decode step swaps the recorded length's share for the new one's (Qwen35Options::replay_decode).
+    void attention_len_cost(StepCost& cost, std::size_t n, std::size_t len) const {
+        const cpu::OpTraffic t = cpu::traffic_attention(cpu::AttentionDims{nh, nkv, hd}, n, len);
+        const std::uint64_t kv = 2ULL * 4 * (len + n) * (nkv * hd);
+        cost.kv_bytes += kv;
+        cost.activation_bytes += t.total() - kv;
+    }
+
     /// Full-attention mixer (D-004): y[R, E] from normed input xn[R, E]. Writes the K/V
     /// rows of every sequence into its KV cache at rows [kv.length(), + n) of kv_layer.
     /// `replay_positions` > 0: RoPE in its replay form (RopeArgs::replay_positions).
@@ -651,7 +692,6 @@ bool fuse_norm = false;
         be->partial_rope(*st.s, backend::RopeArgs{a.kn, pos, u32(R), u32(nkv), u32(hd), u32(rot), theta, 0, {}, replay_positions});
         cost.activation_bytes += cpu::traffic_partial_rope(R, nh, rot).total() + cpu::traffic_partial_rope(R, nkv, rot).total();
 
-        const cpu::AttentionDims dims{nh, nkv, hd};
         const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
         for (const SeqRows& s : seqs) {
             const std::size_t len = s.kv->length();
@@ -690,9 +730,7 @@ bool fuse_norm = false;
             at.kv_type = l.type;
             at.tree_parent = s.tree_parent;
             be->attention(*st.s, at);
-            const cpu::OpTraffic t = cpu::traffic_attention(dims, s.n, len);
-            cost.kv_bytes += 2ULL * 4 * (len + s.n) * kvd;
-            cost.activation_bytes += t.total() - 2ULL * 4 * (len + s.n) * kvd;
+            attention_len_cost(cost, s.n, len);
         }
         // out = att * sigmoid(gate): the gate halves read in place with the head stride.
         be->mul_sigmoid(*st.s, backend::EltwiseArgs{a.att, qg.shifted(hd * kF32).with_stride(2 * hd * kF32), a.gated,
@@ -921,8 +959,7 @@ bool fuse_norm = false;
         const bool any_full = std::any_of(reqs.begin(), reqs.end(), [](const HeadReq& r) { return r.full; });
         HALO_CHECK(draft == nullptr || !any_full, ErrorCode::Api, "qwen35: full logits from the gathered draft head");
         const TensorRef logits = any_full ? st.alloc(n * n_vocab) : TensorRef{};
-        st.arena.push_back(be->allocate(n * backend::kArgmaxResultBytes, backend::Tier::Host));
-        const TensorRef res = TensorRef::of(*st.arena.back());
+        const TensorRef res = st.alloc_bytes(n * backend::kArgmaxResultBytes, backend::Tier::Host);
         const DType wtype = draft != nullptr ? draft->type : head_w.ref.type();
         const Buffer& wbuf = draft != nullptr ? *draft->buf : *head_w.buf;
         backend::GemvArgs hg{wtype, TensorRef::of(wbuf), xs, logits, u32(vocab_rows), u32(E), u32(n), {}};
@@ -933,7 +970,9 @@ bool fuse_norm = false;
                                                u32(draft != nullptr ? 0 : std::min<std::size_t>(valid_vocab, vocab_rows)),
                                                {},
                                                {}});
-        std::vector<std::byte> words(n * backend::kArgmaxResultBytes);
+        std::vector<std::byte> local_words;
+        std::vector<std::byte>& words = st.head_words != nullptr ? *st.head_words : local_words;
+        words.assign(n * backend::kArgmaxResultBytes, std::byte{0});
         be->download(*st.s, res, std::span(words));
         // Full logits rows ride the same submission as the argmax words (next.md step 4: one
         // submit and one fence wait per forward; a second sync here cost every sampled,
@@ -1060,6 +1099,9 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
     HALO_CHECK(!I.replay_form || I.be->kind() == backend::Kind::Cpu || I.be->kind() == backend::Kind::Vulkan,
                ErrorCode::Unsupported, "qwen35: replay_form needs the CPU or Vulkan backend, not {}",
                backend::to_string(I.be->kind()));
+    I.replay_decode = options.replay_decode;
+    HALO_CHECK(!I.replay_decode || I.replay_form, ErrorCode::Api,
+               "qwen35: replay_decode needs replay_form (a replay rewrites the step words the replay forms read)");
     I.parse_fuse_env(options.fuse_gemv ? options.fuse_gemv->c_str() : std::getenv("HALO_FUSE_GEMV"));
     const auto& hp = m.hparams();
     I.hp = &hp;
@@ -1155,12 +1197,11 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
     }
 }
 
-Qwen35::~Qwen35() = default;
-
 const model::Qwen35HParams& Qwen35::hparams() const noexcept { return *impl_->hp; }
 bool Qwen35::has_mtp() const noexcept { return impl_->mtp.has_value(); }
 bool Qwen35::reuse_streams() const noexcept { return impl_->reuse_streams; }
 bool Qwen35::replay_form() const noexcept { return impl_->replay_form; }
+bool Qwen35::replay_decode() const noexcept { return impl_->replay_decode; }
 FusedProjections Qwen35::fused_projections() const noexcept {
     return {.ffn = impl_->has_fused_ffn,
             .ba = impl_->has_fused_ba,
@@ -1263,6 +1304,7 @@ struct TrunkRec {
     std::vector<std::int32_t> ids, pos;
     std::vector<std::vector<std::int32_t>> tree_par;  // per-step copies of tree_parents (imported)
     std::vector<std::int32_t> live;                   // Qwen35Options::replay_form: per-step GDN ring live slots (imported)
+    std::uint32_t replay_positions = 0;               // the RoPE replay range record_forward chose (0 = plain RoPE)
 };
 
 /// Every check of a trunk step, before any state is touched.
@@ -1416,6 +1458,7 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
             replay_positions = static_cast<std::uint32_t>(max_cap);
         }
     }
+    tr.replay_positions = replay_positions;
     const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
     const Impl::Acts a = I.make_acts(st, R, any_gdn);
     const TensorRef hbuf = st.alloc(R * E);
@@ -1501,6 +1544,126 @@ void commit_forward(std::span<const SeqStep> steps) {
     for (const SeqStep& s : steps) {
         s.kv->commit(s.tokens.size());
         s.gdn->mark_slots_written(s.tree_parents.empty() ? s.tokens.size() : s.tokens.size() - 1, s.n_state_slots);
+    }
+}
+
+}  // namespace
+
+/// Qwen35Options::replay_decode: the kept recording of the last plain decode step. Not movable (the Step refers to
+/// `cost`, the recorded imports to `tr`'s vectors, the head download to `words`).
+struct Qwen35::Impl::DecodeReplay {
+    StepCost cost;  // the recording's cost (declared before st, which refers to it)
+    Step st;
+    TrunkRec tr;
+    std::vector<std::byte> words;  // the head's argmax words, written again by every replay
+    // What the recording binds or baked in: replayable only for this sequence, pool and block table. The pool's and
+    // the GDN state's storage ids, not their addresses, name the device buffers the recording binds: a new object
+    // can land at a freed one's address.
+    const kv_cache::SequenceKv* kv = nullptr;
+    const kv_cache::KvPool* pool = nullptr;
+    std::uint64_t pool_id = 0, gdn_id = 0;
+    std::size_t pool_blocks = 0;
+    const kv_cache::BlockId* blocks = nullptr;
+    std::size_t n_blocks = 0;
+    const state::GdnState* gdn = nullptr;
+    std::size_t ring = 0;
+    std::size_t len_rec = 0;  // the recorded history length (StepResult::cost swaps its attention share)
+    bool forms = false;       // the recording read every per-step scalar from a word (else never replayed)
+
+    explicit DecodeReplay(const Impl& I) : st(I, cost) {}
+    DecodeReplay(const DecodeReplay&) = delete;
+    DecodeReplay& operator=(const DecodeReplay&) = delete;
+
+    [[nodiscard]] bool same_key(const SeqStep& s) const noexcept {
+        return kv == s.kv && pool == &s.kv->pool() && pool_id == s.kv->pool().storage_id() &&
+               gdn_id == s.gdn->storage_id() && pool_blocks == s.kv->pool().total_blocks() &&
+               blocks == s.kv->blocks().data() && n_blocks == s.kv->blocks().size() && gdn == s.gdn &&
+               ring == s.gdn->ring_size();
+    }
+    void set_key(const SeqStep& s) noexcept {
+        kv = s.kv;
+        pool = &s.kv->pool();
+        pool_id = s.kv->pool().storage_id();
+        gdn_id = s.gdn->storage_id();
+        pool_blocks = s.kv->pool().total_blocks();
+        blocks = s.kv->blocks().data();
+        n_blocks = s.kv->blocks().size();
+        gdn = s.gdn;
+        ring = s.gdn->ring_size();
+    }
+};
+
+namespace {
+
+/// Is this validated step the shape Qwen35Options::replay_decode keeps (one sequence, one plain decode row, the
+/// argmax of row 0 only, no rollback slots, the recurrent GDN path)?
+bool decode_replay_shape(const Impl& I, std::span<const SeqStep> steps, const TrunkRec& tr, const ForwardOptions& opts) {
+    if (!I.replay_decode || steps.size() != 1 || opts.capture_layer_inputs) return false;
+    const SeqStep& s = steps[0];
+    // A kernel-1 conv keeps the plain ring (its live slot baked in), so such a model never replays.
+    const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
+    return s.tokens.size() == 1 && s.tree_parents.empty() && !s.prefill && s.logits == LogitsMode::Argmax &&
+           s.logit_rows.size() == 1 && s.logit_rows[0] == 0 && !s.want_hidden && s.n_state_slots == 0 &&
+           !tr.gseqs[0].chunked && (!any_gdn || I.conv_k >= 2);
+}
+
+/// One begun decode step of decode_replay_shape through the kept recording: replayed when the recording matches
+/// the step and the stream can replay it, recorded again (into the same buffers) otherwise. Leaves out.seqs[0] and
+/// out.cost as the plain forward would. Drops the recording on any error.
+void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& slot, const SeqStep& s, TrunkRec& vtr,
+                           StepResult& out, std::uint64_t embd_row_bytes) {
+    std::size_t n_attn = 0;
+    for (const LayerW& l : I.layers) n_attn += l.kind == LayerKind::FullAttention ? 1 : 0;
+    const std::size_t len = s.kv->length();
+    try {
+        if (!slot) slot = std::make_shared<Impl::DecodeReplay>(I);
+        Impl::DecodeReplay& c = *slot;
+        if (c.forms && c.same_key(s) && c.st.s->replayable()) {
+            // Same sequence, pool and block table: rewrite the words in place, re-read them, run the recording again.
+            c.tr.ids[0] = s.tokens[0];
+            c.tr.pos[0] = static_cast<std::int32_t>(len);
+            c.tr.live[0] = static_cast<std::int32_t>(s.gdn->live());
+            for (const auto& b : c.st.imports) I.be->refresh_step_input(*b);
+            c.st.clean = false;
+            c.st.s->replay();
+            c.st.s->wait();
+            c.st.clean = true;
+            const std::vector<backend::ArgmaxResult> best = backend::decode_argmax(c.words);
+            out.seqs[0].argmax.assign(1, cpu::TopKEntry{best.at(0).index, best.at(0).value});
+            // The recording's cost with its history length's attention share swapped for this step's.
+            StepCost rec, now;
+            for (std::size_t i = 0; i < n_attn; ++i) {
+                I.attention_len_cost(rec, 1, c.len_rec);
+                I.attention_len_cost(now, 1, len);
+            }
+            out.cost = c.cost;
+            out.cost.kv_bytes = out.cost.kv_bytes - rec.kv_bytes + now.kv_bytes;
+            out.cost.activation_bytes = out.cost.activation_bytes - rec.activation_bytes + now.activation_bytes;
+            ++I.replay_stats.replayed;
+            return;
+        }
+        // Record (again): the previous recording's buffers are handed out again, so this one zero-fills none of
+        // them and the next step can replay it. The validated TrunkRec moves in: its vectors are the step words.
+        c.forms = false;
+        c.st.recycle();
+        c.st.head_words = &c.words;
+        c.tr = std::move(vtr);
+        c.cost = {};
+        c.cost.weight_passes = 1;
+        const std::array<SeqStep, 1> one{s};
+        record_forward(I, c.st, one, c.tr, out, ForwardOptions{}, {}, embd_row_bytes);
+        // head() submitted and waited (row 0 wants its argmax): no second, empty submission, which would end the
+        // replayable recording.
+        out.cost = c.cost;
+        c.set_key(s);
+        c.len_rec = len;
+        const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
+        c.forms = (n_attn == 0 || (!c.tr.seqs[0].row_word.empty() && c.tr.replay_positions > 0)) &&
+                  (!any_gdn || !c.tr.gseqs[0].live_word.empty());
+        ++I.replay_stats.recorded;
+    } catch (...) {
+        slot.reset();  // aborts the stream; the next decode step records afresh
+        throw;
     }
 }
 
@@ -1837,6 +2000,14 @@ void Qwen35::forward(std::span<const SeqStep> steps, StepResult& out, const Forw
     validate_forward(I, gdn_shape(), kv_layout(), steps, tr, "forward");
     begin_forward(I, steps, tr, out);
     if (steps.empty()) return;
+    if (decode_replay_shape(I, steps, tr, opts)) {
+        std::unique_lock<std::mutex> lk(I.replay_mu, std::try_to_lock);
+        if (lk.owns_lock()) {  // else another thread holds the kept recording: the plain path below
+            forward_decode_replay(I, I.decode_replay, steps[0], tr, out, embedding_row_bytes());
+            commit_forward(steps);
+            return;
+        }
+    }
     StepCost& cost = out.cost;
     cost.weight_passes = 1;
     Impl::Step st(I, cost);
@@ -1844,6 +2015,18 @@ void Qwen35::forward(std::span<const SeqStep> steps, StepResult& out, const Forw
     st.sync();
     commit_forward(steps);
 }
+
+ReplayStats Qwen35::replay_stats() const {
+    const std::lock_guard<std::mutex> lk(impl_->replay_mu);
+    return impl_->replay_stats;
+}
+
+void Qwen35::drop_replays() const {
+    const std::lock_guard<std::mutex> lk(impl_->replay_mu);
+    impl_->decode_replay.reset();
+}
+
+Qwen35::~Qwen35() = default;
 
 void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const {
     const Impl& I = *impl_;

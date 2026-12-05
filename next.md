@@ -324,10 +324,34 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     word on chunked steps, plain start beside the word, tree rows taking the word, no / off-by-one table-cap check)
     all fail them (~/.cache/halo-loop/q65form/mutants.py). Not covered on the CPU: a tree step under the replay form
     (the Vulkan test covers it). Nothing replays a recording yet; tok/s not measured (default path unchanged).
-    **Next slices:** (3b) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
-    with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
-    capacity hold, re-recording otherwise (rewriting ids/positions/live words with `refresh_step_input`, with
-    `replay_form` recordings only); bitwise equal to the recorded path on RADV.
+    **Done 2026-12-05, slice 3b, the model replays its plain decode step (opt-in):** `Qwen35Options::replay_decode`
+    (default off, no env knob yet; needs `replay_form`, Error(Api) at construction otherwise) keeps the recording of
+    the last plain decode step (one sequence, one token, the argmax of row 0, no hidden, no prefill, no tree, no layer
+    capture, the recurrent GDN path with no rollback slots, and a kernel size >= 2 conv) in one kept `Step`: its arena
+    is handed out again in allocation order when it re-records (so the new recording zero-fills no fresh buffer and is
+    replayable), its token / position / ring live words are host vectors at fixed addresses, and the head downloads its
+    argmax words into fixed host memory. The next such step on the same sequence (same SequenceKv, KvPool storage,
+    block-table storage and length, GdnState storage, ring size) rewrites the three words, `refresh_step_input`s every
+    step import (the block table included) and runs `Stream::replay()`; anything else re-records (CPU streams never
+    replay, so there every step re-records). `StepResult::cost` swaps the recorded history length's attention share
+    for the new one's (`attention_len_cost`). The key uses the new `KvPool::storage_id()` / `GdnState::storage_id()`
+    (process-unique, issued at construction) rather than addresses alone, so a state built at a destroyed one's
+    address re-records instead of replaying into the freed slab; `drop_replays()` frees the kept recording,
+    `replay_stats()` counts recorded / replayed steps. Bit for bit the plain model on RADV: 64 decode steps of one
+    sequence (four block-table growths, >= 50 replays), two sequences alternating (re-record each step), a want_hidden
+    step in between and 6 more replays, tokens, argmax logit bits, cost, hidden rows, KV rows and GDN state
+    (VulkanSpec.ReplayedDecodeStepsAreBitwiseThePlainForward); a GdnState replaced in place beside the same cleared
+    SequenceKv records afresh and matches the plain model (VulkanSpec.ReplayedDecodeNeverRunsOnANewStateAtAnOldAddress);
+    the CPU records every step and matches the plain model, and replay_decode without replay_form is refused
+    (BackendLimits.ReplayDecodeOnTheCpuRecordsEveryStepAndMatchesThePlainModel, .ReplayDecodeNeedsTheReplayForm).
+    15 hand mutants, 13 killed, 2 equivalent: the activation-cost swap (attention's activation bytes don't depend on
+    the length) and the block-count key check (`SequenceKv::reserve` reserves exactly, so every growth moves the block
+    vector and the storage check already differs; kept as a guard) (~/.cache/halo-loop/q65decode/mutants.py). Not
+    covered: the HIP path (replay_form refuses HIP). Nothing outside the tests sets replay_decode yet; tok/s not
+    measured (default path unchanged).
+    **Next slices:** (3c) wire `replay_decode` into the engine / CLI (an opt-in flag + `scripts/bench_decode.py`
+    variant, `drop_replays()` when a sequence ends) so it can be measured; (3d) the same kept recording for the MTP
+    verify shape (R = k + 1, rollback slots) and the drafting chain.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
@@ -499,6 +523,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   now keeps its staging buffers until the stream's next `wait()`, so peak host-visible memory, not tok/s, is the check.
   KV start, attention length and GDN/conv ring live words (2026-12-05): nothing to measure until slice 3 passes them;
   the default path only pushes a few more words per dispatch.
+  Slice 3b, `Qwen35Options::replay_decode` (2026-12-05): nothing to measure until slice 3c gives it a flag and a
+  bench variant; then plain decode (MTP off) with and without it: host time per token (record vs replay) and tok/s.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

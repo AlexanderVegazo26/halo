@@ -3,6 +3,7 @@
 #include "halo/kv_cache/paged_kv.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -53,6 +54,11 @@ std::size_t KvPool::max_blocks(const KvLayout& layout, Placement placement, std:
 std::uint64_t KvPool::segment_bytes_for(const KvLayout& layout, Placement placement, std::size_t n_blocks) {
     const std::uint64_t unit = placement == Placement::Single ? layout.block_bytes() : layout.layer_block_bytes();
     return mul_checked(unit, n_blocks, "segment");
+}
+
+std::uint64_t KvPool::next_storage_id() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
 }
 
 KvPool::KvPool(KvLayout layout, std::size_t n_blocks, Placement placement, bool host_image)

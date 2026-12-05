@@ -43,6 +43,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <unistd.h>
@@ -373,6 +374,156 @@ TEST_F(VulkanSpec, ReplayFormForwardsAreBitwiseThePlainForms) {
         EXPECT_EQ(d, -1) << "tree: replay-form drafts of tick " << d << " differ from the plain form";
         expect_same_state(tb, *qb, ta, *qa, "tree: replay form vs plain form");
     }
+}
+
+// next.md step 4 slice 3b: Qwen35Options::replay_decode keeps the recording of a plain decode step (R = 1) and
+// replays it with the token, position and ring live words rewritten in place while the sequence and its block
+// table hold, re-recording otherwise. Every step must give the plain model's argmax token and logit bits and
+// StepResult::cost, and the sequences end with the same KV rows and GDN state: one sequence decoding 64 tokens
+// (its table grows past four 16-row blocks, 3 -> 4 without moving the block vector), two sequences alternating (every step re-records), a non-decode step
+// (want_hidden) in between, then the first sequence again (its kept recording replays once more).
+TEST_F(VulkanSpec, ReplayedDecodeStepsAreBitwiseThePlainForward) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    ASSERT_TRUE(rep.model->replay_decode()) << "Qwen35Options::replay_decode = true was not applied";
+    ASSERT_FALSE(plain.model->replay_decode());
+    auto pa = plain.seq(), pb = plain.seq(), ra = rep.seq(), rb = rep.seq();
+    struct Drop {  // the kept recording binds ra / rb: drop it before they go, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const auto step = [](SequenceState& q, std::span<const std::int32_t> toks, std::span<const std::size_t> rows, bool prefill,
+                         bool hidden) {
+        hm::SeqStep s;
+        s.tokens = toks;
+        s.kv = &q.kv;
+        s.gdn = &q.gdn;
+        s.logit_rows = rows;
+        s.logits = hm::LogitsMode::Argmax;
+        s.prefill = prefill;
+        s.want_hidden = hidden;
+        return s;
+    };
+    std::int32_t next_a = 0, next_b = 0;
+    std::size_t decode_steps = 0, n_step = 0;
+    // One forward on both models; checks they agree and returns the plain model's argmax.
+    const auto both = [&](SequenceState& qp, SequenceState& qr, std::span<const std::int32_t> toks, bool prefill, bool hidden) {
+        SCOPED_TRACE("forward " + std::to_string(n_step++) + " at length " + std::to_string(qp.length()));
+        const std::array<std::size_t, 1> row{toks.size() - 1};
+        hm::StepResult op, orr;
+        plain.model->forward(std::vector{step(qp, toks, row, prefill, hidden)}, op);
+        rep.model->forward(std::vector{step(qr, toks, row, prefill, hidden)}, orr);
+        if (toks.size() == 1 && !hidden) ++decode_steps;
+        const auto& a = op.seqs.at(0).argmax.at(0);
+        const auto& b = orr.seqs.at(0).argmax.at(0);
+        EXPECT_EQ(b.index, a.index) << "argmax token, replay_decode vs plain";
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+            << "argmax logit bits, replay_decode " << b.value << " vs plain " << a.value;
+        EXPECT_EQ(orr.cost.kv_bytes, op.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+        EXPECT_EQ(orr.cost.activation_bytes, op.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+        EXPECT_EQ(orr.cost.total(), op.cost.total()) << "StepResult::cost.total()";
+        EXPECT_EQ(orr.cost.weight_passes, op.cost.weight_passes) << "StepResult::cost.weight_passes";
+        EXPECT_EQ(orr.seqs[0].hidden.size(), op.seqs[0].hidden.size()) << "want_hidden rows";
+        EXPECT_TRUE(orr.seqs[0].hidden == op.seqs[0].hidden) << "the hidden rows differ from the plain model's";
+        return a.index;
+    };
+    const auto decode = [&](SequenceState& qp, SequenceState& qr, std::int32_t& tok, bool hidden = false) {
+        const std::array<std::int32_t, 1> t{tok};
+        tok = both(qp, qr, t, false, hidden);
+    };
+    const Toks p0 = prompt("p0"), p1 = prompt("p1");
+    next_a = both(*pa, *ra, p0, true, false);
+    next_b = both(*pb, *rb, p1, true, false);
+    // 64 steps: the table grows to 4+ blocks, and 3 -> 4 keeps the vector's storage (only its size tells).
+    for (int i = 0; i < 64; ++i) decode(*pa, *ra, next_a);
+    const hm::ReplayStats lone = rep.model->replay_stats();
+    EXPECT_GE(lone.replayed, 50u) << "a lone sequence's decode steps should mostly replay; recorded " << lone.recorded;
+    for (int i = 0; i < 5; ++i) {
+        decode(*pb, *rb, next_b);
+        decode(*pa, *ra, next_a);
+    }
+    decode(*pa, *ra, next_a, /*hidden=*/true);  // not the kept shape: the plain path
+    for (int i = 0; i < 6; ++i) decode(*pa, *ra, next_a);
+    const hm::ReplayStats st = rep.model->replay_stats();
+    EXPECT_EQ(st.recorded + st.replayed, decode_steps) << "every plain decode step goes through the kept recording";
+    EXPECT_GE(st.replayed, lone.replayed + 5) << "the steps after the alternation and the hidden step should replay";
+    EXPECT_EQ(plain.model->replay_stats().recorded + plain.model->replay_stats().replayed, 0u);
+    for (const auto& [p, r, name] : {std::tuple{pa.get(), ra.get(), "a"}, std::tuple{pb.get(), rb.get(), "b"}}) {
+        SCOPED_TRACE(std::string("sequence ") + name);
+        EXPECT_EQ(r->length(), p->length());
+        EXPECT_EQ(r->gdn.live(), p->gdn.live()) << "GDN ring live slot";
+        EXPECT_TRUE(dump_kv(r->kv) == dump_kv(p->kv)) << "trunk KV rows differ from the plain model's";
+        EXPECT_TRUE(r->gdn.snapshot().data == p->gdn.snapshot().data) << "GDN recurrent/conv state differs";
+    }
+}
+
+// The kept recording binds the sequence's GDN slab: a GdnState destroyed without drop_replays() and a new one built
+// at the same address (beside the same SequenceKv, cleared, so even its block table keeps its storage) must not
+// replay the old recording, which would read and write the freed slab. Its first decode step records afresh, and
+// the new sequence matches the plain model.
+TEST_F(VulkanSpec, ReplayedDecodeNeverRunsOnANewStateAtAnOldAddress) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    halo::kv_cache::SequenceKv kv(*rep.kv_pool);
+    std::optional<halo::state::GdnState> gdn;  // emplace() twice: the second state lives at the first one's address
+    struct Drop {  // declared after kv and gdn: runs before they go
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const auto fwd = [](const hm::Qwen35& m, halo::kv_cache::SequenceKv& k, halo::state::GdnState& g,
+                        std::span<const std::int32_t> toks) {
+        const std::array<std::size_t, 1> row{toks.size() - 1};
+        hm::SeqStep s;
+        s.tokens = toks;
+        s.kv = &k;
+        s.gdn = &g;
+        s.logit_rows = row;
+        s.prefill = toks.size() > 1;
+        hm::StepResult o;
+        m.forward(std::vector{s}, o);
+        return o.seqs.at(0).argmax.at(0).index;
+    };
+    // Prefill p0, then n decode steps; returns the decoded tokens.
+    const auto run = [&](const hm::Qwen35& m, halo::kv_cache::SequenceKv& k, halo::state::GdnState& g, std::size_t n) {
+        std::int32_t tok = fwd(m, k, g, prompt("p0"));
+        Toks out;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::array<std::int32_t, 1> t{tok};
+            tok = fwd(m, k, g, t);
+            out.push_back(tok);
+        }
+        return out;
+    };
+    constexpr std::size_t n = 3;
+    gdn.emplace(rep.model->gdn_shape(), k_slots);
+    const halo::state::GdnState* first = &*gdn;
+    const std::uint64_t first_id = gdn->storage_id();
+    (void)run(*rep.model, kv, *gdn, n);
+    const hm::ReplayStats before = rep.model->replay_stats();
+    ASSERT_GT(before.replayed, 0u) << "the first state's decode steps should replay";
+    const auto* table = kv.blocks().data();
+    const std::size_t n_table = kv.blocks().size();
+    kv.clear();    // keeps the block vector's storage
+    gdn.reset();   // no drop_replays(): the kept recording still binds the destroyed slab
+    gdn.emplace(rep.model->gdn_shape(), k_slots);
+    ASSERT_EQ(&*gdn, first) << "std::optional reuses its storage";
+    EXPECT_NE(gdn->storage_id(), first_id) << "a new GdnState must get a new storage id";
+    const Toks got = run(*rep.model, kv, *gdn, n);
+    ASSERT_EQ(kv.blocks().data(), table) << "the cleared SequenceKv should reuse its block vector (else this test proves less)";
+    ASSERT_EQ(kv.blocks().size(), n_table) << "the same prompt and steps should use as many blocks";
+    EXPECT_GT(rep.model->replay_stats().recorded, before.recorded)
+        << "the new state's first decode step must record, not replay the recording bound to the old slab";
+    auto ref = plain.seq();
+    const Toks want = run(*plain.model, ref->kv, ref->gdn, n);
+    EXPECT_EQ(got, want) << "the new state at the old address " << str(got) << " != plain " << str(want);
+    EXPECT_TRUE(gdn->snapshot().data == ref->gdn.snapshot().data) << "GDN state of the new sequence";
+    EXPECT_TRUE(dump_kv(kv) == dump_kv(ref->kv)) << "trunk KV rows of the new sequence";
 }
 
 // next.md step 6: each fused projection form (and all three) must give the same tokens, drafts and

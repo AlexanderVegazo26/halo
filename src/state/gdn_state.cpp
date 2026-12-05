@@ -3,6 +3,7 @@
 #include "halo/state/gdn_state.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -34,6 +35,11 @@ std::size_t GdnShape::conv_floats() const {
 }
 
 std::size_t GdnShape::total_floats() const { return mul_checked(n_layers, layer_floats()); }
+
+std::uint64_t GdnState::next_storage_id() noexcept {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 GdnState::GdnState(GdnShape shape, std::size_t max_slots)
     : shape_(shape),

@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <filesystem>
@@ -869,6 +870,78 @@ TEST_F(BackendLimits, ReplayFormKeepsThePlainRopePastTheIndexedTableCap) {
             EXPECT_TRUE(halo::test::bitwise(qn.gdn.recurrent(layer), qp.gdn.recurrent(layer), "recurrent " + std::to_string(layer)));
         }
     }
+}
+
+// next.md step 4 slice 3b: a kept decode recording replays by rewriting the words the replay forms read, so
+// replay_decode without replay_form is refused when the model is built.
+TEST_F(BackendLimits, ReplayDecodeNeedsTheReplayForm) {
+    Qwen35Options opts;
+    opts.replay_decode = true;
+    try {
+        const Qwen35 m(*nm_, *cpu_, opts);
+        ADD_FAILURE() << "replay_decode without replay_form must throw Error(Api)";
+    } catch (const halo::Error& e) {
+        EXPECT_EQ(e.code(), halo::ErrorCode::Api) << e.what();
+    }
+    opts.replay_form = true;
+    const Qwen35 m(*nm_, *cpu_, opts);
+    EXPECT_TRUE(m.replay_decode()) << "replay_form + replay_decode was not applied";
+    EXPECT_FALSE(Qwen35(*nm_, *cpu_, Qwen35Options{}).replay_decode()) << "replay_decode must default to off";
+}
+
+// CPU streams never replay: with replay_decode every plain decode step records into the kept stream again
+// (recycled buffers, fixed words), and tokens, argmax values, StepResult::cost and the GDN state stay bit for bit
+// the plain model's, across block-table growth and an interleaved non-decode step.
+TEST_F(BackendLimits, ReplayDecodeOnTheCpuRecordsEveryStepAndMatchesThePlainModel) {
+    Qwen35Options opts;
+    opts.replay_form = true;
+    opts.replay_decode = true;
+    const Qwen35 nw(*nm_, *cpu_, opts);
+    const Qwen35 pl(*nm_, *cpu_);
+    KvPool pn(nw.kv_layout(), 8), pp(pl.kv_layout(), 8), mn(nw.mtp_kv_layout(), 1), mp(pl.mtp_kv_layout(), 1);
+    std::size_t decode_steps = 0;
+    {
+        TestSeq qn(pn, mn, nw.gdn_shape(), 3), qp(pp, mp, pl.gdn_shape(), 3);
+        struct Drop {  // the kept recording binds qn: drop it before qn goes, even on an early return
+            const Qwen35& m;
+            ~Drop() { m.drop_replays(); }
+        } const drop{nw};
+        Tokens gen(nw.n_vocab());
+        const auto prompt = gen.next(5);
+        const std::vector<std::size_t> last{4}, row0{0};
+        StepResult rn, rp;
+        nw.forward(std::vector{seq_step(qn, prompt, last, LogitsMode::Argmax)}, rn);
+        pl.forward(std::vector{seq_step(qp, prompt, last, LogitsMode::Argmax)}, rp);
+        std::int32_t tok = rp.seqs.at(0).argmax.at(0).index;
+        for (std::size_t i = 0; i < 24; ++i) {  // 5 + 24 rows: the block table grows from 1 to 2 blocks
+            SCOPED_TRACE("decode step " + std::to_string(i) + " at length " + std::to_string(qp.kv.length()));
+            const std::array<std::int32_t, 1> t{tok};
+            // Step 12 wants the hidden too: not the kept shape, so the plain path runs it.
+            const bool hidden = i == 12;
+            nw.forward(std::vector{seq_step(qn, t, row0, LogitsMode::Argmax, hidden)}, rn);
+            pl.forward(std::vector{seq_step(qp, t, row0, LogitsMode::Argmax, hidden)}, rp);
+            decode_steps += hidden ? 0 : 1;
+            const auto& a = rn.seqs.at(0).argmax.at(0);
+            const auto& b = rp.seqs.at(0).argmax.at(0);
+            ASSERT_EQ(a.index, b.index) << "argmax token, replay_decode vs plain";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(a.value), std::bit_cast<std::uint32_t>(b.value))
+                << "argmax logit bits, replay_decode " << a.value << " vs plain " << b.value;
+            EXPECT_EQ(rn.cost.total(), rp.cost.total()) << "StepResult::cost";
+            EXPECT_EQ(rn.cost.kv_bytes, rp.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+            EXPECT_EQ(rn.cost.activation_bytes, rp.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+            EXPECT_EQ(rn.cost.weight_passes, rp.cost.weight_passes) << "StepResult::cost.weight_passes";
+            tok = b.index;
+        }
+        EXPECT_EQ(qn.kv.length(), qp.kv.length());
+        EXPECT_EQ(qn.gdn.live(), qp.gdn.live()) << "GDN ring live slot";
+        for (std::size_t layer = 0; layer < qn.gdn.shape().n_layers; ++layer) {
+            EXPECT_TRUE(halo::test::bitwise(qn.gdn.recurrent(layer), qp.gdn.recurrent(layer), "recurrent " + std::to_string(layer)));
+        }
+    }
+    const halo::models::ReplayStats st = nw.replay_stats();
+    EXPECT_EQ(st.replayed, 0u) << "the CPU backend's streams never replay";
+    EXPECT_EQ(st.recorded, decode_steps) << "every plain decode step records into the kept stream on the CPU";
+    EXPECT_EQ(pl.replay_stats().recorded, 0u) << "replay_decode off keeps nothing";
 }
 
 }  // namespace
