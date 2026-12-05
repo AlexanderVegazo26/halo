@@ -264,7 +264,26 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     without a GPU). 19 hand mutants, 16 killed, 3 equivalent (Vulkan adapter checks the op level repeats:
     q_offset == 0, tree, the table bound for replay_rows; ~/.cache/halo-loop/q65attnbe/mutants.py). Nothing passes it
     yet; tok/s not measured (default path unchanged).
-    **Next slices:** (2, rest) the GDN/conv ring `live` index comes from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Done 2026-12-05, slice 2's GDN/conv ring live index (Vulkan op level):** `vulkan::GdnDecodeArgs::live_word` /
+    `vulkan::Conv1dArgs::live_word` (one uint32 word) with a required `live_status` word make the recurrent GDN decode
+    (reference and register-resident shaders) and the conv read the ring's live slot on the device when the dispatch
+    runs, so a replayed recording reads slab[live] and writes the final state and rollback slots at (live + 1 + s) mod p
+    for whatever slot the caller stored there since. A word >= p sets `k_status_bad_index` and the op writes nothing (no
+    state, slot or out element; the check is uniform per workgroup and comes before any barrier). Host checks: the word
+    needs a ring with `ring.live` 0 and a status word (and, for the conv, kernel >= 2), a status word alone is refused,
+    the word must not overlap the slab, out or status, the status no operand (Error(Kernel)); the chunked GDN refuses
+    the form (Error(Unsupported)). Without the word nothing changes (q/x and out are bound again in the two unread
+    slots; three more push words, GDN push 116 bytes). One recording replayed over rewritten words (a slot, the wrap
+    p - 1, slot 0, p, 2^32 - 1, then clean again) equals a push-constant ring call at the same live slot bit for bit,
+    out and every physical slot, at the MTP-verify shape (T 3, 2 slots, p 4) and the 27B decode shape (GDN 48 x 128 x
+    128, conv 10240 channels; T 1, p 2), both GDN shaders (VkGdn.RingReadsItsLiveSlotOnTheDeviceAndReplaysAtNewSlots,
+    VkGdn.RingDeviceLiveIndexValidation, VkLayer.Conv1dRingReadsItsLiveSlotOnTheDeviceAndReplaysAtNewSlots,
+    VkLayer.Conv1dRingDeviceLiveIndexValidation). 35 hand mutants, 31 killed, 4 equivalent (status-required checks,
+    which the empty status view's own check repeats; word offset 0 on RADV, alignment 4;
+    ~/.cache/halo-loop/q65ring/mutants.py). Not yet exposed through the backend's GDN/conv ring args; nothing passes
+    it yet; tok/s not measured (default path unchanged).
+    **Next slices:** (2, rest) the ring live word through the backend (`backend::` GDN decode / conv ring args, CPU
+    reads the word, Vulkan passes it on, HIP refuses); (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 
@@ -436,6 +455,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   word (2026-12-04) costs one fill per replayable rope call and nothing on the default path.
   Backend-level `Stream::replay()` (2026-12-04): nothing to measure until a forward replays; a replayable recording
   now keeps its staging buffers until the stream's next `wait()`, so peak host-visible memory, not tok/s, is the check.
+  KV start, attention length and GDN/conv ring live words (2026-12-05): nothing to measure until slice 3 passes them;
+  the default path only pushes a few more words per dispatch.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

@@ -121,7 +121,7 @@ void check_status(std::uint32_t word, std::string_view op) {
     if (word == 0) return;
     std::string what;
     if ((word & k_status_bad_block) != 0) what += " bad-block (a block-table entry >= n_pool_blocks)";
-    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table, a KV write row at or past rows_cap, or an attention length past rows_cap)";
+    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table, a KV write row at or past rows_cap, an attention length past rows_cap, or a GDN/conv ring live index >= p)";
     if ((word & ~(k_status_bad_block | k_status_bad_index)) != 0) what += " unknown bits";
     throw_error(ErrorCode::Kernel, "{}: device status 0x{:x}:{}", op, word, what);
 }

@@ -78,6 +78,20 @@ void Ops::causal_conv1d_silu(Stream& stream, const Conv1dArgs& a) {
     }
     HALO_CHECK(ring || a.n_slots == 0 || (hist > 0 && !a.state_slots.empty()), ErrorCode::Kernel,
                "{}: n_slots={} needs kernel >= 2 and a state_slots view", op, a.n_slots);
+    // Replayable ring form (next.md step 4): the live slot is read on the device; a word >= p is
+    // flagged (k_status_bad_index) through live_status and the call writes nothing.
+    const bool device_live = !a.live_word.empty();
+    HALO_CHECK(device_live || a.live_status.empty(), ErrorCode::Kernel,
+               "{}: live_status is only for the device live index (live_word is empty)", op);
+    if (device_live) {
+        HALO_CHECK(ring, ErrorCode::Kernel, "{}: live_word needs a state ring", op);
+        HALO_CHECK(hist > 0, ErrorCode::Kernel, "{}: live_word needs kernel >= 2 (a kernel-1 conv has no state)",
+                   op);
+        HALO_CHECK(a.ring->live == 0, ErrorCode::Kernel,
+                   "{}: with live_word the live slot is read on the device; ring.live must be 0, got {}", op,
+                   a.ring->live);
+        HALO_CHECK(!a.live_status.empty(), ErrorCode::Kernel, "{}: live_word needs a live_status word", op);
+    }
     const std::uint64_t align = ctx_->info().min_storage_buffer_offset_alignment;
     const std::uint64_t row = std::uint64_t{a.channels} * k_f32;
     const Operand ox = operand(a.x, a.n_tokens, row, Access::Floats, align, op, "x");
@@ -101,23 +115,37 @@ void Ops::causal_conv1d_silu(Stream& stream, const Conv1dArgs& a) {
                       "state_slots (written slots)");
         require_disjoint(*osl, "state_slots", {{&ox, "x"}, {&ow, "weight"}, {&oo, "out"}, {os ? &*os : nullptr, "conv_state"}}, op);
     }
+    // Device live index: the word is read while the slab and out are written, and the status word
+    // is zeroed and atomically written by the same dispatch.
+    Operand olw = ox, olst = oo;  // placeholders (never accessed) without live_word
+    if (device_live) {
+        olw = operand(a.live_word, 1, 4, Access::Floats, align, op, "live_word");
+        olst = status_operand(a.live_status, align, op);
+        require_disjoint(olw, "live_word", {{os ? &*os : nullptr, "conv state slab"}, {&oo, "out"}, {&olst, "live_status"}}, op);
+        require_disjoint(olst, "live_status", {{&ox, "x"}, {&ow, "weight"}, {&oo, "out"}, {os ? &*os : nullptr, "conv state slab"}}, op);
+    }
     const std::uint32_t wg = k_eltwise_wg;
     struct Push {
         std::uint32_t n_tokens, channels, kernel, n_slots, x_off, x_stride, w_off, w_stride, st_off, st_stride, o_off,
             o_stride, sl_off, ring_p, ring_live;  // ring: ADR-001 §5.3; ring_p == 0 = in-place + slots
+        std::uint32_t live_dev, live_off, lst_off;  // device live index: live = live_w[live_off]
     } push{a.n_tokens, a.channels, a.kernel,  static_cast<std::uint32_t>(used),
            ox.off,     ox.stride,  ow.off,    ow.stride,
            os ? os->off : 0u,      ring ? a.channels : (os ? os->stride : 0u), oo.off, oo.stride, osl ? osl->off : 0u,
-           ring ? a.ring->p : 0u,  ring ? a.ring->live : 0u};
-    const Kernel& k = kernel("conv1d_silu", 5, sizeof(Push), {{0, wg}}, {wg, 1, 1});
-    // Placeholders (never accessed): x for an absent conv_state, out for absent slots.
+           ring ? a.ring->p : 0u,  ring ? a.ring->live : 0u,
+           device_live ? 1u : 0u,  device_live ? olw.off : 0u, device_live ? olst.off : 0u};
+    const Kernel& k = kernel("conv1d_silu", 7, sizeof(Push), {{0, wg}}, {wg, 1, 1});
+    // Placeholders (never accessed): x for an absent conv_state, out for absent slots, x / out
+    // for an absent live word / status.
     const std::array bindings{ox.binding, ow.binding, os ? os->binding : ox.binding, oo.binding,
-                              ring && os ? os->binding : (osl ? osl->binding : oo.binding)};
+                              ring && os ? os->binding : (osl ? osl->binding : oo.binding), olw.binding,
+                              olst.binding};
+    if (device_live) zero_status(stream, a.live_status);
     const DeviceInfo& info = ctx_->info();
     stream.dispatch(k, bindings, push,
                     grid_1d((std::uint64_t{a.channels} + wg - 1) / wg, info.max_workgroup_count[0],
                             info.max_workgroup_count[1]),
-                    0b11100);  // conv state, out, slots written
+                    0b1011100);  // conv state, out, slots, live_status written
 }
 
 void Ops::gated_rms_norm(Stream& stream, const GatedNormArgs& a) {

@@ -278,6 +278,165 @@ TEST(VkLayer, Conv1dRingValidation) {
     s.submit_and_wait();
 }
 
+// Replayable ring form (next.md step 4): the live slot read from a device word. One recording,
+// replayed over rewritten words, must equal a push-constant ring call at the same live slot bit
+// for bit (out and the whole slab); a word >= p sets k_status_bad_index and writes nothing.
+TEST(VkLayer, Conv1dRingReadsItsLiveSlotOnTheDeviceAndReplaysAtNewSlots) {
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            GTEST_SKIP() << name << " is set: no recording is replayable";
+    }
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    struct Case {
+        std::uint32_t T, C, n_slots, P;
+        std::vector<std::uint32_t> lives;  // [0] is recorded, the rest replayed
+    };
+    // MTP-verify shape with slots over two workgroups of channels: a slot, the wrap (live p-1),
+    // slot 0, one past p, a word that would wrap the slot arithmetic, a clean slot again. Then
+    // the real 27B decode shape (T = 1, 10240 channels, P = 2).
+    const Case cases[] = {{3, 300, 2, 4, {1, 3, 0, 4, 0xFFFFFFFFu, 2}}, {1, 10240, 0, 2, {0, 1, 2, 0}}};
+    constexpr std::uint32_t K = 4;
+    for (const Case& c : cases) {
+        const std::string label = "T=" + std::to_string(c.T) + " C=" + std::to_string(c.C) + " P=" + std::to_string(c.P);
+        SCOPED_TRACE(label);
+        hv::Ops ops(ctx);
+        ct::Rng rng(500 + c.T);
+        const std::vector<float> x = rng.normal(std::size_t{c.T} * c.C, 1.5f);
+        const std::vector<float> w = rng.normal(std::size_t{c.C} * K, 0.6f);
+        const std::size_t sn = std::size_t{K - 1} * c.C;
+        // Every physical slot holds its own state, so reading the wrong one shows in out.
+        const std::vector<float> img = rng.normal(std::size_t{c.P} * sn, 1.0f);
+        hv::Buffer bx = upload(ctx, std::span<const float>(x));
+        hv::Buffer bw = upload(ctx, std::span<const float>(w));
+        hv::Buffer slab_d = upload(ctx, std::span<const float>(img), hv::MemoryUsage::HostCached);
+        hv::Buffer slab_r = upload(ctx, std::span<const float>(img), hv::MemoryUsage::HostCached);
+        hv::Buffer out_d = hv::Buffer::create(ctx, x.size() * 4, hv::MemoryUsage::HostCached);
+        hv::Buffer out_r = hv::Buffer::create(ctx, x.size() * 4, hv::MemoryUsage::HostCached);
+        // The word sits at byte 8 and the status at byte 4, so their view offsets are used.
+        hv::Buffer word = hv::Buffer::create(ctx, 16, hv::MemoryUsage::HostCached);
+        hv::Buffer status = hv::Buffer::create(ctx, 8, hv::MemoryUsage::HostCached);
+        word.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>{7, 7, c.lives[0], 7}));
+        auto args = [&](hv::Buffer& slab, hv::Buffer& out, std::uint32_t live) {
+            hv::Conv1dArgs a;
+            a.x = bx;
+            a.weight = bw;
+            a.conv_state = slab;
+            a.out = out;
+            a.n_tokens = c.T;
+            a.channels = c.C;
+            a.kernel = K;
+            a.n_slots = c.n_slots;
+            a.ring = hv::GdnRing{c.P, live};
+            return a;
+        };
+        hv::Conv1dArgs dev = args(slab_d, out_d, 0);
+        dev.live_word = hv::BufferView(word, 8, 4);
+        dev.live_status = hv::BufferView(status, 4, 4);
+        hv::Stream ds(ctx);
+        std::vector<std::uint32_t> prev_out;
+        for (std::size_t i = 0; i < c.lives.size(); ++i) {
+            const std::uint32_t live = c.lives[i];
+            SCOPED_TRACE("step " + std::to_string(i) + " live word " + std::to_string(live));
+            if (i == 0) {
+                ops.causal_conv1d_silu(ds, dev);
+                ds.submit_and_wait();
+                ASSERT_TRUE(ds.replayable()) << "a lone conv recording should be replayable";
+            } else {
+                slab_d.upload(std::span<const float>(img));  // every step starts from the same slab
+                word.upload(std::span<const std::uint32_t>(&live, 1), 8);
+                ds.replay();
+                ds.wait();
+            }
+            const bool valid = live < c.P;
+            EXPECT_EQ(hv::read_status(status, 4), valid ? 0u : hv::k_status_bad_index)
+                << "device live index status: word " << live << " vs ring p " << c.P;
+            const std::vector<std::uint32_t> got_out = download<std::uint32_t>(out_d, x.size());
+            const std::vector<float> got_slab = download<float>(slab_d, img.size());
+            if (!valid) {
+                EXPECT_TRUE(bitwise(got_slab, img)) << "a live word >= p must leave the whole slab untouched";
+                EXPECT_EQ(got_out, prev_out) << "a live word >= p must leave out untouched";
+                continue;
+            }
+            slab_r.upload(std::span<const float>(img));
+            hv::Stream rs(ctx);
+            ops.causal_conv1d_silu(rs, args(slab_r, out_r, live));
+            rs.submit_and_wait();
+            EXPECT_EQ(got_out, download<std::uint32_t>(out_r, x.size()))
+                << "out differs from a push-constant ring call at live " << live;
+            const std::vector<float> want_slab = download<float>(slab_r, img.size());
+            for (std::uint32_t p = 0; p < c.P; ++p) {
+                EXPECT_TRUE(bitwise(std::vector<float>(got_slab.begin() + std::ptrdiff_t(p * sn),
+                                                       got_slab.begin() + std::ptrdiff_t((p + 1) * sn)),
+                                    std::vector<float>(want_slab.begin() + std::ptrdiff_t(p * sn),
+                                                       want_slab.begin() + std::ptrdiff_t((p + 1) * sn))))
+                    << "physical slot " << p << " differs from a push-constant ring call at live " << live;
+            }
+            prev_out = got_out;
+        }
+    }
+}
+
+TEST(VkLayer, Conv1dRingDeviceLiveIndexValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops ops(ctx);
+    hv::Buffer x = hv::Buffer::create(ctx, 4 * 64 * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer w = hv::Buffer::create(ctx, 64 * 4 * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer slab = hv::Buffer::create(ctx, 3 * 3 * 64 * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer o = hv::Buffer::create(ctx, 4 * 64 * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer misc = hv::Buffer::create(ctx, 64, hv::MemoryUsage::DeviceLocal);
+    misc.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(16, 0u)));  // live word 0: a valid slot
+    hv::Stream s(ctx);
+    auto base = [&] {
+        hv::Conv1dArgs a;
+        a.x = x;
+        a.weight = w;
+        a.conv_state = slab;
+        a.out = o;
+        a.n_tokens = 4;
+        a.channels = 64;
+        a.kernel = 4;
+        a.ring = hv::GdnRing{3, 0};
+        a.live_word = hv::BufferView(misc, 0, 4);
+        a.live_status = hv::BufferView(misc, 32, 4);
+        return a;
+    };
+    EXPECT_NO_THROW(ops.causal_conv1d_silu(s, base())) << "the device live index form should be accepted";
+    auto a = base();
+    a.ring = hv::GdnRing{3, 1};
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "ring.live != 0 with live_word";
+    a = base();
+    a.ring.reset();
+    a.conv_state = hv::BufferView(slab, 0, 3 * 64 * 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_word without a ring";
+    a = base();
+    a.kernel = 1;  // no conv state: nothing for a live index to select
+    a.conv_state = {};
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_word with kernel 1";
+    a = base();
+    a.live_status = {};
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_word without live_status";
+    a = base();
+    a.live_word = {};
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_status without live_word";
+    a = base();
+    a.live_word = hv::BufferView(o, 0, 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_word overlapping out";
+    a = base();
+    a.live_word = hv::BufferView(slab, 0, 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_word overlapping the slab";
+    a = base();
+    a.live_status = hv::BufferView(misc, 0, 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_status overlapping live_word";
+    a = base();
+    a.live_status = hv::BufferView(x, 0, 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_status overlapping x";
+    a = base();
+    a.live_status = hv::BufferView(slab, 0, 4);
+    EXPECT_THROW(ops.causal_conv1d_silu(s, a), halo::Error) << "live_status overlapping the slab";
+    s.submit_and_wait();
+    EXPECT_EQ(hv::read_status(misc, 32), 0u) << "the accepted call's live word 0 is inside the ring";
+}
+
 TEST(VkLayer, Conv1dValidation) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     hv::Ops ops(ctx);

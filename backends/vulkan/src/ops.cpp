@@ -421,6 +421,20 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
         HALO_CHECK(a.n_slots == 0 || !a.state_slots.empty(), ErrorCode::Kernel,
                    "{}: n_slots={} without a state_slots view", op, a.n_slots);
     }
+    // Replayable ring form (next.md step 4): the live slot is read on the device; a word >= p is
+    // flagged (k_status_bad_index) through live_status and the call writes nothing.
+    const bool device_live = !a.live_word.empty();
+    HALO_CHECK(device_live || a.live_status.empty(), ErrorCode::Kernel,
+               "{}: live_status is only for the device live index (live_word is empty)", op);
+    if (device_live) {
+        HALO_CHECK(chunked == nullptr, ErrorCode::Unsupported,
+                   "{}: the chunked form has no device live index (live_word must be empty)", op);
+        HALO_CHECK(ring, ErrorCode::Kernel, "{}: live_word needs a state ring", op);
+        HALO_CHECK(a.ring->live == 0, ErrorCode::Kernel,
+                   "{}: with live_word the live slot is read on the device; ring.live must be 0, got {}", op,
+                   a.ring->live);
+        HALO_CHECK(!a.live_status.empty(), ErrorCode::Kernel, "{}: live_word needs a live_status word", op);
+    }
     const float q_scale = a.q_scale.value_or(1.0f / std::sqrt(static_cast<float>(a.d_k)));
     HALO_CHECK(std::isfinite(q_scale), ErrorCode::Kernel, "{}: q_scale {} is not finite", op, q_scale);
 
@@ -472,6 +486,16 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
             require_disjoint(*osl, "state_slots", {{&oin, "state"}, {&osout, "state_out"}}, op);
         }
     }
+    // Device live index: the word is read by every workgroup while others write the slab and out,
+    // and the status word is zeroed and atomically written by the same dispatch.
+    Operand olw = oq, olst = oo;  // placeholders (never accessed) without live_word
+    if (device_live) {
+        olw = operand(a.live_word, 1, 4, Access::Floats, align, op, "live_word");
+        olst = detail::status_operand(a.live_status, align, op);
+        require_disjoint(olw, "live_word", {{&oslab, "state slab"}, {&oo, "out"}, {&olst, "live_status"}}, op);
+        require_disjoint(olst, "live_status", inputs, op);
+        require_disjoint(olst, "live_status", {{&oslab, "state slab"}, {&oo, "out"}}, op);
+    }
 
     const DeviceInfo& info = ctx_->info();
     const std::uint32_t wg = options_.gdn_workgroup;
@@ -498,24 +522,28 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
                 o_stride;
             std::uint32_t ring_p, ring_live;  // ADR-001 §5.3; ring_p == 0 = the in/off/slots form
             std::uint32_t dv_tile;            // d_v columns per workgroup
+            std::uint32_t live_dev, live_off, lst_off;  // device live index: live = live_w[live_off]
         } push{a.n_v,      a.n_k,      a.d_k,          a.d_v,
                a.n_tokens, static_cast<std::uint32_t>(used_slots), oin.off, ring ? 0u : osout.off,
                osl ? osl->off : 0u, a.qk_l2norm ? 1u : 0u, q_scale,  oq.off,
                oq.stride,  ok.off,     ok.stride,      ov.off,
                ov.stride,  og.off,     og.stride,      ob.off,
                ob.stride,  oo.off,     oo.stride,      ring_p,
-               ring_live,  dv_tile};
+               ring_live,  dv_tile,    device_live ? 1u : 0u, device_live ? olw.off : 0u,
+               device_live ? olst.off : 0u};
         static_assert(sizeof(Push) <= 128, "push constants must fit the guaranteed 128-byte minimum");
-        const Kernel& k = use_reg ? kernel("gated_delta_rule_decode_reg", 9, sizeof(Push), {{0, wg}, {2, a.d_k}},
+        const Kernel& k = use_reg ? kernel("gated_delta_rule_decode_reg", 11, sizeof(Push), {{0, wg}, {2, a.d_k}},
                                            {wg, 1, 1})
-                                  : kernel("gated_delta_rule_decode", 9, sizeof(Push),
+                                  : kernel("gated_delta_rule_decode", 11, sizeof(Push),
                                            {{0, wg}, {1, options_.gdn_max_dk}}, {wg, 1, 1});
         // Without slots, binding 8 aliases `out` as a placeholder; the shader never writes it.
-        // With a ring, bindings 5/6/8 all name the slab.
+        // With a ring, bindings 5/6/8 all name the slab. Without live_word, bindings 9/10 alias q / out.
         const std::array bindings{oq.binding, ok.binding,    ov.binding, og.binding,
                                   ob.binding, oin.binding,   osout.binding, oo.binding,
-                                  ring ? oslab.binding : (osl ? osl->binding : oo.binding)};
-        stream.dispatch(k, bindings, push, groups, 0b111000000);  // state_out, out, slots written
+                                  ring ? oslab.binding : (osl ? osl->binding : oo.binding),
+                                  olw.binding, olst.binding};
+        if (device_live) detail::zero_status(stream, a.live_status);
+        stream.dispatch(k, bindings, push, groups, 0b10111000000);  // state_out, out, slots, live_status written
         return;
     }
 

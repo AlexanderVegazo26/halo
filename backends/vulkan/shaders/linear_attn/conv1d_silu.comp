@@ -21,6 +21,10 @@ layout(std430, binding = 1) readonly buffer Wt { float w[]; };
 layout(std430, binding = 2) buffer St { float st[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(std430, binding = 4) writeonly buffer Sl { float slots[]; };
+layout(std430, binding = 5) readonly buffer LiveW { uint live_w[]; };  // device live index only
+layout(std430, binding = 6) buffer LiveSt { uint live_st[]; };       // device live index only
+
+const uint STATUS_BAD_INDEX = 8u;  // = k_status_bad_index
 
 layout(push_constant) uniform Push {
     uint n_tokens;
@@ -32,19 +36,27 @@ layout(push_constant) uniform Push {
     // ring_p dense conv states (st_off = slot 0's offset); input slab[ring_live], final
     // state slab[(ring_live+1) mod ring_p], logical slot s at slab[(ring_live+1+s) mod p].
     uint ring_p, ring_live;
+    uint live_dev, live_off, lst_off;  // device live index: ring_live = live_w[live_off]
 } pc;
 
 void main() {
     const uint c = halo_group_id() * WG + gl_LocalInvocationID.x;
     if (c >= pc.channels) return;
+    // Device live index (replayable ring form): read on the device, uniform per workgroup; a word
+    // >= ring_p is flagged (k_status_bad_index) and nothing is written.
+    const uint ring_live = pc.live_dev != 0u ? live_w[pc.live_off] : pc.ring_live;
+    if (pc.live_dev != 0u && ring_live >= pc.ring_p) {
+        if (gl_LocalInvocationID.x == 0u) atomicOr(live_st[pc.lst_off], STATUS_BAD_INDEX);
+        return;
+    }
     const uint hist = pc.kernel - 1u;
     float wt[MAX_K];
     float h[MAX_K];
     for (uint j = 0u; j < pc.kernel; ++j) wt[j] = w[pc.w_off + c * pc.w_stride + j];
     const uint slot_n = hist * pc.channels;
     const bool ring = pc.ring_p != 0u;
-    const uint st_in = ring ? pc.st_off + pc.ring_live * slot_n : pc.st_off;
-    const uint st_out = ring ? pc.st_off + ((pc.ring_live + 1u) % pc.ring_p) * slot_n : pc.st_off;
+    const uint st_in = ring ? pc.st_off + ring_live * slot_n : pc.st_off;
+    const uint st_out = ring ? pc.st_off + ((ring_live + 1u) % pc.ring_p) * slot_n : pc.st_off;
     for (uint j = 0u; j < hist; ++j) h[j] = st[st_in + j * pc.st_stride + c];
     for (uint t = 0u; t < pc.n_tokens; ++t) {
         const float xv = x[pc.x_off + t * pc.x_stride + c];
@@ -63,7 +75,7 @@ void main() {
         const uint slot = pc.n_tokens - 1u - t;
         // Ring slot 0 is st_out (st_stride == channels in ring mode), written after the loop.
         if (slot < pc.n_slots && !(ring && slot == 0u)) {
-            const uint dst = ring ? pc.st_off + ((pc.ring_live + 1u + slot) % pc.ring_p) * slot_n
+            const uint dst = ring ? pc.st_off + ((ring_live + 1u + slot) % pc.ring_p) * slot_n
                                   : pc.sl_off + slot * slot_n;
             for (uint j = 0u; j < hist; ++j) slots[dst + j * pc.channels + c] = h[j];
         }

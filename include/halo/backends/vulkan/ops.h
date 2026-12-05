@@ -156,6 +156,17 @@ struct OpsOptions {
 /// the kernel reads slab[ring->live] (never written), writes the final state to
 /// slab[(live+1) mod p] and logical slot s to slab[(live+1+s) mod p], same values as the
 /// state/state_out/state_slots form computes. Requires p >= 2 and n_slots <= p - 1.
+///
+/// Device live index (replayable ring form, next.md step 4; GdnDecodeArgs and Conv1dArgs):
+/// `live_word` (one uint32 word) holds the live slot, read on the device when the dispatch
+/// runs, so a replayed recording reads and writes the slab slots the caller stored there
+/// since. Needs a ring with ring->live == 0 and a 4-byte `live_status` word (see "Status
+/// words" below), zeroed by the op before its dispatch (so again by every replay). A word
+/// >= ring->p sets k_status_bad_index and the op writes nothing (no state, slot or out
+/// element). The word must not overlap anything the op writes; the status word must not
+/// overlap any operand. Only the recurrent decode and the conv (kernel >= 2: a kernel-1 conv has no
+/// state) have this form: the chunked GDN refuses it (Error(Unsupported)). Empty (default) =
+/// ring->live from the push constants.
 struct GdnRing {
     std::uint32_t p = 0;     ///< physical states in the slab
     std::uint32_t live = 0;  ///< the slot the call reads
@@ -176,6 +187,8 @@ struct GdnDecodeArgs {
     bool qk_l2norm = true;         ///< D-016
     std::optional<float> q_scale;  ///< D-016; nullopt = 1/sqrt(d_k)
     std::optional<GdnRing> ring;   ///< ADR-001 §5.3; unset = the state/state_out/slots form
+    BufferView live_word{};        ///< replayable ring form: the live slot on the device (see GdnRing)
+    BufferView live_status{};      ///< replayable ring form: its status word (required with live_word)
 };
 
 /// Result layout written by argmax(): three 32-bit words
@@ -225,6 +238,8 @@ struct Conv1dArgs {
     std::uint32_t kernel = 4;
     std::uint32_t n_slots = 0;
     std::optional<GdnRing> ring{};  ///< ADR-001 §5.3; unset = in-place conv_state + slots
+    BufferView live_word{};         ///< replayable ring form: the live slot on the device (see GdnRing)
+    BufferView live_status{};       ///< replayable ring form: its status word (required with live_word)
 };
 
 /// [GATED_NORM] (cpu::gated_rms_norm): out[r] = (w * (x[r] * rsqrt(mean(x[r]^2) + eps))) *
@@ -307,8 +322,9 @@ struct GdnGateArgs {
 };
 
 // ---------------------------------------------------------------- paged ops (WS-F2 V2)
-// Status words: GET_ROWS, KV write, ATTENTION and the indexed PARTIAL_ROPE detect bad data (an
-// id, block-table entry or position out of range) on the device. Each call takes its own 4-byte `status` view, which the op
+// Status words: GET_ROWS, KV write, ATTENTION, the indexed PARTIAL_ROPE and the device live index of
+// the GATED_DELTANET decode and CONV1D_SHORT rings (GdnRing) detect bad data (an id, block-table
+// entry, position or live slot out of range) on the device. Each call takes its own 4-byte `status` view, which the op
 // zeroes (a recorded fill) before its dispatch and the kernel ORs bits into. Two calls must
 // not share a word (the second call's fill would erase the first one's bits). After the
 // stream was waited on, read it with read_status() and pass it to check_status(). Bit values

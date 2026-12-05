@@ -924,6 +924,175 @@ TEST(VkGdn, RingValidation) {
     s.submit_and_wait();
 }
 
+// Replayable ring form (next.md step 4): the live slot read from a device word. One recording,
+// replayed over rewritten words, must equal a push-constant ring call at the same live slot bit
+// for bit (out and the whole slab); a word >= p sets k_status_bad_index and writes nothing.
+TEST(VkGdn, RingReadsItsLiveSlotOnTheDeviceAndReplaysAtNewSlots) {
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            GTEST_SKIP() << name << " is set: no recording is replayable";
+    }
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    struct Case {
+        GdnDims d;
+        std::uint32_t T, K, P;
+        std::vector<std::uint32_t> lives;  // [0] is recorded, the rest replayed
+    };
+    // MTP-verify shape with slots: a slot, the wrap (live p-1), slot 0, one past p, a word that
+    // would wrap the slot arithmetic, then a clean slot again (status back to 0). Then the real
+    // 27B decode shape (T = 1, no slots, P = 2: both slots).
+    const Case cases[] = {{{6, 2, 16, 8}, 3, 2, 4, {1, 3, 0, 4, 0xFFFFFFFFu, 2}},
+                          {{48, 16, 128, 128}, 1, 0, 2, {0, 1, 2, 0}}};
+    for (const Case& c : cases) {
+        for (const bool reg : {false, true}) {
+            const std::string label = std::string(reg ? "register" : "reference") + " shader, T=" +
+                                      std::to_string(c.T) + " K=" + std::to_string(c.K) + " P=" + std::to_string(c.P);
+            SCOPED_TRACE(label);
+            hv::OpsOptions o;
+            o.gdn_decode_reg = reg;
+            hv::Ops ops(ctx, o);
+            // NOLINTNEXTLINE(bugprone-random-generator-seed): fixed seed = reproducible test data
+            std::mt19937 rng(41000 + c.T * 10 + c.P + (reg ? 1u : 0u));
+            const GdnDims& d = c.d;
+            const std::size_t S = d.state_elems();
+            std::vector<GdnRow> rows;
+            rows.reserve(c.T);
+            for (std::uint32_t t = 0; t < c.T; ++t) rows.push_back(gdn_row(d, rng));
+            const GdnRow all = concat(rows);
+            const std::size_t out_elems = std::size_t{c.T} * d.n_v * d.d_v;
+            // Every physical slot holds its own state, so reading the wrong one shows in out.
+            std::vector<float> img;
+            img.reserve(std::size_t{c.P} * S);
+            for (std::uint32_t p = 0; p < c.P; ++p) {
+                const std::vector<float> st = random_state(d, rng);
+                img.insert(img.end(), st.begin(), st.end());
+            }
+            GdnBuffers bd = gdn_upload(ctx, all, out_elems);
+            GdnBuffers br = gdn_upload(ctx, all, out_elems);
+            hv::Buffer slab_d = upload(ctx, std::span<const float>(img), hv::MemoryUsage::HostCached);
+            hv::Buffer slab_r = upload(ctx, std::span<const float>(img), hv::MemoryUsage::HostCached);
+            // The word sits at byte 8 and the status at byte 4, so their view offsets are used.
+            hv::Buffer word = hv::Buffer::create(ctx, 16, hv::MemoryUsage::HostCached);
+            hv::Buffer status = hv::Buffer::create(ctx, 8, hv::MemoryUsage::HostCached);
+            word.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>{7, 7, c.lives[0], 7}));
+            hv::GdnDecodeArgs dev = gdn_args(bd, slab_d, d, c.T);
+            dev.n_slots = c.K;
+            dev.ring = hv::GdnRing{c.P, 0};
+            dev.live_word = hv::BufferView(word, 8, 4);
+            dev.live_status = hv::BufferView(status, 4, 4);
+            hv::Stream ds(ctx);
+            std::vector<std::uint32_t> prev_out;
+            for (std::size_t i = 0; i < c.lives.size(); ++i) {
+                const std::uint32_t live = c.lives[i];
+                SCOPED_TRACE("step " + std::to_string(i) + " live word " + std::to_string(live));
+                if (i == 0) {
+                    ops.gated_delta_rule_decode(ds, dev);
+                    ds.submit_and_wait();
+                    ASSERT_TRUE(ds.replayable()) << "a lone GDN decode recording should be replayable";
+                } else {
+                    slab_d.upload(std::span<const float>(img));  // every step starts from the same slab
+                    word.upload(std::span<const std::uint32_t>(&live, 1), 8);
+                    ds.replay();
+                    ds.wait();
+                }
+                const bool valid = live < c.P;
+                EXPECT_EQ(hv::read_status(status, 4), valid ? 0u : hv::k_status_bad_index)
+                    << "device live index status: word " << live << " vs ring p " << c.P;
+                const std::vector<std::uint32_t> got_out = download<std::uint32_t>(bd.out, out_elems);
+                const std::vector<float> got_slab = download<float>(slab_d, img.size());
+                if (!valid) {
+                    EXPECT_TRUE(bit_eq(got_slab, img)) << "a live word >= p must leave the whole slab untouched";
+                    EXPECT_EQ(got_out, prev_out) << "a live word >= p must leave out untouched";
+                    continue;
+                }
+                slab_r.upload(std::span<const float>(img));
+                hv::GdnDecodeArgs ref = gdn_args(br, slab_r, d, c.T);
+                ref.n_slots = c.K;
+                ref.ring = hv::GdnRing{c.P, live};
+                hv::Stream rs(ctx);
+                ops.gated_delta_rule_decode(rs, ref);
+                rs.submit_and_wait();
+                const std::vector<std::uint32_t> want_out = download<std::uint32_t>(br.out, out_elems);
+                EXPECT_EQ(got_out, want_out) << "out differs from a push-constant ring call at live " << live;
+                const std::vector<float> want_slab = download<float>(slab_r, img.size());
+                for (std::uint32_t p = 0; p < c.P; ++p) {
+                    EXPECT_TRUE(bit_eq(std::span<const float>(got_slab).subspan(std::size_t{p} * S, S),
+                                       std::span<const float>(want_slab).subspan(std::size_t{p} * S, S)))
+                        << "physical slot " << p << " differs from a push-constant ring call at live " << live;
+                }
+                prev_out = got_out;
+            }
+        }
+    }
+}
+
+TEST(VkGdn, RingDeviceLiveIndexValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const GdnDims d{6, 2, 16, 8};
+    const std::size_t S = d.state_elems();
+    hv::Ops ops(ctx);
+    std::mt19937 rng(5);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
+    const GdnRow r = concat({gdn_row(d, rng), gdn_row(d, rng)});
+    GdnBuffers b = gdn_upload(ctx, r, 2 * std::size_t{d.n_v} * d.d_v);
+    hv::Buffer slab = hv::Buffer::create(ctx, 3 * S * 4, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer misc = hv::Buffer::create(ctx, 64, hv::MemoryUsage::DeviceLocal);
+    misc.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(16, 0u)));  // live word 0: a valid slot
+    hv::Stream s(ctx);
+    auto base = [&] {
+        hv::GdnDecodeArgs a = gdn_args(b, slab, d, 2);
+        a.ring = hv::GdnRing{3, 0};
+        a.live_word = hv::BufferView(misc, 0, 4);
+        a.live_status = hv::BufferView(misc, 32, 4);
+        return a;
+    };
+    EXPECT_NO_THROW(ops.gated_delta_rule_decode(s, base())) << "the device live index form should be accepted";
+    auto a = base();
+    a.ring = hv::GdnRing{3, 1};  // ring.live must be 0 with a live word
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "ring.live != 0 with live_word";
+    a = base();
+    a.ring.reset();  // the live word needs a ring
+    a.state_out = hv::BufferView(slab, S * 4, S * 4);
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_word without a ring";
+    a = base();
+    a.live_status = {};  // the status word is required
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_word without live_status";
+    a = base();
+    a.live_word = {};  // a status word alone is a caller bug
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_status without live_word";
+    a = base();
+    a.live_word = hv::BufferView(b.out, 0, 4);  // the word must not overlap what the op writes
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_word overlapping out";
+    a = base();
+    a.live_word = hv::BufferView(slab, 0, 4);
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_word overlapping the slab";
+    a = base();
+    a.live_status = hv::BufferView(misc, 0, 4);
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_status overlapping live_word";
+    a = base();
+    a.live_status = hv::BufferView(b.q, 0, 4);
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_status overlapping an input";
+    a = base();
+    a.live_status = hv::BufferView(slab, 0, 4);
+    EXPECT_THROW(ops.gated_delta_rule_decode(s, a), halo::Error) << "live_status overlapping the slab";
+    s.submit_and_wait();
+    EXPECT_EQ(hv::read_status(misc, 32), 0u) << "the accepted call's live word 0 is inside the ring";
+    // The chunked form has no device live index.
+    a = base();
+    hv::Buffer ws = hv::Buffer::create(ctx, hv::gdn_chunked_workspace_bytes(a, 64), hv::MemoryUsage::DeviceLocal);
+    hv::GdnChunkedArgs ca;
+    ca.gdn = a;
+    ca.chunk_size = 64;
+    ca.workspace = hv::BufferView(ws);
+    ca.status = hv::BufferView(misc, 48, 4);
+    try {
+        ops.gated_delta_rule_chunked(s, ca);
+        ADD_FAILURE() << "the chunked form accepted a live word";
+    } catch (const halo::Error& e) {
+        EXPECT_EQ(e.code(), halo::ErrorCode::Unsupported) << e.what();
+    }
+    s.submit_and_wait();
+}
+
 // ---------------------------------------------------------------- argmax
 
 namespace {

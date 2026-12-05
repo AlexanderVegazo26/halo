@@ -39,6 +39,10 @@ layout(std430, binding = 5) readonly buffer StateIn { float state_in[]; };
 layout(std430, binding = 6) buffer StateOut { float state_out[]; };
 layout(std430, binding = 7) writeonly buffer Out { float o[]; };
 layout(std430, binding = 8) writeonly buffer Slots { float slots[]; };
+layout(std430, binding = 9) readonly buffer LiveW { uint live_w[]; };  // device live index only
+layout(std430, binding = 10) buffer LiveSt { uint live_st[]; };       // device live index only
+
+const uint STATUS_BAD_INDEX = 8u;  // = k_status_bad_index
 
 layout(push_constant) uniform Push {
     uint n_v;
@@ -56,6 +60,7 @@ layout(push_constant) uniform Push {
     uint g_off, g_stride, b_off, b_stride, o_off, o_stride;
     uint ring_p, ring_live;
     uint dv_tile;
+    uint live_dev, live_off, lst_off;  // device live index: ring_live = live_w[live_off]
 } pc;
 
 shared float sq[DK];
@@ -68,6 +73,13 @@ void main() {
     const uint n_tiles = (pc.d_v + pc.dv_tile - 1u) / pc.dv_tile;
     const uint j = gid / n_tiles;
     if (j >= pc.n_v) return;
+    // Device live index (replayable ring form): read on the device, uniform per workgroup; a word
+    // >= ring_p is flagged (k_status_bad_index) and nothing is written.
+    const uint ring_live = pc.live_dev != 0u ? live_w[pc.live_off] : pc.ring_live;
+    if (pc.live_dev != 0u && ring_live >= pc.ring_p) {
+        if (gl_LocalInvocationID.x == 0u) atomicOr(live_st[pc.lst_off], STATUS_BAD_INDEX);
+        return;
+    }
     const uint b_lo = (gid % n_tiles) * pc.dv_tile;
     const uint b_hi = min(b_lo + pc.dv_tile, pc.d_v);
     const uint tid = gl_LocalInvocationID.x;
@@ -77,8 +89,8 @@ void main() {
     const uint head = j * DK * pc.d_v;
     const uint state_elems = pc.n_v * DK * pc.d_v;
     const bool ring = pc.ring_p != 0u;
-    const uint sin_off = ring ? pc.in_off + pc.ring_live * state_elems : pc.in_off;
-    const uint sout_off = ring ? pc.in_off + ((pc.ring_live + 1u) % pc.ring_p) * state_elems : pc.out_off;
+    const uint sin_off = ring ? pc.in_off + ring_live * state_elems : pc.in_off;
+    const uint sout_off = ring ? pc.in_off + ((ring_live + 1u) % pc.ring_p) * state_elems : pc.out_off;
     uint p2 = 1u;  // smallest power of two >= WG
     while (p2 < WG) p2 <<= 1;
 
@@ -140,7 +152,7 @@ void main() {
             const uint slot = pc.n_tokens - 1u - t;  // slot this token's state belongs to
             // Ring slot 0 is the final state's address (written after the loop).
             if (slot < pc.n_slots && !(ring && slot == 0u)) {
-                const uint slot_base = (ring ? pc.in_off + ((pc.ring_live + 1u + slot) % pc.ring_p) * state_elems
+                const uint slot_base = (ring ? pc.in_off + ((ring_live + 1u + slot) % pc.ring_p) * state_elems
                                              : pc.slots_off + slot * state_elems) + head;
                 [[unroll]] for (uint a = 0u; a < DK; ++a) slots[slot_base + a * pc.d_v + b] = s[a];
             }
