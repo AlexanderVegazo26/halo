@@ -390,9 +390,30 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     more slots only writes non-live ring slots; kept as a guard) and the cost swap's row count (the KV delta
     2 * 4 * (len - len_rec) * kv_dim does not depend on it) (~/.cache/halo-loop/q65verify/mutants.py).
     tok/s not measured.
-    **Next slice:** (3d-ii) replay the MTP draft forwards too (`mtp_forward` per depth: R = 1 rows of the MTP block,
-    its own KV), or keep one recording per shape (decode R = 1 and verify R = k + 1 alternate when the gate turns
-    drafting off), then the fused `HALO_MTP_CHAIN` tick.
+    **Done 2026-12-05, slice 3d-ii-a, the MTP block records in the replay forms (opt-in, under `replay_form`):**
+    `mtp_forward` passes its per-step scalars as step-import words like the trunk: each sequence's KV write and
+    attention read the start row / history length from a word of its own holding its MTP KV length (an MTP row's
+    position is not its KV row: the Speculator drafts at MTP length + 1, so the trunk's first-position word would be
+    one off), `replay_rows` = its table's capacity, and RoPE gets `replay_positions` = the batch's largest
+    capacity + max(position - length, 0), so every position a later replay under the same block table can see is in
+    range (a recording at length 0 / position 1 covers the draft at length 15 / position 16 = the capacity; code-review
+    finding: capacity or highest position + 1 alone would not). Same plain fallbacks as the trunk: RoPE past
+    `Limits::max_rope_replay_table_bytes`, and KV / attention for a table past 2^31 rows (the length word is int32). The draft chain (`mtp_draft_chain`, the chain half of `mtp_draft_chain_verify`) keeps the plain
+    forms (its MTP lengths advance per depth at record time). Bit for bit the plain model:
+    BackendLimits.ReplayFormMtpForwardReadsItsOwnLengthWordAndMatchesThePlainModel (a 15-row catch-up, a draft at
+    position 16 = the capacity, one that grows the table, a 2-sequence batch of different lengths; argmax bits,
+    hidden rows, MTP KV pool, the RoPE range per call; a 17-row RoPE cap keeps the grown-table draft's RoPE plain
+    and its KV / attention replayable),
+    BackendGateReplay.ReplayFormForwardIsBitIdenticalToLegacy (no plain RoPE / KV / attention is left in the gate
+    scenario), and on RADV VulkanSpec.ReplayFormForwardsAreBitwiseThePlainForms (its per-depth runs now draft
+    through the replay-form MTP block). 8 hand mutants all killed (~/.cache/halo-loop/q65mtpform/mutants.py).
+    Also fixed: BackendLimits.ReplayDecodeOnTheCpuRecordsEveryStepAndMatchesThePlainModel still counted the
+    want_hidden decode step as not kept, which slice 3d-i changed (recorded 24 vs 23; it runs only with the tiny
+    models, `HALO_REF_DIR`). Nothing replays an MTP forward yet; tok/s not measured (default path unchanged).
+    **Next slice:** (3d-ii-b) keep and replay the `mtp_forward` recording (per-depth drafts: R = 1 rows of the MTP
+    block over its own KV; a second kept slot beside the trunk's, since draft and verify alternate every tick; the
+    key: MTP SequenceKv, pool storage id, block table, rows, host vs device hidden; rewrite the token, position and
+    length words and the hidden row), then the fused `HALO_MTP_CHAIN` tick.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.

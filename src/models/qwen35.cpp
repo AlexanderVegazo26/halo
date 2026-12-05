@@ -2110,6 +2110,41 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     const TensorRef rids = st.import_ro(std::as_bytes(std::span(ids)));
     const TensorRef rpos = st.import_ro(std::as_bytes(std::span(pos)));
     for (SeqRows& s : seqs) I.import_kv(st, s);
+    // Qwen35Options::replay_form: the MTP block's per-step scalars become step-import words too. Unlike the trunk,
+    // an MTP row's position is not its KV row (the Speculator drafts at MTP length + 1), so each sequence gets its
+    // own word holding its MTP KV length (start row and history length). RoPE's range must hold every position a
+    // replay under the same block table can see: with off = position - length (the Speculator's +1), a row at
+    // length len' <= cap - n sits at most at cap + off - 1, so the range is the batch's largest cap + max(off, 0)
+    // (which also holds this call's own positions, pos0 + n <= cap + off).
+    std::vector<std::int32_t> lens;
+    std::uint32_t replay_positions = 0;
+    if (I.replay_form) {
+        lens.resize(steps.size());
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            // A length past int32 has no word (plain KV / attention below); 0 keeps the import well-formed.
+            const std::size_t len = steps[si].kv->length();
+            lens[si] = len <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? static_cast<std::int32_t>(len) : 0;
+        }
+        const TensorRef rlens = st.import_ro(std::as_bytes(std::span(lens)));
+        std::uint64_t max_rp = 0;
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            SeqRows& s = seqs[si];
+            const std::uint64_t cap = std::uint64_t{s.kv->blocks().size()} * s.kv->pool().layout().block_tokens;
+            const std::uint64_t len = s.kv->length();
+            const std::uint64_t pos0 = static_cast<std::uint64_t>(s.pos0);
+            max_rp = std::max(max_rp, cap + (pos0 > len ? pos0 - len : 0));
+            // No int32 length word (cap bounds len + n): plain KV / attention.
+            if (cap > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) continue;
+            s.row_word = TensorRef{rlens.buffer, rlens.offset + si * sizeof(std::int32_t), sizeof(std::int32_t), 0};
+            s.replay_rows = static_cast<std::uint32_t>(cap);
+        }
+        // Plain RoPE past the backend's indexed-table cap (Limits::max_rope_replay_table_bytes), as in the trunk.
+        const std::uint64_t table_cap = I.limits.max_rope_replay_table_bytes;
+        if (max_rp <= std::numeric_limits<std::uint32_t>::max() &&
+            (table_cap == 0 || max_rp * std::uint64_t{I.rot} * 4 <= table_cap)) {
+            replay_positions = static_cast<std::uint32_t>(max_rp);
+        }
+    }
     const Impl::Acts a = I.make_acts(st, R, false);
     // concat(rmsnorm(embed(tok); enorm), rmsnorm(h; hnorm)) — embedding first (D-005): both
     // norms write straight into their half of the [R, 2E] concat rows.
@@ -2128,7 +2163,8 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     I.rms_norm(st, hh, R, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
     I.gemv(st, cat, R, M.eh_proj, a.x);
     I.rms_norm(st, a.x, R, E, M.block.attn_norm, a.xn);
-    I.decoder_layer(st, a, M.block, R, [&] { I.attention(st, a, *M.block.attn, 0, R, seqs, rpos, 0); }, M.head_norm, hbuf);
+    I.decoder_layer(st, a, M.block, R, [&] { I.attention(st, a, *M.block.attn, 0, R, seqs, rpos, replay_positions); }, M.head_norm,
+                    hbuf);
     // No sync: the head is recorded into the same command buffer (see Qwen35::forward).
 
     // H1/M1: see the matching comment in Qwen35::forward -- commit after head() succeeds.

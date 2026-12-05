@@ -227,18 +227,22 @@ struct Qwen35Options {
     /// layout (Vulkan only; LM-head / embedding tables and fused-projection buffers stay raw).
     /// nullopt = the HALO_REPACK env var (default off).
     std::optional<bool> repack = std::nullopt;
-    /// next.md step 4 slice 3 (opt-in; the engine sets it with replay_decode, HALO_REPLAY_DECODE): record every trunk forward in the backends' replay form,
-    /// so its per-step scalars are read from step-import words on the device instead of being baked into the
-    /// recording: RoPE gets RopeArgs::replay_positions (the batch's largest block-table capacity in rows), each
-    /// linear (non-tree) sequence's KV write and attention read their start row / history length from its first
-    /// position word (KvWriteArgs::start_row, AttentionArgs::q_offset_word, replay_rows = its table's capacity),
-    /// and each recurrent non-tree sequence's GDN and conv read the ring's live slot from a word
-    /// (StateRing::live_word). Tree rows keep the plain forms, a chunked step keeps the plain GDN and conv ring,
-    /// and RoPE keeps the plain form when the capacity's indexed table would pass the backend's
+    /// next.md step 4 slice 3 (opt-in; the engine sets it with replay_decode, HALO_REPLAY_DECODE): record every trunk
+    /// forward in the backends' replay form, so its per-step scalars are read from step-import words on the device
+    /// instead of being baked into the recording: RoPE gets RopeArgs::replay_positions (the batch's largest block-table
+    /// capacity in rows), each linear (non-tree) sequence's KV write and attention read their start row / history
+    /// length from its first position word (KvWriteArgs::start_row, AttentionArgs::q_offset_word, replay_rows = its
+    /// table's capacity), and each recurrent non-tree sequence's GDN and conv read the ring's live slot from a word
+    /// (StateRing::live_word). Tree rows keep the plain forms, a chunked step keeps the plain GDN and conv ring, and
+    /// RoPE keeps the plain form when the capacity's indexed table would pass the backend's
     /// Limits::max_rope_replay_table_bytes (Vulkan: 64 MiB, 262144 positions at rot_dims 64), as does a KV write /
-    /// attention whose table covers 2^32 rows or more. Results are bit for bit the plain form's; replay_decode replays
-    /// them. CPU and Vulkan backends only (Error(Unsupported) at construction otherwise: HIP refuses the
-    /// replay forms).
+    /// attention whose table covers 2^32 rows or more. mtp_forward records the MTP block the same way (slice 3d-ii),
+    /// except that each sequence's start row / history length comes from its own word holding its MTP KV length (an MTP
+    /// row's position is not its KV row) and RoPE's range is the capacity + (position - length), so a replay under
+    /// the same table stays in range; a KV / attention table past 2^31 rows keeps the plain form; the draft chain
+    /// (mtp_draft_chain, the chain half of mtp_draft_chain_verify) keeps the plain forms. Results are bit for bit the
+    /// plain form's; replay_decode replays the trunk's. CPU and Vulkan backends only (Error(Unsupported) at
+    /// construction otherwise: HIP refuses the replay forms).
     bool replay_form = false;
     /// next.md step 4 slice 3b (opt-in: CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE; needs replay_form, Error(Api) at construction
     /// otherwise): forward() keeps the recording of its last decode step of one sequence (linear rows: a plain
