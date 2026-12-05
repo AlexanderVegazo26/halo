@@ -406,6 +406,19 @@ struct RopeArgs {
 /// through the block table, into a kv_cache::KvPool storage image (block[layer][K|V][token]
 /// [kv_dim] fp32 unless kv_type says otherwise, n_pool_blocks blocks). Rows must lie in blocks
 /// the caller reserved. k and v are always fp32; kv_type is the pool's format (KvType).
+/// Replay form (next.md step 4): start_row names one int32 word holding the start row, read when
+/// the op runs instead of `start` (which must then be 0), so a replayed recording writes at
+/// whatever row the caller stored there since (a step import rewritten with refresh_step_input).
+/// replay_rows (> 0, set together with start_row) bounds it: the block table must cover
+/// replay_rows rows, and the word must hold a start in [0, replay_rows - n_tokens] (else
+/// Error(Kernel), checked on the host when the op is recorded: the CPU backend then writes there;
+/// Vulkan checks the word on the host when the op is recorded, so it must be a read-only host
+/// import, then reads it on the device when the op runs: a replay at a start past the range leaves
+/// the rows past it unwritten and fails at that stream's wait() through the op's status word).
+/// The host check reads the caller's bytes: rewrite the word only together with refresh_step_input,
+/// or the device runs at the old row. As for the push form, only the table entries of the rows
+/// written must name pool blocks; the rest of the replay_rows rows need only exist in the table.
+/// HIP: Error(Unsupported).
 struct KvWriteArgs {
     TensorRef kv_pool{}, block_table{}, k{}, v{};
     std::uint32_t n_pool_blocks = 0, n_layers = 1, layer = 0, block_tokens = 16, kv_dim = 0;
@@ -414,6 +427,8 @@ struct KvWriteArgs {
     KernelChoice kernel{};
     StatusRef status{};
     KvType kv_type = KvType::F32;
+    TensorRef start_row{};          ///< replay form: one int32 start row (see above); empty = `start`
+    std::uint32_t replay_rows = 0;  ///< replay form: rows the block table covers (> 0 with start_row)
 };
 
 /// ATTENTION (cpu::attention_gqa) over the same pool image and block table. q: n_tokens

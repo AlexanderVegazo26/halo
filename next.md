@@ -221,7 +221,21 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     start_off 0, table sized for push rows, each host check dropped) all fail them; start_off 0 is equivalent on RADV
     (offset alignment 4) and fails on lavapipe; ~/.cache/halo-loop/q65kvstart/mutants.py). Not yet exposed through
     `backend::KvWriteArgs`; nothing passes it yet; tok/s not measured (default path unchanged).
-    **Next slices:** (2, rest) expose the device KV start through the backend adapter; the attention length and the
+    **Done 2026-12-05, the KV start through the backend:** `backend::KvWriteArgs::start_row` (one int32 word, a step
+    import the caller rewrites and refreshes with `refresh_step_input`) with `replay_rows` is the replay form: `start`
+    must be 0, the block table must cover `replay_rows` rows, and the word's value must lie in
+    [0, replay_rows - n_tokens] when the op is recorded (Error(Kernel) on both backends). The CPU backend writes at the
+    word's row; the Vulkan adapter passes the word to `vulkan::KvWriteArgs::start_row` (rows_cap = replay_rows), so a
+    replay writes at the refreshed row and a replayed start past the range fails at that replay's `wait()` through the
+    op's status word (Vulkan needs a read-only host import, Error(Unsupported) otherwise; HIP refuses the form). The
+    word is not pinned (`note_host_read`): nothing about its value is baked into the recording. One recording replayed
+    at three refreshed start words over rewritten K/V equals the CPU backend's push-constant writes at the same rows,
+    bit for bit, and the fp16 / Q8 pools replay like their push writes (VulkanBackend.KvWriteReplayFormWritesAtTheRefreshedStartRow,
+    VulkanBackend.KvWriteReplayFormCoversTheQuantizedPools, VulkanBackend.KvWriteReplayFormValidation). Like the push
+    form, only the written rows' table entries must name pool blocks (an unreserved tail is fine on both backends).
+    15 hand mutants, all killed except the Vulkan adapter's start == 0 check, which the op level repeats
+    (~/.cache/halo-loop/q65kvbe/mutants.py). Nothing passes it yet; tok/s not measured (default path unchanged).
+    **Next slices:** (2, rest) the attention length and the
     GDN/conv ring `live` index come from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.

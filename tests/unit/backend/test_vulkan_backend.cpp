@@ -1688,3 +1688,208 @@ TEST(VulkanBackend, PerLayerKvPoolMatchesTheContiguousPoolOnTheDevice) {
         EXPECT_TRUE(bitwise(std::get<2>(per)[i], std::get<2>(single)[i], "attention per (sequence, layer)")) << "index " << i;
     }
 }
+
+// next.md step 4, slice 2 at the backend level: KvWriteArgs::start_row / replay_rows. The start row
+// lives in a step import, so a replayed recording writes at whatever row the caller stored there and
+// refreshed since: each replay over rewritten K/V and a refreshed start word leaves the pool bit for
+// bit as the CPU backend's push-constant writes at the same rows, and a replayed start past the replay
+// range fails at that replay's wait() (the op's status word).
+TEST(VulkanBackend, KvWriteReplayFormWritesAtTheRefreshedStartRow) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    constexpr std::uint32_t T = 2, bt = 4, layers = 2, layer = 1, blocks = 6, kvd = 8, cap = 16, n_table = 4;
+    const std::vector<std::uint32_t> table{4, 1, 5, 2};  // fragmented; rows 0..15
+    const std::size_t pool_floats = std::size_t{blocks} * layers * 2 * bt * kvd;
+    const std::vector<float> pool0 = randn(pool_floats, 140);
+    const auto kv_of = [&](std::uint32_t seed) { return std::pair{randn(std::size_t{T} * kvd, seed), randn(std::size_t{T} * kvd, seed + 50)}; };
+    // The CPU backend's push-constant writes (start, K/V seed), in order, over pool0.
+    const auto cpu_ref = [&](const std::vector<std::pair<std::uint32_t, std::uint32_t>>& writes) {
+        Dev c(*p.cpu);
+        const hb::TensorRef rp = c.put(pool0), rt = c.import_ro(std::as_bytes(std::span(table)));
+        for (const auto& [start, seed] : writes) {
+            const auto [k, v] = kv_of(seed);
+            p.cpu->kv_write(*c.s, hb::KvWriteArgs{rp, rt, c.put(k), c.put(v), blocks, layers, layer, bt, kvd, n_table, start, T, {}, {}});
+        }
+        return c.get<float>(rp, pool_floats);
+    };
+    const auto replay_args = [&](hb::TensorRef rp, hb::TensorRef rt, hb::TensorRef rk, hb::TensorRef rv, hb::TensorRef rs) {
+        hb::KvWriteArgs a{rp, rt, rk, rv, blocks, layers, layer, bt, kvd, n_table, 0, T, {}, {}};
+        a.start_row = rs;
+        a.replay_rows = cap;
+        return a;
+    };
+
+    // The CPU backend's replay form writes at the word's row.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> writes{{5, 141}};
+    {
+        Dev c(*p.cpu);
+        const std::vector<std::int32_t> word{5};
+        const auto [k, v] = kv_of(141);
+        const hb::TensorRef rp = c.put(pool0);
+        p.cpu->kv_write(*c.s, replay_args(rp, c.import_ro(std::as_bytes(std::span(table))), c.put(k), c.put(v),
+                                          c.import_step(std::as_bytes(std::span(word)))));
+        EXPECT_TRUE(bitwise(c.get<float>(rp, pool_floats), cpu_ref(writes), "CPU replay-form kv_write at start word 5"));
+    }
+
+    // Vulkan: one recording, replayed at refreshed start words over rewritten K/V.
+    hb::Backend& be = *p.vk;
+    Dev d(be);
+    std::vector<std::int32_t> word{5};
+    const auto [k0, v0] = kv_of(141);
+    const hb::TensorRef rp = d.put(pool0), rk = d.put(k0), rv = d.put(v0);
+    const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+    const hb::TensorRef rs = d.import_step(std::as_bytes(std::span(word)));
+    d.sync();
+    std::vector<float> got(pool_floats, -1.0f);
+    be.kv_write(*d.s, replay_args(rp, rt, rk, rv, rs));
+    be.download(*d.s, rp, std::as_writable_bytes(std::span(got)));
+    d.sync();
+    ASSERT_TRUE(bitwise(got, cpu_ref(writes), "Vulkan replay-form kv_write recorded at start word 5"));
+    ASSERT_TRUE(d.s->replayable()) << "kv_write + download over filled buffers, completed through wait()";
+    for (const auto& [start, seed] : {std::pair<std::uint32_t, std::uint32_t>{0, 142}, {14, 143}, {9, 144}}) {
+        {
+            Dev w(be);  // another stream: d's recording stays the last one
+            const auto [k, v] = kv_of(seed);
+            be.upload(*w.s, rk, std::as_bytes(std::span(k)));
+            be.upload(*w.s, rv, std::as_bytes(std::span(v)));
+            w.sync();
+        }
+        word[0] = static_cast<std::int32_t>(start);
+        be.refresh_step_input(*rs.buffer);  // the kept recording reads the word on the device: not pinned
+        writes.emplace_back(start, seed);
+        std::ranges::fill(got, -1.0f);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(bitwise(got, cpu_ref(writes), std::format("replay at refreshed start word {}: the pool must equal "
+                                                              "push-constant writes at the same rows", start)));
+        EXPECT_TRUE(d.s->replayable()) << "a clean replay keeps the recording replayable (start " << start << ")";
+    }
+    word[0] = cap - T + 1;  // row 16 is past the replay range
+    be.refresh_step_input(*rs.buffer);
+    d.s->replay();
+    expect_code([&] { d.s->wait(); }, halo::ErrorCode::Kernel,
+                "replay at a start word past the replay range: the KV_WRITE status word must flag it");
+}
+
+// The replay form's argument rules, alike on the CPU and Vulkan backends.
+TEST(VulkanBackend, KvWriteReplayFormValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    constexpr std::uint32_t T = 2, bt = 4, blocks = 4, kvd = 8, cap = 16, n_table = 4;
+    const std::vector<std::uint32_t> table{3, 1, 0, 2};
+    const std::vector<float> kv = randn(std::size_t{T} * kvd, 150);
+    for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+        const std::string who(hb::to_string(be->kind()));
+        Dev d(*be);
+        const hb::TensorRef rp = d.zeros(std::size_t{blocks} * 2 * bt * kvd * 4);
+        const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+        const hb::TensorRef rk = d.put(kv);
+        std::vector<std::int32_t> word{14};
+        const hb::TensorRef rs = d.import_step(std::as_bytes(std::span(word)));
+        d.sync();
+        const auto args = [&] {
+            hb::KvWriteArgs a{rp, rt, rk, rk, blocks, 1, 0, bt, kvd, n_table, 0, T, {}, {}};
+            a.start_row = rs;
+            a.replay_rows = cap;
+            return a;
+        };
+        be->kv_write(*d.s, args());  // start 14 + 2 tokens = the range's end: fine
+        d.sync();
+        {
+            // Only the written rows' table entries must name pool blocks (as for the push form): a tail
+            // not reserved yet (a sentinel) is fine while the word points before it.
+            const std::vector<std::uint32_t> tail{3, 1, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            const std::vector<std::int32_t> w2{2};
+            hb::KvWriteArgs a = args();
+            a.block_table = d.import_ro(std::as_bytes(std::span(tail)));
+            a.start_row = d.import_ro(std::as_bytes(std::span(w2)));
+            be->kv_write(*d.s, a);
+            EXPECT_NO_THROW(d.sync()) << who << ": rows 2..3 sit in block 3; the unreserved tail is never read";
+        }
+        const auto refused = [&](hb::KvWriteArgs a, halo::ErrorCode code, const std::string& what) {
+            expect_code([&] { be->kv_write(*d.s, a); }, code, std::format("{}: {}", who, what));
+            d.s->abort();
+        };
+        hb::KvWriteArgs a = args();
+        a.replay_rows = 0;
+        refused(a, halo::ErrorCode::Kernel, "start_row without replay_rows");
+        a = args();
+        a.start_row = {};
+        refused(a, halo::ErrorCode::Kernel, "replay_rows without start_row");
+        a = args();
+        a.start = 3;
+        refused(a, halo::ErrorCode::Kernel, "a push start beside start_row");
+        a = args();
+        a.replay_rows = cap + 1;
+        refused(a, halo::ErrorCode::Kernel, "replay_rows past the block table's 16 rows");
+        for (const std::int32_t bad : {-1, 15, 1 << 30}) {
+            word[0] = bad;
+            be->refresh_step_input(*rs.buffer);
+            refused(args(), halo::ErrorCode::Kernel, std::format("start word {} outside [0, {} - {}]", bad, cap, T));
+        }
+    }
+    // Vulkan checks the word on the host: a device-only word is refused.
+    Dev d(*p.vk);
+    const std::vector<std::int32_t> w{0};
+    const hb::TensorRef dev_word = d.put(w), rp = d.zeros(std::size_t{blocks} * 2 * bt * kvd * 4), rk = d.put(kv);
+    const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+    hb::KvWriteArgs a{rp, rt, rk, rk, blocks, 1, 0, bt, kvd, n_table, 0, T, {}, {}};
+    a.start_row = dev_word;
+    a.replay_rows = cap;
+    expect_code([&] { p.vk->kv_write(*d.s, a); }, halo::ErrorCode::Unsupported, "Vulkan: device-resident start word");
+}
+
+// The replay form through the adapter for the fp16 and Q8 pools (their own kv_write shader): one
+// recording replayed at a refreshed start word leaves the pool bit for bit as push-constant writes
+// at the same rows on the same backend.
+TEST(VulkanBackend, KvWriteReplayFormCoversTheQuantizedPools) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    constexpr std::uint32_t T = 2, bt = 4, blocks = 4, kvd = 64, cap = 16, n_table = 4;
+    const std::vector<std::uint32_t> table{2, 0, 3, 1};
+    const std::size_t pool_bytes = std::size_t{blocks} * 2 * bt * kvd * 4;  // the fp32 size bounds fp16 / Q8
+    for (const hb::KvType type : {hb::KvType::F16, hb::KvType::Q8}) {
+        const std::string who(hb::to_string(type));
+        const auto [k1, v1] = std::pair{randn(std::size_t{T} * kvd, 160), randn(std::size_t{T} * kvd, 161)};
+        const auto [k2, v2] = std::pair{randn(std::size_t{T} * kvd, 162), randn(std::size_t{T} * kvd, 163)};
+        // Push-constant writes at rows 5 then 11 (k1/v1, then k2/v2).
+        std::vector<std::byte> want(pool_bytes);
+        {
+            Dev c(*be);
+            const hb::TensorRef rp = c.zeros(pool_bytes), rt = c.import_ro(std::as_bytes(std::span(table)));
+            for (const auto& [start, k, v] : {std::tuple{5u, &k1, &v1}, std::tuple{11u, &k2, &v2}}) {
+                hb::KvWriteArgs a{rp, rt, c.put(*k), c.put(*v), blocks, 1, 0, bt, kvd, n_table, start, T, {}, {}};
+                a.kv_type = type;
+                be->kv_write(*c.s, a);
+            }
+            want = c.get<std::byte>(rp, pool_bytes);
+        }
+        Dev d(*be);
+        std::vector<std::int32_t> word{5};
+        const hb::TensorRef rp = d.zeros(pool_bytes), rk = d.put(k1), rv = d.put(v1);
+        const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+        const hb::TensorRef rs = d.import_step(std::as_bytes(std::span(word)));
+        be->copy(*d.s, hb::CopyArgs{rp, d.zeros(4), 4, {}});  // the setup recording: rp's zero-fill runs here
+        d.sync();
+        hb::KvWriteArgs a{rp, rt, rk, rv, blocks, 1, 0, bt, kvd, n_table, 0, T, {}, {}};
+        a.kv_type = type;
+        a.start_row = rs;
+        a.replay_rows = cap;
+        std::vector<std::byte> got(pool_bytes);
+        be->kv_write(*d.s, a);
+        be->download(*d.s, rp, std::as_writable_bytes(std::span(got)));
+        d.sync();
+        ASSERT_TRUE(d.s->replayable()) << who;
+        {
+            Dev w(*be);
+            be->upload(*w.s, rk, std::as_bytes(std::span(k2)));
+            be->upload(*w.s, rv, std::as_bytes(std::span(v2)));
+            w.sync();
+        }
+        word[0] = 11;
+        be->refresh_step_input(*rs.buffer);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(got == want) << who << ": replay-form writes at words 5 then 11 must equal push writes at rows 5 then 11";
+    }
+}

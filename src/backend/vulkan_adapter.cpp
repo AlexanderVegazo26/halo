@@ -951,13 +951,34 @@ public:
         check_kernel(a.kernel, OpId::KvWrite);
         check_status(a.status, OpId::KvWrite);
         const Resolver r(this, "KV_WRITE", st);
-        const std::uint64_t end = std::uint64_t{a.start} + a.n_tokens;
+        // Replay form (KvWriteArgs::start_row): the device reads the start word when the dispatch runs and
+        // the table is bound for replay_rows rows; the host checks the word's value at record time, and
+        // the op's status word (read at every wait(), replays included) flags a replayed start past it.
+        const bool replay = !a.start_row.empty();
+        HALO_CHECK(replay == (a.replay_rows > 0), ErrorCode::Kernel,
+                   "KV_WRITE: start_row and replay_rows go together (start_row {}, replay_rows {})",
+                   replay ? "set" : "empty", a.replay_rows);
+        Ref sr;
+        if (replay) {
+            HALO_CHECK(a.start == 0, ErrorCode::Kernel, "KV_WRITE: with start_row the start is read from it; start must be 0, got {}",
+                       a.start);
+            sr = r.get(a.start_row, 1, 4, 4, Access::Read, "start_row");
+            HALO_CHECK(sr.buf->ro_host() != nullptr, ErrorCode::Unsupported,
+                       "KV_WRITE: the vulkan backend checks the start row on the host; start_row must be a read-only "
+                       "host import (import_host_readonly or import_step_readonly)");
+            std::int32_t s0 = 0;
+            std::memcpy(&s0, sr.buf->ro_host() + sr.begin, 4);
+            HALO_CHECK(s0 >= 0 && std::uint64_t(s0) + a.n_tokens <= a.replay_rows, ErrorCode::Kernel,
+                       "KV_WRITE: start row {} + {} tokens is outside the replay range [0, {})", s0, a.n_tokens, a.replay_rows);
+        }
+        const std::uint64_t end = replay ? std::uint64_t{a.replay_rows} : std::uint64_t{a.start} + a.n_tokens;
         const PoolRefs p = pool_refs(r, a.kv_pool, a.block_table, a.n_pool_blocks, a.n_layers, a.layer, a.block_tokens, a.kv_dim,
                                      a.n_block_table, end, Access::Write, a.kv_type);
         const Ref k = r.f32(a.k, a.n_tokens, a.kv_dim, Access::Read, "k");
         const Ref v = r.f32(a.v, a.n_tokens, a.kv_dim, Access::Read, "v");
         r.no_overlap(p.pool, k);
         r.no_overlap(p.pool, v);
+        if (replay) r.no_overlap(p.pool, sr);
         if (a.n_tokens == 0) return;
         // The KV pool is a device-resident State-arena buffer (ADR-001 §5.2, WS-BI-2): the
         // kernel's writes stay on the device; there is no import write-back to track.
@@ -975,6 +996,11 @@ public:
         w.v = v.view;
         w.status = st.status_word("KV_WRITE");
         w.kv_type = to_vk_kv_type(a.kv_type);
+        if (replay) {
+            w.start_row = sr.view;
+            w.start_row.bytes = 4;  // the device reads exactly the one word
+            w.rows_cap = a.replay_rows;
+        }
         ops_.kv_write(st.s(), w);
     }
 

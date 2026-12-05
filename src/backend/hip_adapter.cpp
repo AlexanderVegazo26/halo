@@ -916,6 +916,11 @@ public:
         HALO_CHECK(a.kv_type == KvType::F32, ErrorCode::Unsupported,
                    "KV_WRITE: KV type {} is implemented only on the Vulkan backend (the HIP backend stores fp32)",
                    to_string(a.kv_type));
+        HALO_CHECK(a.start_row.empty() == (a.replay_rows == 0), ErrorCode::Kernel,
+                   "KV_WRITE: start_row and replay_rows go together (start_row {}, replay_rows {})",
+                   a.start_row.empty() ? "empty" : "set", a.replay_rows);
+        HALO_CHECK(a.start_row.empty(), ErrorCode::Unsupported,
+                   "KV_WRITE: the replay form (start_row / replay_rows) is implemented only on the CPU and Vulkan backends");
         const Resolver r(this, "KV_WRITE");
         const std::uint64_t end = static_cast<std::uint64_t>(a.start) + a.n_tokens;
         const PoolView p = pool_view(r, a.kv_pool, a.block_table, a.n_pool_blocks, a.n_layers, a.layer, a.block_tokens, a.kv_dim,

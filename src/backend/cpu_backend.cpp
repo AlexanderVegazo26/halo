@@ -570,16 +570,42 @@ public:
                    "KV_WRITE: KV type {} is implemented only on the Vulkan backend (the CPU backend stores fp32)",
                    to_string(a.kv_type));
         const Resolver r(this, "KV_WRITE");
-        const std::uint64_t end = static_cast<std::uint64_t>(a.start) + a.n_tokens;
+        // Replay form (KvWriteArgs::start_row): the start is the word's value now; the table covers replay_rows.
+        const bool replay = !a.start_row.empty();
+        HALO_CHECK(replay == (a.replay_rows > 0), ErrorCode::Kernel,
+                   "KV_WRITE: start_row and replay_rows go together (start_row {}, replay_rows {})",
+                   replay ? "set" : "empty", a.replay_rows);
+        std::uint64_t start = a.start;
+        Operand sr;
+        if (replay) {
+            HALO_CHECK(a.start == 0, ErrorCode::Kernel, "KV_WRITE: with start_row the start is read from it; start must be 0, got {}",
+                       a.start);
+            sr = r.get(a.start_row, 1, 4, 4, Access::Read, "start_row");
+            std::int32_t s0 = 0;
+            std::memcpy(&s0, sr.base, 4);
+            HALO_CHECK(s0 >= 0 && std::uint64_t(s0) + a.n_tokens <= a.replay_rows, ErrorCode::Kernel,
+                       "KV_WRITE: start row {} + {} tokens is outside the replay range [0, {})", s0, a.n_tokens, a.replay_rows);
+            start = std::uint64_t(s0);
+        }
+        // The replay form's table must be as long as replay_rows rows; like the push form, only the entries up to
+        // the rows written now must name pool blocks (the tail may be reserved later, before a replay reaches it).
+        if (replay) {
+            check_nonzero(a.block_tokens, r.op(), "block_tokens");
+            const std::uint64_t replay_blocks = (std::uint64_t{a.replay_rows} + a.block_tokens - 1) / a.block_tokens;
+            HALO_CHECK(replay_blocks <= a.n_block_table, ErrorCode::Kernel, "KV_WRITE: {} replay rows need {} blocks, table has {}",
+                       a.replay_rows, replay_blocks, a.n_block_table);
+        }
+        const std::uint64_t end = start + a.n_tokens;
         const PoolView p = pool_view(r, a.kv_pool, a.block_table, a.n_pool_blocks, a.n_layers, a.layer, a.block_tokens,
                                      a.kv_dim, a.n_block_table, end, Access::Write);
         const Operand k = r.f32(a.k, a.n_tokens, a.kv_dim, Access::Read, "k");
         const Operand v = r.f32(a.v, a.n_tokens, a.kv_dim, Access::Read, "v");
         r.no_overlap(p.pool, k);
         r.no_overlap(p.pool, v);
+        if (replay) r.no_overlap(p.pool, sr);
         const std::size_t bt = a.block_tokens, kvd = a.kv_dim;
         for (std::size_t i = 0; i < a.n_tokens; ++i) {
-            const std::size_t row = a.start + i;
+            const std::size_t row = start + i;
             float* blk = p.pool.wf() + static_cast<std::size_t>(p.table[row / bt]) * p.block_floats;
             const std::size_t off = (row % bt) * kvd;
             // Exactly kv_cache::SequenceKv::write: block[layer][K|V][token][kv_dim].
