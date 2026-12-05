@@ -488,6 +488,9 @@ bool fuse_norm = false;
         /// Qwen35Options::replay_decode: head() downloads the argmax words here (fixed host memory a replay writes
         /// again) instead of a local vector.
         std::vector<std::byte>* head_words = nullptr;
+        /// Qwen35Options::replay_decode (one-sequence steps only): record_forward downloads the want_hidden rows
+        /// here (fixed host memory a replay writes again) instead of into the call's SeqOutput::hidden.
+        std::vector<float>* hidden_rows = nullptr;
         StepCost& cost;
         /// The last sync() completed (fence waited without throwing). Only then may the stream be
         /// pooled: after a failed submit/wait (e.g. device lost) it is destroyed instead.
@@ -1531,8 +1534,9 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         const SeqStep& s = steps[si];
         SeqOutput& o = out.seqs[si];
         if (s.want_hidden) {
-            o.hidden.resize(s.tokens.size() * E);
-            st.download(Impl::rows_at(hbuf, seqs[si].r0, E), o.hidden);
+            std::vector<float>& h = st.hidden_rows != nullptr ? *st.hidden_rows : o.hidden;
+            h.resize(s.tokens.size() * E);
+            st.download(Impl::rows_at(hbuf, seqs[si].r0, E), h);
         }
         if (s.logits == LogitsMode::None) continue;
         o.argmax.resize(s.logit_rows.size());
@@ -1561,6 +1565,7 @@ struct Qwen35::Impl::DecodeReplay {
     Step st;
     TrunkRec tr;
     std::vector<std::byte> words;  // the head's argmax words, written again by every replay
+    std::vector<float> hidden;     // the want_hidden rows, written again by every replay
     // What the recording binds or baked in: replayable only for this sequence, pool and block table. The pool's and
     // the GDN state's storage ids, not their addresses, name the device buffers the recording binds: a new object
     // can land at a freed one's address.
@@ -1572,6 +1577,8 @@ struct Qwen35::Impl::DecodeReplay {
     std::size_t n_blocks = 0;
     const state::GdnState* gdn = nullptr;
     std::size_t ring = 0;
+    std::size_t rows = 0, slots = 0;  // the recorded step's tokens and rollback slots (R = k + 1 verify: k + 1, k + 1)
+    bool want_hidden = false;
     std::size_t len_rec = 0;  // the recorded history length (StepResult::cost swaps its attention share)
     bool forms = false;       // the recording read every per-step scalar from a word (else never replayed)
 
@@ -1583,7 +1590,8 @@ struct Qwen35::Impl::DecodeReplay {
         return kv == s.kv && pool == &s.kv->pool() && pool_id == s.kv->pool().storage_id() &&
                gdn_id == s.gdn->storage_id() && pool_blocks == s.kv->pool().total_blocks() &&
                blocks == s.kv->blocks().data() && n_blocks == s.kv->blocks().size() && gdn == s.gdn &&
-               ring == s.gdn->ring_size();
+               ring == s.gdn->ring_size() && rows == s.tokens.size() && slots == s.n_state_slots &&
+               want_hidden == s.want_hidden;
     }
     void set_key(const SeqStep& s) noexcept {
         kv = s.kv;
@@ -1595,20 +1603,25 @@ struct Qwen35::Impl::DecodeReplay {
         n_blocks = s.kv->blocks().size();
         gdn = s.gdn;
         ring = s.gdn->ring_size();
+        rows = s.tokens.size();
+        slots = s.n_state_slots;
+        want_hidden = s.want_hidden;
     }
 };
 
 namespace {
 
-/// Is this validated step the shape Qwen35Options::replay_decode keeps (one sequence, one plain decode row, the
-/// argmax of row 0 only, no rollback slots, the recurrent GDN path)?
+/// Is this validated step the shape Qwen35Options::replay_decode keeps: one sequence of linear decode rows (a plain
+/// decode step, R = 1, or an MTP verify step, R = k + 1 with its rollback slots), the argmax of every row in order,
+/// optionally its hidden rows, the recurrent GDN path?
 bool decode_replay_shape(const Impl& I, std::span<const SeqStep> steps, const TrunkRec& tr, const ForwardOptions& opts) {
     if (!I.replay_decode || steps.size() != 1 || opts.capture_layer_inputs) return false;
     const SeqStep& s = steps[0];
     // A kernel-1 conv keeps the plain ring (its live slot baked in), so such a model never replays.
     const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
-    return s.tokens.size() == 1 && s.tree_parents.empty() && !s.prefill && s.logits == LogitsMode::Argmax &&
-           s.logit_rows.size() == 1 && s.logit_rows[0] == 0 && !s.want_hidden && s.n_state_slots == 0 &&
+    bool rows_in_order = s.logit_rows.size() == s.tokens.size();
+    for (std::size_t j = 0; rows_in_order && j < s.logit_rows.size(); ++j) rows_in_order = s.logit_rows[j] == j;
+    return s.tree_parents.empty() && !s.prefill && s.logits == LogitsMode::Argmax && rows_in_order &&
            !tr.gseqs[0].chunked && (!any_gdn || I.conv_k >= 2);
 }
 
@@ -1625,8 +1638,10 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         Impl::DecodeReplay& c = *slot;
         if (c.forms && c.same_key(s) && c.st.s->replayable()) {
             // Same sequence, pool and block table: rewrite the words in place, re-read them, run the recording again.
-            c.tr.ids[0] = s.tokens[0];
-            c.tr.pos[0] = static_cast<std::int32_t>(len);
+            for (std::size_t i = 0; i < c.rows; ++i) {
+                c.tr.ids[i] = s.tokens[i];
+                c.tr.pos[i] = static_cast<std::int32_t>(len + i);
+            }
             c.tr.live[0] = static_cast<std::int32_t>(s.gdn->live());
             for (const auto& b : c.st.imports) I.be->refresh_step_input(*b);
             c.st.clean = false;
@@ -1634,12 +1649,14 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
             c.st.s->wait();
             c.st.clean = true;
             const std::vector<backend::ArgmaxResult> best = backend::decode_argmax(c.words);
-            out.seqs[0].argmax.assign(1, cpu::TopKEntry{best.at(0).index, best.at(0).value});
+            out.seqs[0].argmax.resize(c.rows);
+            for (std::size_t j = 0; j < c.rows; ++j) out.seqs[0].argmax[j] = cpu::TopKEntry{best.at(j).index, best.at(j).value};
+            if (c.want_hidden) out.seqs[0].hidden = c.hidden;
             // The recording's cost with its history length's attention share swapped for this step's.
             StepCost rec, now;
             for (std::size_t i = 0; i < n_attn; ++i) {
-                I.attention_len_cost(rec, 1, c.len_rec);
-                I.attention_len_cost(now, 1, len);
+                I.attention_len_cost(rec, c.rows, c.len_rec);
+                I.attention_len_cost(now, c.rows, len);
             }
             out.cost = c.cost;
             out.cost.kv_bytes = out.cost.kv_bytes - rec.kv_bytes + now.kv_bytes;
@@ -1652,6 +1669,7 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         c.forms = false;
         c.st.recycle();
         c.st.head_words = &c.words;
+        c.st.hidden_rows = &c.hidden;
         c.tr = std::move(vtr);
         c.cost = {};
         c.cost.weight_passes = 1;
@@ -1660,6 +1678,7 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         // head() submitted and waited (row 0 wants its argmax): no second, empty submission, which would end the
         // replayable recording.
         out.cost = c.cost;
+        if (s.want_hidden) out.seqs[0].hidden = c.hidden;
         c.set_key(s);
         c.len_rec = len;
         const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });

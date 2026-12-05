@@ -380,8 +380,9 @@ TEST_F(VulkanSpec, ReplayFormForwardsAreBitwiseThePlainForms) {
 // replays it with the token, position and ring live words rewritten in place while the sequence and its block
 // table hold, re-recording otherwise. Every step must give the plain model's argmax token and logit bits and
 // StepResult::cost, and the sequences end with the same KV rows and GDN state: one sequence decoding 64 tokens
-// (its table grows past four 16-row blocks, 3 -> 4 without moving the block vector), two sequences alternating (every step re-records), a non-decode step
-// (want_hidden) in between, then the first sequence again (its kept recording replays once more).
+// (its table grows past four 16-row blocks, 3 -> 4 without moving the block vector), two sequences alternating (every step re-records), a want_hidden
+// decode step in between (another shape: it records, and so does the next plain step), then the first sequence again
+// (its kept recording replays once more).
 TEST_F(VulkanSpec, ReplayedDecodeStepsAreBitwiseThePlainForward) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
@@ -416,7 +417,7 @@ TEST_F(VulkanSpec, ReplayedDecodeStepsAreBitwiseThePlainForward) {
         hm::StepResult op, orr;
         plain.model->forward(std::vector{step(qp, toks, row, prefill, hidden)}, op);
         rep.model->forward(std::vector{step(qr, toks, row, prefill, hidden)}, orr);
-        if (toks.size() == 1 && !hidden) ++decode_steps;
+        if (!prefill) ++decode_steps;  // every decode step, want_hidden too, goes through the kept recording
         const auto& a = op.seqs.at(0).argmax.at(0);
         const auto& b = orr.seqs.at(0).argmax.at(0);
         EXPECT_EQ(b.index, a.index) << "argmax token, replay_decode vs plain";
@@ -445,11 +446,14 @@ TEST_F(VulkanSpec, ReplayedDecodeStepsAreBitwiseThePlainForward) {
         decode(*pb, *rb, next_b);
         decode(*pa, *ra, next_a);
     }
-    decode(*pa, *ra, next_a, /*hidden=*/true);  // not the kept shape: the plain path
+    decode(*pa, *ra, next_a, /*hidden=*/true);  // a new shape (want_hidden): records, hidden rows downloaded
+    const hm::ReplayStats hid = rep.model->replay_stats();
+    decode(*pa, *ra, next_a, /*hidden=*/true);  // the same shape: replays, its hidden rows written again
+    EXPECT_EQ(rep.model->replay_stats().replayed, hid.replayed + 1) << "a second want_hidden decode step should replay";
     for (int i = 0; i < 6; ++i) decode(*pa, *ra, next_a);
     const hm::ReplayStats st = rep.model->replay_stats();
     EXPECT_EQ(st.recorded + st.replayed, decode_steps) << "every plain decode step goes through the kept recording";
-    EXPECT_GE(st.replayed, lone.replayed + 5) << "the steps after the alternation and the hidden step should replay";
+    EXPECT_GE(st.replayed, lone.replayed + 5) << "the steps after the alternation and the hidden steps should replay";
     EXPECT_EQ(plain.model->replay_stats().recorded + plain.model->replay_stats().replayed, 0u);
     EXPECT_TRUE(st.kept) << "the last decode step's recording must be kept";
     EXPECT_FALSE(plain.model->replay_stats().kept) << "replay_decode off keeps nothing";
@@ -530,6 +534,191 @@ TEST_F(VulkanSpec, ReplayedDecodeNeverRunsOnANewStateAtAnOldAddress) {
     EXPECT_EQ(got, want) << "the new state at the old address " << str(got) << " != plain " << str(want);
     EXPECT_TRUE(gdn->snapshot().data == ref->gdn.snapshot().data) << "GDN state of the new sequence";
     EXPECT_TRUE(dump_kv(kv) == dump_kv(ref->kv)) << "trunk KV rows of the new sequence";
+}
+
+// next.md step 4 slice 3d: with per-depth MTP drafting (the default, HALO_MTP_CHAIN off) every tick verifies through
+// forward() with R = k + 1 rows, k + 1 GDN rollback slots, the argmax of every row and the hidden rows the MTP
+// drafts from. replay_decode keeps that verify recording and replays it with the k + 1 token / position words and the
+// ring live word rewritten. Tick by tick the Speculator over the replaying model must emit the plain model's
+// tokens and drafts with the same measured StepCost, end with the same trunk KV, GDN state, carried hidden and MTP KV,
+// and most verify steps must replay (the sequence's 16-row blocks grow every few ticks, which re-records).
+TEST_F(VulkanSpec, ReplayedVerifyStepsAreBitwiseThePlainSpeculator) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    constexpr std::size_t n_tokens = 48;
+    for (const char* p : {"p0", "p1"}) {
+        for (const Flags& f : {k_host, k_variants[0]}) {
+            for (const std::size_t k : {std::size_t{1}, std::size_t{3}}) {
+                SCOPED_TRACE(std::string(p) + " " + f.name + " k=" + std::to_string(k));
+                auto sa = plain.spec(GateMode::Always, f.device_hidden, /*chain=*/false);
+                auto sb = rep.spec(GateMode::Always, f.device_hidden, /*chain=*/false);
+                auto qa = plain.seq();
+                auto qb = rep.seq();
+                struct Drop {  // the kept recording binds qb: drop it before qb goes, even on an early return
+                    const hm::Qwen35& m;
+                    ~Drop() { m.drop_replays(); }
+                } const drop{*rep.model};
+                const hm::ReplayStats before = rep.model->replay_stats();
+                const Toks pr = prompt(p);
+                StepRequest pre;
+                pre.prefill = pr;
+                pre.seq = qa.get();
+                Toks ta = step1(sa, pre).out.at(0).tokens;
+                pre.seq = qb.get();
+                const Toks tb = step1(sb, pre).out.at(0).tokens;
+                ASSERT_EQ(tb, ta) << "prefill token";
+                std::size_t ticks = 0;
+                while (ta.size() < n_tokens) {
+                    StepRequest r;
+                    r.token = ta.back();
+                    r.max_draft = k;
+                    r.max_emit = n_tokens - ta.size();
+                    r.seq = qa.get();
+                    const Tick a = step1(sa, r);
+                    r.seq = qb.get();
+                    const Tick b = step1(sb, r);
+                    SCOPED_TRACE("tick " + std::to_string(ticks) + " at length " + std::to_string(qa->length()));
+                    ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the plain speculator emitted no token";
+                    EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, replay_decode vs plain";
+                    ASSERT_EQ(b.out[0].tokens, a.out[0].tokens)
+                        << "emitted tokens, replay_decode " << str(b.out[0].tokens) << " vs plain " << str(a.out[0].tokens);
+                    const hm::StepCost& ca = sa.metrics().last_cost;
+                    const hm::StepCost& cb = sb.metrics().last_cost;
+                    EXPECT_EQ(cb.kv_bytes, ca.kv_bytes) << "tick StepCost::kv_bytes";
+                    EXPECT_EQ(cb.activation_bytes, ca.activation_bytes) << "tick StepCost::activation_bytes";
+                    EXPECT_EQ(cb.total(), ca.total()) << "tick StepCost::total()";
+                    ta.insert(ta.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+                    ++ticks;
+                }
+                const hm::ReplayStats st = rep.model->replay_stats();
+                const std::uint64_t rec = st.recorded - before.recorded, played = st.replayed - before.replayed;
+                EXPECT_EQ(rec + played, ticks) << "every tick's verify forward goes through the kept recording";
+                EXPECT_GE(played * 2, ticks) << "most verify steps should replay: " << played << " of " << ticks
+                                              << " (recorded " << rec << ")";
+                expect_same_state(sb, *qb, sa, *qa, "replayed verify vs plain");
+            }
+        }
+    }
+    EXPECT_EQ(plain.model->replay_stats().recorded + plain.model->replay_stats().replayed, 0u);
+}
+
+// next.md step 4 slice 3d at the forward level, where every row counts (the tiny model's MTP drafts are almost
+// always rejected, so the Speculator test above never reads rows 1..k): verify-shaped forwards (k + 1 linear rows,
+// Argmax of every row, hidden rows) through the replaying model, then the Speculator's commit (KV truncated to the
+// kept rows, GDN ring live moved by commit_rows_kept). Rows 1..k carry varying tokens, the kept count cycles, and
+// the shape changes now and then (R = 2 with and without rollback slots, R = 4 without them, no hidden rows), each of
+// which must re-record. Every row's argmax token and logit bits, the hidden rows and StepResult::cost must equal
+// the plain model's, the sequences must end with the same KV rows and GDN state, and the repeated shapes replay.
+TEST_F(VulkanSpec, ReplayedVerifyForwardsAreBitwiseThePlainForwardOnEveryRow) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    auto qp = plain.seq(), qr = rep.seq();
+    struct Drop {  // the kept recording binds qr: drop it before qr goes, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const auto vocab = static_cast<std::int32_t>(plain.model->n_vocab());
+    struct Shape {
+        std::size_t rows, slots;
+        bool hidden;
+    };
+    // Mostly R = 4 verify steps; the others are each a different kept shape.
+    const auto shape_of = [](std::size_t i) {
+        switch (i % 12) {
+            case 5: return Shape{2, 2, true};
+            case 6: return Shape{2, 0, true};
+            case 7: return Shape{4, 0, true};  // only the row count changes
+            case 9: return Shape{4, 4, false};
+            default: return Shape{4, 4, true};
+        }
+    };
+    const Toks pr = prompt("p0");
+    std::int32_t next = 0;
+    {
+        const std::array<std::size_t, 1> last{pr.size() - 1};
+        hm::SeqStep s;
+        s.tokens = pr;
+        s.logit_rows = last;
+        s.prefill = true;
+        hm::StepResult op, orr;
+        s.kv = &qp->kv;
+        s.gdn = &qp->gdn;
+        plain.model->forward(std::vector{s}, op);
+        s.kv = &qr->kv;
+        s.gdn = &qr->gdn;
+        rep.model->forward(std::vector{s}, orr);
+        next = op.seqs.at(0).argmax.at(0).index;
+        ASSERT_EQ(orr.seqs.at(0).argmax.at(0).index, next) << "prefill argmax";
+    }
+    const hm::ReplayStats before = rep.model->replay_stats();
+    constexpr std::size_t n_steps = 36;
+    for (std::size_t i = 0; i < n_steps; ++i) {
+        const Shape sh = shape_of(i);
+        SCOPED_TRACE("verify step " + std::to_string(i) + " (R " + std::to_string(sh.rows) + ", slots " +
+                     std::to_string(sh.slots) + (sh.hidden ? ", hidden" : "") + ") at length " + std::to_string(qp->length()));
+        Toks toks{next};
+        for (std::size_t j = 1; j < sh.rows; ++j) {
+            toks.push_back(static_cast<std::int32_t>((static_cast<std::size_t>(next) * 7 + j * 13 + i * 5) % static_cast<std::size_t>(vocab)));
+        }
+        std::vector<std::size_t> rows(sh.rows);
+        for (std::size_t j = 0; j < sh.rows; ++j) rows[j] = j;
+        hm::SeqStep s;
+        s.tokens = toks;
+        s.logit_rows = rows;
+        s.want_hidden = sh.hidden;
+        s.n_state_slots = sh.slots;
+        s.gdn_path = hm::GdnPath::Recurrent;
+        hm::StepResult op, orr;
+        s.kv = &qp->kv;
+        s.gdn = &qp->gdn;
+        plain.model->forward(std::vector{s}, op);
+        s.kv = &qr->kv;
+        s.gdn = &qr->gdn;
+        const std::uint64_t rec0 = rep.model->replay_stats().recorded;
+        rep.model->forward(std::vector{s}, orr);
+        if (i > 0) {
+            const Shape pv = shape_of(i - 1);
+            if (pv.rows != sh.rows || pv.slots != sh.slots || pv.hidden != sh.hidden) {
+                EXPECT_EQ(rep.model->replay_stats().recorded, rec0 + 1) << "a new shape must re-record, not replay";
+            }
+        }
+        ASSERT_EQ(orr.seqs.at(0).argmax.size(), op.seqs.at(0).argmax.size()) << "argmax rows";
+        for (std::size_t j = 0; j < sh.rows; ++j) {
+            const auto& a = op.seqs[0].argmax[j];
+            const auto& b = orr.seqs[0].argmax[j];
+            EXPECT_EQ(b.index, a.index) << "row " << j << " argmax token (fed " << toks[j] << ")";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                << "row " << j << " argmax logit bits, replay_decode " << b.value << " vs plain " << a.value;
+        }
+        EXPECT_EQ(orr.seqs[0].hidden.size(), op.seqs[0].hidden.size()) << "hidden rows";
+        EXPECT_TRUE(orr.seqs[0].hidden == op.seqs[0].hidden) << "the hidden rows differ from the plain model's";
+        EXPECT_EQ(orr.cost.kv_bytes, op.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+        EXPECT_EQ(orr.cost.activation_bytes, op.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+        EXPECT_EQ(orr.cost.total(), op.cost.total()) << "StepResult::cost.total()";
+        // The Speculator's commit: keep 1..R rows (cycling; every row without rollback slots), continue from the
+        // last kept row's argmax.
+        const std::size_t kept = sh.slots > 0 ? 1 + i % sh.rows : sh.rows;
+        for (SequenceState* q : {qp.get(), qr.get()}) {
+            q->kv.truncate(q->kv.length() - sh.rows + kept);
+            if (sh.slots > 0) q->gdn.commit_rows_kept(sh.rows, kept);
+        }
+        next = op.seqs[0].argmax[kept - 1].index;
+    }
+    const hm::ReplayStats st = rep.model->replay_stats();
+    const std::uint64_t rec = st.recorded - before.recorded, played = st.replayed - before.replayed;
+    EXPECT_EQ(rec + played, n_steps) << "every verify-shaped forward goes through the kept recording";
+    // Per 12 steps 6 change shape and the table grows every ~6 steps (16-row blocks): about a quarter replay.
+    EXPECT_GE(played, n_steps / 6) << "the repeated R = 4 shape should replay between changes; recorded " << rec;
+    EXPECT_EQ(qr->length(), qp->length());
+    EXPECT_EQ(qr->gdn.live(), qp->gdn.live()) << "GDN ring live slot";
+    EXPECT_TRUE(dump_kv(qr->kv) == dump_kv(qp->kv)) << "trunk KV rows differ from the plain model's";
+    EXPECT_TRUE(qr->gdn.snapshot().data == qp->gdn.snapshot().data) << "GDN recurrent/conv state differs";
 }
 
 // next.md step 6: each fused projection form (and all three) must give the same tokens, drafts and

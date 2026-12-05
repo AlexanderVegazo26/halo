@@ -468,14 +468,20 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
                    backend::to_string(kv_type));
         HALO_INFO("runtime", "KV cache stored as {} (opt-in)", backend::to_string(kv_type));
     }
-    if (replay_decode_ && max_draft_ > 0) {
-        // MTP decode ticks verify drafts (rollback slots), a shape the kept recording does not cover yet (next.md
-        // step 4 slice 3d): every forward pays for the replay forms and nothing replays.
-        HALO_WARN("runtime", "HALO_REPLAY_DECODE=1 replays plain decode steps only; with MTP drafting on (--mtp-draft {}) "
-                  "nothing replays yet: use --mtp-draft 0 to measure it",
-                  max_draft_);
+    if (replay_decode_ && tree_extra_ != 0) {
+        // Tree verify steps (tree attention, GDN leaf ring) have no replay form: every forward pays for the replay
+        // forms and no MTP tick replays.
+        HALO_WARN("runtime", "HALO_REPLAY_DECODE=1 does not replay tree verification (HALO_MTP_TREE=1): no MTP tick "
+                  "replays; unset HALO_MTP_TREE to measure it");
+    } else if (replay_decode_ && max_draft_ > 0) {
+        // Per-depth drafting (the default) verifies through forward(), whose greedy verify step (R = k + 1, rollback
+        // slots, Argmax rows) the kept recording covers (next.md step 4 slice 3d); the fused HALO_MTP_CHAIN tick and
+        // sampled requests (Full logits) don't.
+        HALO_INFO("runtime", "greedy MTP verify steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not "
+                  "with HALO_MTP_CHAIN=1 or temperature > 0 yet)");
     } else if (replay_decode_) {
-        HALO_INFO("runtime", "plain decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in)");
+        HALO_INFO("runtime", "greedy decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not with "
+                  "temperature > 0)");
     }
     pr.kv_dtype = kv_type == backend::KvType::F16 ? memory::DtypeSize::f16()
                   : kv_type == backend::KvType::Q8 ? memory::DtypeSize{"q8_kv", 32, 36}  // [fp32 scale | 32 x int8]

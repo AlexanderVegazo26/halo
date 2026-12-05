@@ -241,12 +241,14 @@ struct Qwen35Options {
     /// replay forms).
     bool replay_form = false;
     /// next.md step 4 slice 3b (opt-in: CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE; needs replay_form, Error(Api) at construction
-    /// otherwise): forward() keeps the recording of its last plain decode step (one sequence, one token, Argmax of
-    /// row 0, no hidden, no prefill, no tree, no layer capture, the recurrent GDN path with no rollback slots) with
-    /// every per-step buffer at a fixed address, and runs the next such step by rewriting its token, position and
-    /// ring live words in place (Backend::refresh_step_input) and replaying it (Stream::replay()) while the
-    /// sequence, its KV pool and its block table (same blocks storage, same length) are the recorded ones; any
-    /// other step re-records (CPU streams never replay, so there every step re-records). Results, state and
+    /// otherwise): forward() keeps the recording of its last decode step of one sequence (linear rows: a plain
+    /// decode step, R = 1, or an MTP verify step, R = k + 1 with its rollback slots (slice 3d); Argmax of every row
+    /// in order, hidden rows optional, no prefill, no tree, no layer capture, the recurrent GDN path) with every
+    /// per-step buffer at a fixed address, and runs the next step of the same shape (rows, rollback slots,
+    /// want_hidden) by rewriting its token, position and ring live words in place (Backend::refresh_step_input) and
+    /// replaying it (Stream::replay()) while the sequence, its KV pool and its block table (same blocks storage,
+    /// same length) are the recorded ones; any other step re-records (CPU streams never replay, so there every
+    /// step re-records). The fused draft + verify tick (mtp_draft_chain_verify) never replays yet. Results, state and
     /// StepResult::cost are bit for bit the plain forward's. The kept recording binds the sequence's KV pool and
     /// GDN slab; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a new state at a
     /// destroyed one's address re-records instead of replaying. drop_replays() frees the kept recording and its
@@ -256,8 +258,8 @@ struct Qwen35Options {
 
 /// Counters of Qwen35Options::replay_decode (Qwen35::replay_stats()).
 struct ReplayStats {
-    std::uint64_t recorded = 0;  ///< decode steps recorded into the kept stream (first use, shape change, CPU)
-    std::uint64_t replayed = 0;  ///< decode steps run by Stream::replay()
+    std::uint64_t recorded = 0;  ///< decode / verify steps recorded into the kept stream (first use, shape change, CPU)
+    std::uint64_t replayed = 0;  ///< decode / verify steps run by Stream::replay()
     bool kept = false;           ///< a decode recording is kept now (drop_replays() clears it)
 };
 

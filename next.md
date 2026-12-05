@@ -369,8 +369,30 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     false into EngineStats; dropping every recording instead of the retiring sequence's): the model test covers
     `kept` and the per-sequence drop (~/.cache/halo-loop/q65engine/mutants.py).
     tok/s not measured (default path unchanged).
-    **Next slice:** (3d) the same kept recording for the MTP verify shape (R = k + 1, rollback slots) and the drafting
-    chain, so the default MTP decode replays too.
+    **Done 2026-12-05, slice 3d-i, the MTP verify step replays (opt-in, per-depth drafting):** the kept recording
+    now covers every decode step of one sequence with linear rows: a plain decode step (R = 1) or the Speculator's
+    greedy verify (R = k + 1, k + 1 GDN rollback slots, the Argmax of every row in order), with or without its hidden
+    rows. A replay rewrites all R token / position words and the ring live word; the hidden rows download into a
+    fixed host buffer of the recording (`Step::hidden_rows`) and are copied out after every replay; the key adds the
+    row count, the rollback-slot count and want_hidden, so any other shape re-records; the cost swap uses R rows.
+    So with `HALO_REPLAY_DECODE=1` and MTP on (the default per-depth drafting, `HALO_MTP_CHAIN` off) every greedy
+    tick's verify forward replays between block-table growths and k changes; the engine's startup line says so (and
+    warns that tree verification, `HALO_MTP_TREE=1`, still replays nothing). Not replayed: the MTP draft forwards
+    (`mtp_forward`), the fused `HALO_MTP_CHAIN` tick, tree steps, sampled requests (Full logits).
+    `scripts/bench_decode.py --variants replay-mtp` (compare with the MTP baseline). Tests:
+    VulkanSpec.ReplayedVerifyForwardsAreBitwiseThePlainForwardOnEveryRow (36 verify-shaped forwards + the
+    Speculator's commit, kept rows cycling, R = 4 / 2 with and without rollback slots and hidden rows: every row's
+    argmax token and logit bits, hidden rows, cost, KV rows and GDN state = the plain model; every shape change
+    re-records), VulkanSpec.ReplayedVerifyStepsAreBitwiseThePlainSpeculator (the per-depth Speculator, host and
+    device hidden, k = 1 and 3, 48 tokens: tokens, drafts, per-tick StepCost, final state; every verify through
+    the kept recording, at least half replayed), and ReplayedDecodeStepsAreBitwiseThePlainForward now also replays
+    a want_hidden decode step. 13 hand mutants, 11 killed, 2 equivalent: the rollback-slot key (a recording with
+    more slots only writes non-live ring slots; kept as a guard) and the cost swap's row count (the KV delta
+    2 * 4 * (len - len_rec) * kv_dim does not depend on it) (~/.cache/halo-loop/q65verify/mutants.py).
+    tok/s not measured.
+    **Next slice:** (3d-ii) replay the MTP draft forwards too (`mtp_forward` per depth: R = 1 rows of the MTP block,
+    its own KV), or keep one recording per shape (decode R = 1 and verify R = k + 1 alternate when the gate turns
+    drafting off), then the fused `HALO_MTP_CHAIN` tick.
 
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
@@ -544,6 +566,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   the default path only pushes a few more words per dispatch.
   Slices 3b + 3c, decode-step replay (2026-12-05): `--variants plain,replay-decode` (`HALO_REPLAY_DECODE=1`, MTP off),
   `--repeat 3`: tok/s and host time per token (record vs replay) against `plain`.
+  Slice 3d-i, verify-step replay with MTP on (2026-12-05): `--variants replay-mtp` against the MTP baseline,
+  `--repeat 3` (only the verify forwards replay; the draft forwards still record).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their
