@@ -1893,3 +1893,311 @@ TEST(VulkanBackend, KvWriteReplayFormCoversTheQuantizedPools) {
         EXPECT_TRUE(got == want) << who << ": replay-form writes at words 5 then 11 must equal push writes at rows 5 then 11";
     }
 }
+
+// next.md step 4, slice 2 at the backend level: AttentionArgs::q_offset_word / replay_rows. The history
+// length lives in a step import, so a replayed recording attends however many rows the caller stored
+// there and refreshed since: each replay over a rewritten q and a refreshed length word gives out bit for
+// bit as push-constant attention at the same q_offset on the same backend (and close to the CPU backend),
+// and a replayed length past the replay range fails at that replay's wait() (the op's status word).
+TEST(VulkanBackend, AttentionReplayFormAttendsTheRefreshedLength) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    constexpr std::uint32_t T = 2, nh = 4, nkv = 2, hd = 64, bt = 4, layers = 2, layer = 1, blocks = 6, cap = 16;
+    constexpr std::uint32_t kvd = nkv * hd, n_table = 4;
+    const std::vector<std::uint32_t> table{4, 1, 5, 2};  // fragmented; rows 0..15
+    const std::size_t pool_floats = std::size_t{blocks} * layers * 2 * bt * kvd, out_floats = std::size_t{T} * nh * hd;
+    const std::vector<float> pool0 = randn(pool_floats, 170);
+    const auto args = [&](hb::TensorRef rq, hb::TensorRef rp, hb::TensorRef rt, hb::TensorRef out) {
+        hb::AttentionArgs at;
+        at.q = rq;
+        at.kv_pool = rp;
+        at.block_table = rt;
+        at.out = out;
+        at.n_pool_blocks = blocks;
+        at.n_layers = layers;
+        at.layer = layer;
+        at.block_tokens = bt;
+        at.n_block_table = n_table;
+        at.n_head = nh;
+        at.n_kv_head = nkv;
+        at.head_dim = hd;
+        at.n_tokens = T;
+        at.scale = 0.125f;
+        return at;
+    };
+    // Push-constant attention at q_offset over q = randn(seed), on either backend.
+    const auto push_ref = [&](hb::Backend& be, std::uint32_t q_offset, std::uint32_t seed) {
+        Dev c(be);
+        const hb::TensorRef out = c.zeros(out_floats * 4);
+        hb::AttentionArgs at = args(c.put(randn(out_floats, seed)), c.put(pool0), c.import_ro(std::as_bytes(std::span(table))), out);
+        at.q_offset = q_offset;
+        be.attention(*c.s, at);
+        return c.get<float>(out, out_floats);
+    };
+    const auto replay_args = [&](hb::TensorRef rq, hb::TensorRef rp, hb::TensorRef rt, hb::TensorRef out, hb::TensorRef w) {
+        hb::AttentionArgs at = args(rq, rp, rt, out);
+        at.q_offset_word = w;
+        at.replay_rows = cap;
+        return at;
+    };
+
+    // The CPU backend's replay form attends the word's length.
+    {
+        Dev c(*p.cpu);
+        const std::vector<std::int32_t> word{5};
+        const hb::TensorRef out = c.zeros(out_floats * 4);
+        p.cpu->attention(*c.s, replay_args(c.put(randn(out_floats, 171)), c.put(pool0), c.import_ro(std::as_bytes(std::span(table))),
+                                           out, c.import_step(std::as_bytes(std::span(word)))));
+        EXPECT_TRUE(bitwise(c.get<float>(out, out_floats), push_ref(*p.cpu, 5, 171), "CPU replay-form attention at length word 5"));
+    }
+
+    // Vulkan: one recording, replayed at refreshed length words over a rewritten q.
+    hb::Backend& be = *p.vk;
+    Dev d(be);
+    std::vector<std::int32_t> word{5};
+    // out filled in the setup recording: a fresh buffer's zero-fill inside the recording would make it non-replayable.
+    const hb::TensorRef rq = d.put(randn(out_floats, 171)), rp = d.put(pool0), out = d.put(std::vector<float>(out_floats, 0.0f));
+    const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+    const hb::TensorRef rw = d.import_step(std::as_bytes(std::span(word)));
+    d.sync();
+    std::vector<float> got(out_floats, -1.0f);
+    be.attention(*d.s, replay_args(rq, rp, rt, out, rw));
+    be.download(*d.s, out, std::as_writable_bytes(std::span(got)));
+    d.sync();
+    ASSERT_TRUE(bitwise(got, push_ref(be, 5, 171), "Vulkan replay-form attention recorded at length word 5"));
+    EXPECT_TRUE(close(got, push_ref(*p.cpu, 5, 171), k_wiring, "Vulkan replay-form attention at 5 vs CPU"));
+    ASSERT_TRUE(d.s->replayable()) << "attention + download over filled buffers, completed through wait()";
+    // Shorter, zero history, the range's end, across a block boundary.
+    for (const auto& [len, seed] : {std::pair<std::uint32_t, std::uint32_t>{0, 172}, {14, 173}, {9, 174}, {3, 175}}) {
+        {
+            Dev w(be);  // another stream: d's recording stays the last one
+            const std::vector<float> qn = randn(out_floats, seed);
+            be.upload(*w.s, rq, std::as_bytes(std::span(qn)));
+            w.sync();
+        }
+        word[0] = static_cast<std::int32_t>(len);
+        be.refresh_step_input(*rw.buffer);  // the kept recording reads the word on the device: not pinned
+        std::ranges::fill(got, -1.0f);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(bitwise(got, push_ref(be, len, seed),
+                            std::format("replay at refreshed length word {}: out must equal push-constant attention at "
+                                        "q_offset {}", len, len)));
+        EXPECT_TRUE(close(got, push_ref(*p.cpu, len, seed), k_wiring, std::format("replay at length {} vs CPU", len)));
+        EXPECT_TRUE(d.s->replayable()) << "a clean replay keeps the recording replayable (length " << len << ")";
+    }
+    word[0] = cap - T + 1;  // attends row 16, past the replay range
+    be.refresh_step_input(*rw.buffer);
+    std::ranges::fill(got, -1.0f);
+    d.s->replay();
+    expect_code([&] { d.s->wait(); }, halo::ErrorCode::Kernel,
+                "replay at a length word past the replay range: the ATTENTION status word must flag it");
+}
+
+// The replay form through the adapter for the fp16 and Q8 pools (their own attention shaders): one
+// recording replayed at a refreshed length word gives out bit for bit as push-constant attention at the
+// same q_offset on the same backend.
+TEST(VulkanBackend, AttentionReplayFormCoversTheQuantizedPools) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    constexpr std::uint32_t T = 2, nh = 4, nkv = 2, hd = 64, bt = 4, blocks = 4, cap = 16, n_table = 4;
+    constexpr std::uint32_t kvd = nkv * hd;
+    const std::vector<std::uint32_t> table{2, 0, 3, 1};
+    const std::size_t pool_bytes = std::size_t{blocks} * 2 * bt * kvd * 4;  // the fp32 size bounds fp16 / Q8
+    const std::size_t out_floats = std::size_t{T} * nh * hd;
+    const std::vector<float> kall = randn(std::size_t{cap} * kvd, 180), vall = randn(std::size_t{cap} * kvd, 181);
+    const std::vector<float> q1 = randn(out_floats, 182), q2 = randn(out_floats, 183);
+    for (const hb::KvType type : {hb::KvType::F16, hb::KvType::Q8}) {
+        const std::string who(hb::to_string(type));
+        // Fills all 16 rows of a fresh pool in this format (push-constant kv_write).
+        const auto filled_pool = [&](Dev& c, hb::TensorRef rt) {
+            const hb::TensorRef rp = c.zeros(pool_bytes);
+            hb::KvWriteArgs w{rp, rt, c.put(kall), c.put(vall), blocks, 1, 0, bt, kvd, n_table, 0, cap, {}, {}};
+            w.kv_type = type;
+            be->kv_write(*c.s, w);
+            return rp;
+        };
+        const auto args = [&](hb::TensorRef rq, hb::TensorRef rp, hb::TensorRef rt, hb::TensorRef out) {
+            hb::AttentionArgs at;
+            at.q = rq;
+            at.kv_pool = rp;
+            at.block_table = rt;
+            at.out = out;
+            at.n_pool_blocks = blocks;
+            at.block_tokens = bt;
+            at.n_block_table = n_table;
+            at.n_head = nh;
+            at.n_kv_head = nkv;
+            at.head_dim = hd;
+            at.n_tokens = T;
+            at.scale = 0.125f;
+            at.kv_type = type;
+            return at;
+        };
+        // Push-constant attention at q_offset 11 over q2.
+        std::vector<float> want;
+        {
+            Dev c(*be);
+            const hb::TensorRef rt = c.import_ro(std::as_bytes(std::span(table)));
+            const hb::TensorRef rp = filled_pool(c, rt), out = c.zeros(out_floats * 4);
+            hb::AttentionArgs at = args(c.put(q2), rp, rt, out);
+            at.q_offset = 11;
+            be->attention(*c.s, at);
+            want = c.get<float>(out, out_floats);
+        }
+        Dev d(*be);
+        std::vector<std::int32_t> word{5};
+        const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+        const hb::TensorRef rp = filled_pool(d, rt), rq = d.put(q1), out = d.put(std::vector<float>(out_floats, 0.0f));
+        const hb::TensorRef rw = d.import_step(std::as_bytes(std::span(word)));
+        d.sync();  // the setup recording: the fill and q upload run here
+        hb::AttentionArgs at = args(rq, rp, rt, out);
+        at.q_offset_word = rw;
+        at.replay_rows = cap;
+        std::vector<float> got(out_floats, -1.0f);
+        be->attention(*d.s, at);
+        be->download(*d.s, out, std::as_writable_bytes(std::span(got)));
+        d.sync();
+        ASSERT_TRUE(d.s->replayable()) << who;
+        {
+            Dev w(*be);
+            be->upload(*w.s, rq, std::as_bytes(std::span(q2)));
+            w.sync();
+        }
+        word[0] = 11;
+        be->refresh_step_input(*rw.buffer);
+        std::ranges::fill(got, -1.0f);
+        d.s->replay();
+        d.s->wait();
+        EXPECT_TRUE(bitwise(got, want, std::format("{}: replay at length word 11 must equal push-constant attention at "
+                                                   "q_offset 11", who)));
+    }
+}
+
+// The replay form's argument rules, alike on the CPU and Vulkan backends.
+TEST(VulkanBackend, AttentionReplayFormValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    Pair p = make_pair(ctx);
+    constexpr std::uint32_t T = 2, nh = 2, nkv = 1, hd = 64, bt = 4, blocks = 4, cap = 16, n_table = 4;
+    constexpr std::uint32_t kvd = nkv * hd;
+    const std::vector<std::uint32_t> table{3, 1, 0, 2};
+    const std::size_t out_floats = std::size_t{T} * nh * hd;
+    const std::vector<float> q = randn(out_floats, 190);
+    const std::vector<std::int32_t> parents{-1, 0};
+    for (hb::Backend* be : {p.cpu.get(), p.vk.get()}) {
+        const std::string who(hb::to_string(be->kind()));
+        Dev d(*be);
+        const hb::TensorRef rp = d.put(randn(std::size_t{blocks} * 2 * bt * kvd, 191)), rq = d.put(q);
+        const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table)));
+        const hb::TensorRef out = d.zeros(out_floats * 4), rpar = d.import_ro(std::as_bytes(std::span(parents)));
+        std::vector<std::int32_t> word{14};
+        const hb::TensorRef rw = d.import_step(std::as_bytes(std::span(word)));
+        d.sync();
+        const auto args = [&] {
+            hb::AttentionArgs at;
+            at.q = rq;
+            at.kv_pool = rp;
+            at.block_table = rt;
+            at.out = out;
+            at.n_pool_blocks = blocks;
+            at.block_tokens = bt;
+            at.n_block_table = n_table;
+            at.n_head = nh;
+            at.n_kv_head = nkv;
+            at.head_dim = hd;
+            at.n_tokens = T;
+            at.scale = 0.125f;
+            at.q_offset_word = rw;
+            at.replay_rows = cap;
+            return at;
+        };
+        be->attention(*d.s, args());  // length 14 + 2 tokens = the range's end: fine
+        EXPECT_NO_THROW(d.sync()) << who << ": length 14 + 2 tokens ends exactly at replay_rows";
+        {
+            // Only the attended rows' table entries must name pool blocks: a tail not reserved yet (a
+            // sentinel) is fine while the word stops before it.
+            const std::vector<std::uint32_t> tail{3, 1, 0xFFFFFFFFu, 0xFFFFFFFFu};
+            const std::vector<std::int32_t> w2{2};
+            hb::AttentionArgs a = args();
+            a.block_table = d.import_ro(std::as_bytes(std::span(tail)));
+            a.q_offset_word = d.import_ro(std::as_bytes(std::span(w2)));
+            be->attention(*d.s, a);
+            EXPECT_NO_THROW(d.sync()) << who << ": rows 0..3 sit in blocks 3, 1; the unreserved tail is never read";
+        }
+        const auto refused = [&](hb::AttentionArgs a, halo::ErrorCode code, const std::string& what) {
+            expect_code([&] { be->attention(*d.s, a); }, code, std::format("{}: {}", who, what));
+            d.s->abort();
+        };
+        hb::AttentionArgs a = args();
+        a.replay_rows = 0;
+        refused(a, halo::ErrorCode::Kernel, "q_offset_word without replay_rows");
+        a = args();
+        a.q_offset_word = {};
+        refused(a, halo::ErrorCode::Kernel, "replay_rows without q_offset_word");
+        a = args();
+        a.q_offset = 3;
+        refused(a, halo::ErrorCode::Kernel, "a push q_offset beside q_offset_word");
+        a = args();
+        a.replay_rows = cap + 1;
+        refused(a, halo::ErrorCode::Kernel, "replay_rows past the block table's 16 rows");
+        a = args();
+        a.tree_parent = rpar;
+        refused(a, halo::ErrorCode::Unsupported, "tree attention with q_offset_word");
+        for (const std::int32_t bad : {-1, 15, 1 << 30}) {
+            word[0] = bad;
+            be->refresh_step_input(*rw.buffer);
+            refused(args(), halo::ErrorCode::Kernel, std::format("length word {} outside [0, {} - {}]", bad, cap, T));
+        }
+        // The range is replay_rows, not the table: with replay_rows 12 under a 16-row table, length 11 (rows
+        // up to 13, all in the table) is still outside it, and so is -1 (which wraps to 1 row unchecked).
+        for (const std::int32_t bad : {11, -1}) {
+            word[0] = bad;
+            be->refresh_step_input(*rw.buffer);
+            a = args();
+            a.replay_rows = 12;
+            refused(a, halo::ErrorCode::Kernel, std::format("length word {} outside [0, 12 - {}] (table has 16 rows)", bad, T));
+        }
+    }
+    {
+        // The word must not overlap out: here it is out's first word (host-writable on the CPU backend; Vulkan
+        // refuses any word that isn't a read-only host import, see below).
+        Dev d(*p.cpu);
+        const hb::TensorRef rp = d.put(randn(std::size_t{blocks} * 2 * bt * kvd, 193)), rq = d.put(q);
+        const hb::TensorRef out = d.put(std::vector<float>(out_floats, 0.0f));  // word 0 = length 0
+        hb::AttentionArgs a;
+        a.q = rq;
+        a.kv_pool = rp;
+        a.block_table = d.import_ro(std::as_bytes(std::span(table)));
+        a.out = out;
+        a.n_pool_blocks = blocks;
+        a.block_tokens = bt;
+        a.n_block_table = n_table;
+        a.n_head = nh;
+        a.n_kv_head = nkv;
+        a.head_dim = hd;
+        a.n_tokens = T;
+        a.q_offset_word = hb::TensorRef{out.buffer, 0, 4, 0};
+        a.replay_rows = cap;
+        expect_code([&] { p.cpu->attention(*d.s, a); }, halo::ErrorCode::Kernel, "CPU: q_offset_word inside out");
+    }
+    // Vulkan checks the word on the host: a device-only word is refused.
+    Dev d(*p.vk);
+    const std::vector<std::int32_t> w{0};
+    const hb::TensorRef dev_word = d.put(w), rp = d.put(randn(std::size_t{blocks} * 2 * bt * kvd, 192)), rq = d.put(q);
+    const hb::TensorRef rt = d.import_ro(std::as_bytes(std::span(table))), out = d.zeros(out_floats * 4);
+    hb::AttentionArgs a;
+    a.q = rq;
+    a.kv_pool = rp;
+    a.block_table = rt;
+    a.out = out;
+    a.n_pool_blocks = blocks;
+    a.block_tokens = bt;
+    a.n_block_table = n_table;
+    a.n_head = nh;
+    a.n_kv_head = nkv;
+    a.head_dim = hd;
+    a.n_tokens = T;
+    a.q_offset_word = dev_word;
+    a.replay_rows = cap;
+    expect_code([&] { p.vk->attention(*d.s, a); }, halo::ErrorCode::Unsupported, "Vulkan: device-resident length word");
+}

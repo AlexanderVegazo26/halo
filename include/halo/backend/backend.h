@@ -434,6 +434,20 @@ struct KvWriteArgs {
 /// ATTENTION (cpu::attention_gqa) over the same pool image and block table. q: n_tokens
 /// rows of n_head heads, head h at element h * q_head_stride (0 = head_dim). Query t attends
 /// history rows 0 ..= q_offset + t. out: n_tokens rows of [n_head * head_dim], distinct.
+/// Replay form (next.md step 4): q_offset_word names one int32 word holding the history length,
+/// read when the op runs instead of `q_offset` (which must then be 0), so a replayed recording
+/// attends however many rows the caller stored there since (a step import rewritten with
+/// refresh_step_input). replay_rows (> 0, set together with q_offset_word) bounds it: the block
+/// table must cover replay_rows rows, and the word must hold a length in
+/// [0, replay_rows - n_tokens] (else Error(Kernel), checked on the host when the op is recorded:
+/// the CPU backend then attends that many history rows; Vulkan checks the word on the host when
+/// the op is recorded, so it must be a read-only host import, then reads it on the device when the
+/// op runs: a replay at a length past the range reads no key, leaves out unwritten and fails at
+/// that stream's wait() through the op's status word). The host check reads the caller's bytes:
+/// rewrite the word only together with refresh_step_input, or the device runs at the old length.
+/// Only the table entries of the rows attended must name pool blocks; the rest of the replay_rows
+/// rows need only exist in the table. The word must not overlap out. Not for tree attention
+/// (Error(Unsupported)). HIP: Error(Unsupported).
 struct AttentionArgs {
     TensorRef q{}, kv_pool{}, block_table{}, out{};
     std::uint32_t q_head_stride = 0;
@@ -450,6 +464,8 @@ struct AttentionArgs {
     /// (cpu::attention_gqa_tree). Empty (default) = the ordinary causal attention, unchanged.
     /// CPU and Vulkan backends with an fp32 KV pool only; others throw Error(Unsupported).
     TensorRef tree_parent{};
+    TensorRef q_offset_word{};      ///< replay form: one int32 history length (see above); empty = `q_offset`
+    std::uint32_t replay_rows = 0;  ///< replay form: rows the block table covers (> 0 with q_offset_word)
 };
 
 /// SWIGLU out = silu(a) * b; MUL_SIGMOID out = a * sigmoid(b); ADD out = a + b.

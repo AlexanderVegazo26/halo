@@ -631,13 +631,39 @@ public:
         const std::size_t qhs = a.q_head_stride == 0 ? hd : a.q_head_stride;
         HALO_CHECK(qhs >= hd, ErrorCode::Kernel, "ATTENTION: q_head_stride {} < head_dim {}", qhs, hd);
         const std::size_t q_cols = (a.n_head - 1) * qhs + hd;
-        const std::uint64_t rows = static_cast<std::uint64_t>(a.q_offset) + T;
+        // Replay form (AttentionArgs::q_offset_word): the length is the word's value now; the table covers replay_rows.
+        const bool replay = !a.q_offset_word.empty();
+        HALO_CHECK(replay == (a.replay_rows > 0), ErrorCode::Kernel,
+                   "ATTENTION: q_offset_word and replay_rows go together (q_offset_word {}, replay_rows {})",
+                   replay ? "set" : "empty", a.replay_rows);
+        std::size_t q_offset = a.q_offset;
+        Operand qw;
+        if (replay) {
+            HALO_CHECK(a.q_offset == 0, ErrorCode::Kernel,
+                       "ATTENTION: with q_offset_word the q_offset is read from it; q_offset must be 0, got {}", a.q_offset);
+            HALO_CHECK(a.tree_parent.empty(), ErrorCode::Unsupported,
+                       "ATTENTION: tree attention has no replay form (q_offset_word must be empty)");
+            qw = r.get(a.q_offset_word, 1, 4, 4, Access::Read, "q_offset_word");
+            std::int32_t s0 = 0;
+            std::memcpy(&s0, qw.base, 4);
+            HALO_CHECK(s0 >= 0 && std::uint64_t(s0) + T <= a.replay_rows, ErrorCode::Kernel,
+                       "ATTENTION: history length {} is outside [0, replay_rows {} - n_tokens {}]", s0, a.replay_rows, T);
+            q_offset = static_cast<std::size_t>(s0);
+            // The table must be as long as replay_rows rows; only the entries of the rows attended now must name
+            // pool blocks (the tail may be reserved later, before a replay reaches it).
+            check_nonzero(a.block_tokens, r.op(), "block_tokens");
+            const std::uint64_t replay_blocks = (std::uint64_t{a.replay_rows} + a.block_tokens - 1) / a.block_tokens;
+            HALO_CHECK(replay_blocks <= a.n_block_table, ErrorCode::Kernel, "ATTENTION: {} replay rows need {} blocks, table has {}",
+                       a.replay_rows, replay_blocks, a.n_block_table);
+        }
+        const std::uint64_t rows = static_cast<std::uint64_t>(q_offset) + T;
         const PoolView p = pool_view(r, a.kv_pool, a.block_table, a.n_pool_blocks, a.n_layers, a.layer, a.block_tokens,
                                      static_cast<std::uint32_t>(kvd), a.n_block_table, rows, Access::Read);
         const Operand q = r.f32(a.q, T, q_cols, Access::Read, "q");
         const Operand out = r.f32(a.out, T, static_cast<std::uint64_t>(a.n_head) * hd, Access::Write, "out");
         r.no_overlap(out, q);
         r.no_overlap(out, p.pool);
+        if (replay) r.no_overlap(out, qw);
         const std::size_t bt = a.block_tokens;
         const std::size_t nb = static_cast<std::size_t>((rows + bt - 1) / bt);
         std::vector<const float*> kt(nb), vt(nb);
@@ -654,14 +680,14 @@ public:
             const std::span<const std::int32_t> parents(reinterpret_cast<const std::int32_t*>(par.base), T);
             const cpu::PagedRows keys = cpu::PagedRows::paged(kt, bt, rows, kvd, kvd);
             const cpu::PagedRows vals = cpu::PagedRows::paged(vt, bt, rows, kvd, kvd);
-            cpu::attention_gqa_tree(cpu::AttentionDims{a.n_head, a.n_kv_head, hd}, crows(q, T, q_cols), keys, vals, a.q_offset,
+            cpu::attention_gqa_tree(cpu::AttentionDims{a.n_head, a.n_kv_head, hd}, crows(q, T, q_cols), keys, vals, q_offset,
                                     a.scale, parents, wrows(out, T, static_cast<std::size_t>(a.n_head) * hd), pool_);
             return;
         }
         if (qhs == hd) {
             const cpu::PagedRows keys = cpu::PagedRows::paged(kt, bt, rows, kvd, kvd);
             const cpu::PagedRows vals = cpu::PagedRows::paged(vt, bt, rows, kvd, kvd);
-            cpu::attention_gqa(cpu::AttentionDims{a.n_head, a.n_kv_head, hd}, crows(q, T, q_cols), keys, vals, a.q_offset, a.scale,
+            cpu::attention_gqa(cpu::AttentionDims{a.n_head, a.n_kv_head, hd}, crows(q, T, q_cols), keys, vals, q_offset, a.scale,
                                wrows(out, T, static_cast<std::size_t>(a.n_head) * hd), pool_);
             return;
         }
@@ -678,7 +704,7 @@ public:
             const cpu::PagedRows vals = cpu::PagedRows::paged(vh, bt, rows, hd, kvd);
             const cpu::ConstRows qh(q.f() + h * qhs, T, hd, q.fstride());
             const cpu::Rows oh(out.wf() + h * hd, T, hd, out.fstride());
-            cpu::attention_gqa(cpu::AttentionDims{1, 1, hd}, qh, keys, vals, a.q_offset, a.scale, oh, pool_);
+            cpu::attention_gqa(cpu::AttentionDims{1, 1, hd}, qh, keys, vals, q_offset, a.scale, oh, pool_);
         }
     }
 

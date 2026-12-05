@@ -476,6 +476,88 @@ TEST_F(CpuBackendTest, KvWriteAndAttentionOverThePoolImageEqualCpuOps) {
     EXPECT_TRUE(bitwise(o2, ref)) << "head-strided attention differs from dense";
 }
 
+// AttentionArgs::q_offset_word / replay_rows (next.md step 4): the CPU backend attends the word's length when
+// the op runs, bit for bit as the push-constant q_offset, and refuses the form's bad arguments. (The Vulkan
+// replays are pinned in test_vulkan_backend.cpp; this runs without a GPU.)
+TEST_F(CpuBackendTest, AttentionReplayFormAttendsTheWordsLengthAndValidates) {
+    const std::size_t nh = 4, nkv = 2, hd = 16, kvd = nkv * hd, bt = 4, L = 2, layer = 1, T = 5;
+    const std::uint32_t cap = 16;
+    PoolImage pool(L, bt, kvd, 6);
+    pool.data = rnd(pool.data.size(), 40);
+    std::vector<std::uint32_t> table{5, 2, 0, 3};  // 16 rows
+    auto q = rnd(T * nh * hd, 41);
+    std::vector<float> want(T * nh * hd), got(T * nh * hd);
+    std::vector<std::int32_t> word{6};
+    const TensorRef rw = imp(word);
+    AttentionArgs push{};
+    push.q = imp(q);
+    push.kv_pool = imp(pool.data);
+    push.block_table = imp(table);
+    push.out = imp(want);
+    push.n_pool_blocks = 6;
+    push.n_layers = L;
+    push.layer = layer;
+    push.block_tokens = bt;
+    push.n_block_table = 4;
+    push.n_head = nh;
+    push.n_kv_head = nkv;
+    push.head_dim = hd;
+    push.n_tokens = T;
+    push.scale = 0.25f;
+    AttentionArgs replay = push;
+    replay.out = imp(got);
+    replay.q_offset_word = rw;
+    replay.replay_rows = cap;
+    for (const std::int32_t len : {6, 0, 11, 3}) {  // 11 + 5 = 16: the range's end
+        word[0] = len;
+        push.q_offset = static_cast<std::uint32_t>(len);
+        std::ranges::fill(want, -1.0f);
+        std::ranges::fill(got, -2.0f);
+        be->attention(*st, push);
+        be->attention(*st, replay);
+        EXPECT_TRUE(bitwise(got, want)) << "replay form at length word " << len << " vs push q_offset " << len;
+    }
+    {
+        // Only the attended rows' table entries must name pool blocks: an unreserved tail is fine.
+        std::vector<std::uint32_t> tail{5, 2, 0xFFFFFFFFu, 0xFFFFFFFFu};
+        AttentionArgs a = replay;
+        a.block_table = imp(tail);
+        word[0] = 3;  // rows 0..7: blocks 5, 2
+        EXPECT_NO_THROW(be->attention(*st, a)) << "the unreserved tail is never read";
+    }
+    word[0] = 6;
+    AttentionArgs a = replay;
+    a.replay_rows = 0;
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "q_offset_word without replay_rows", "go together");
+    a = replay;
+    a.q_offset_word = {};
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "replay_rows without q_offset_word", "go together");
+    a = replay;
+    a.q_offset = 2;
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "a push q_offset beside the word", "must be 0");
+    a = replay;
+    a.replay_rows = cap + 1;
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "replay_rows past the table", "replay rows need");
+    std::vector<std::int32_t> parents{-1, 0, 1, 2, 3};
+    a = replay;
+    a.tree_parent = imp(parents);
+    expect_code(ErrorCode::Unsupported, [&] { be->attention(*st, a); }, "tree attention with the word", "no replay form");
+    for (const std::int32_t bad : {-1, 12, 1 << 30}) {
+        word[0] = bad;
+        expect_code(ErrorCode::Kernel, [&] { be->attention(*st, replay); }, "length word outside [0, 16 - 5]", "outside");
+    }
+    // The range is replay_rows, not the table: 8 + 5 = 13 rows fit the table but not replay_rows 12.
+    word[0] = 8;
+    a = replay;
+    a.replay_rows = 12;
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "length word 8 with replay_rows 12", "outside");
+    word[0] = 0;
+    a = replay;
+    a.q_offset_word = TensorRef{replay.out.buffer, 0, 4, 0};  // out's first word
+    std::ranges::fill(got, 0.0f);
+    expect_code(ErrorCode::Kernel, [&] { be->attention(*st, a); }, "q_offset_word inside out", "overlap");
+}
+
 TEST_F(CpuBackendTest, LmHeadAcrossSlabsEqualsMatmulArgmaxAndNaNPoisonsOnlyItsRow) {
     const std::size_t V = 8192 + 900, E = 16, n = 3;
     auto w = rnd(V * E, 28), x = rnd(n * E, 29);

@@ -249,8 +249,22 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     VkKv.AttentionDeviceLengthValidation; 22 hand mutants, 21 killed, the word-offset-0 one equivalent on RADV
     (alignment 4); ~/.cache/halo-loop/q65attn/mutants.py). Not yet exposed through `backend::AttentionArgs`; nothing
     passes it yet; tok/s not measured (default path unchanged).
-    **Next slices:** (2, rest) the attention length through `backend::AttentionArgs` (as the KV start went), and the
-    GDN/conv ring `live` index come from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
+    **Done 2026-12-05, the attention length through the backend:** `backend::AttentionArgs::q_offset_word` (one
+    int32 word, a step import the caller rewrites and refreshes with `refresh_step_input`) with `replay_rows` is the
+    replay form: `q_offset` must be 0, the block table must cover `replay_rows` rows, the word's value must lie in
+    [0, replay_rows - n_tokens] when the op is recorded, and the word must not overlap out (Error(Kernel) on both
+    backends); tree attention refuses it (Error(Unsupported)). The CPU backend attends the word's length; the Vulkan
+    adapter passes the word to `vulkan::AttentionArgs::q_offset_word` (rows_cap = replay_rows), so a replay attends
+    the refreshed length and a replayed length past the range fails at that replay's `wait()` through the op's status
+    word (Vulkan needs a read-only host import, Error(Unsupported) otherwise; HIP refuses the form). Only the attended
+    rows' table entries must name pool blocks. One recording replayed at four refreshed length words (zero, the
+    range's end, across blocks) over a rewritten q equals push-constant attention at the same q_offset bit for bit
+    (and the CPU backend within 1e-4), fp16 / Q8 pools too (VulkanBackend.AttentionReplayForm{AttendsTheRefreshedLength,
+    CoversTheQuantizedPools,Validation}; CpuBackendTest.AttentionReplayFormAttendsTheWordsLengthAndValidates runs
+    without a GPU). 19 hand mutants, 16 killed, 3 equivalent (Vulkan adapter checks the op level repeats:
+    q_offset == 0, tree, the table bound for replay_rows; ~/.cache/halo-loop/q65attnbe/mutants.py). Nothing passes it
+    yet; tok/s not measured (default path unchanged).
+    **Next slices:** (2, rest) the GDN/conv ring `live` index comes from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
 

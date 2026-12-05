@@ -958,6 +958,11 @@ public:
                    to_string(a.kv_type));
         HALO_CHECK(a.tree_parent.empty(), ErrorCode::Unsupported,
                    "ATTENTION: tree attention (HALO_MTP_TREE) is implemented only on the CPU and Vulkan backends");
+        HALO_CHECK(a.q_offset_word.empty() == (a.replay_rows == 0), ErrorCode::Kernel,
+                   "ATTENTION: q_offset_word and replay_rows go together (q_offset_word {}, replay_rows {})",
+                   a.q_offset_word.empty() ? "empty" : "set", a.replay_rows);
+        HALO_CHECK(a.q_offset_word.empty(), ErrorCode::Unsupported,
+                   "ATTENTION: the replay form (q_offset_word / replay_rows) is implemented only on the CPU and Vulkan backends");
         const Resolver r(this, "ATTENTION");
         check_nonzero(a.n_head, r.op(), "n_head");
         check_nonzero(a.n_kv_head, r.op(), "n_kv_head");

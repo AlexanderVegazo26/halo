@@ -1016,7 +1016,29 @@ public:
         const std::uint64_t qhs = a.q_head_stride == 0 ? hd : a.q_head_stride;
         HALO_CHECK(qhs >= hd, ErrorCode::Kernel, "ATTENTION: q_head_stride {} < head_dim {}", qhs, hd);
         const std::uint64_t q_cols = (std::uint64_t{a.n_head} - 1) * qhs + hd;
-        const std::uint64_t rows = std::uint64_t{a.q_offset} + T;
+        // Replay form (AttentionArgs::q_offset_word): the device reads the length word when the dispatch runs and
+        // the table is bound for replay_rows rows; the host checks the word's value at record time, and the op's
+        // status word (read at every wait(), replays included) flags a replayed length past it.
+        const bool replay = !a.q_offset_word.empty();
+        HALO_CHECK(replay == (a.replay_rows > 0), ErrorCode::Kernel,
+                   "ATTENTION: q_offset_word and replay_rows go together (q_offset_word {}, replay_rows {})",
+                   replay ? "set" : "empty", a.replay_rows);
+        Ref qw;
+        if (replay) {
+            HALO_CHECK(a.q_offset == 0, ErrorCode::Kernel,
+                       "ATTENTION: with q_offset_word the q_offset is read from it; q_offset must be 0, got {}", a.q_offset);
+            HALO_CHECK(a.tree_parent.empty(), ErrorCode::Unsupported,
+                       "ATTENTION: tree attention has no replay form (q_offset_word must be empty)");
+            qw = r.get(a.q_offset_word, 1, 4, 4, Access::Read, "q_offset_word");
+            HALO_CHECK(qw.buf->ro_host() != nullptr, ErrorCode::Unsupported,
+                       "ATTENTION: the vulkan backend checks the history length on the host; q_offset_word must be a "
+                       "read-only host import (import_host_readonly or import_step_readonly)");
+            std::int32_t s0 = 0;
+            std::memcpy(&s0, qw.buf->ro_host() + qw.begin, 4);
+            HALO_CHECK(s0 >= 0 && std::uint64_t(s0) + T <= a.replay_rows, ErrorCode::Kernel,
+                       "ATTENTION: history length {} is outside [0, replay_rows {} - n_tokens {}]", s0, a.replay_rows, T);
+        }
+        const std::uint64_t rows = replay ? std::uint64_t{a.replay_rows} : std::uint64_t{a.q_offset} + T;
         HALO_CHECK(kvd <= std::numeric_limits<std::uint32_t>::max(), ErrorCode::Kernel, "ATTENTION: kv_dim overflows");
         const PoolRefs p = pool_refs(r, a.kv_pool, a.block_table, a.n_pool_blocks, a.n_layers, a.layer, a.block_tokens,
                                      static_cast<std::uint32_t>(kvd), a.n_block_table, rows, Access::Read, a.kv_type);
@@ -1025,6 +1047,7 @@ public:
         r.no_overlap(out, q);
         r.no_overlap(out, p.pool);
         r.no_overlap(out, p.table);
+        // (The length word cannot overlap out here: it must be a read-only host import, and out is written.)
         Ref tree_parent;
         if (!a.tree_parent.empty()) {
             tree_parent = r.get(a.tree_parent, 1, mul_u64(T, 4, r.op(), "tree_parent"), 4, Access::Read, "tree_parent");
@@ -1050,6 +1073,11 @@ public:
         at.out = out.view;
         at.status = st.status_word("ATTENTION");
         at.kv_type = to_vk_kv_type(a.kv_type);
+        if (replay) {
+            at.q_offset_word = qw.view;
+            at.q_offset_word.bytes = 4;  // the device reads exactly the one word
+            at.rows_cap = a.replay_rows;
+        }
         ops_.attention(st.s(), at);
     }
 
