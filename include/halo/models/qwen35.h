@@ -239,8 +239,10 @@ struct Qwen35Options {
     /// attention whose table covers 2^32 rows or more. mtp_forward records the MTP block the same way (slice 3d-ii),
     /// except that each sequence's start row / history length comes from its own word holding its MTP KV length (an MTP
     /// row's position is not its KV row) and RoPE's range is the capacity + (position - length), so a replay under
-    /// the same table stays in range; a KV / attention table past 2^31 rows keeps the plain form; the draft chain
-    /// (mtp_draft_chain, the chain half of mtp_draft_chain_verify) keeps the plain forms. Results are bit for bit the
+    /// the same table stays in range; a KV / attention table past 2^31 rows keeps the plain form. The draft chain
+    /// (mtp_draft_chain, the chain half of mtp_draft_chain_verify) records the same forms (slice 3e): depth d of a
+    /// sequence reads its own word holding its MTP KV length at that depth (len0, then len0 + n + d - 2), and one RoPE
+    /// range (largest capacity + max(position - length, 0)) serves every depth. Results are bit for bit the
     /// plain form's; replay_decode replays the trunk's. CPU and Vulkan backends only (Error(Unsupported) at
     /// construction otherwise: HIP refuses the replay forms).
     bool replay_form = false;

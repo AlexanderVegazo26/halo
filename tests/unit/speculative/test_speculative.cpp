@@ -617,6 +617,49 @@ TEST_F(Spec, DraftChainVerifyInOneStreamEqualsChainThenForward) {
     }
 }
 
+// next.md step 4 slice 3e: under Qwen35Options::replay_form the fused tick records the chain half in the replay forms
+// too (each depth's MTP KV length in its own word, one RoPE range for every depth; the verify half already was). The
+// same three-sequence tick (k = 3, k = 1, and a k = 0 row that only joins the verify) must equal the plain model's fused
+// tick bit for bit: drafts, verify targets, hidden rows, costs, trunk KV, GDN state and MTP KV.
+TEST_F(Spec, ReplayFormDraftChainVerifyEqualsThePlainModel) {
+    halo::models::Qwen35Options opts;
+    opts.replay_form = true;
+    const halo::models::Qwen35 rf(*tiny_->nm, tiny_->pool.get(), opts);
+    ASSERT_TRUE(rf.replay_form()) << "Qwen35Options::replay_form = true was not applied";
+    halo::kv_cache::KvPool rkv(rf.kv_layout(), 1024), rmtp(rf.mtp_kv_layout(), 1024);
+    SpecConfig c;
+    c.max_draft = 3;
+    c.gate.mode = GateMode::Always;
+    Speculator sr(rf, c);
+    auto sp = spec(GateMode::Always);
+    const Toks p0 = prompt("p0"), p1 = prompt("p1");
+    struct Side {
+        std::vector<std::unique_ptr<SequenceState>> s;
+        std::vector<halo::test::ChainVerifySeq> in;
+    };
+    const auto make = [&](Speculator& spec_of, const halo::models::Qwen35& m, halo::kv_cache::KvPool& kv,
+                          halo::kv_cache::KvPool* mtp) {
+        Side side;
+        const std::array<std::pair<const Toks*, std::size_t>, 3> plan{{{&p0, 3}, {&p1, 1}, {&p0, 0}}};
+        for (const auto& [p, k] : plan) {
+            side.s.push_back(std::make_unique<SequenceState>(kv, mtp, m.gdn_shape(), 4));
+            const Toks first = prefill(spec_of, *side.s.back(), *p);
+            SequenceState* one[] = {side.s.back().get()};
+            spec_of.flush_mtp(one);
+            side.in.push_back({side.s.back().get(), first.at(0), k});
+        }
+        return side;
+    };
+    Side rep = make(sr, rf, rkv, &rmtp), pl = make(sp, model(), *tiny_->kv_pool, tiny_->mtp_pool.get());
+    const auto tf = halo::test::run_chain_verify_tick(rf, rep.in, /*fused=*/true);
+    const auto tp = halo::test::run_chain_verify_tick(model(), pl.in, /*fused=*/true);
+    halo::test::expect_same_tick(tf, tp, "replay form vs plain model");
+    for (std::size_t i = 0; i < rep.in.size(); ++i) {
+        halo::test::expect_same_seq_state(*rep.s[i], *pl.s[i], dump_kv,
+                                          "replay-form sequence " + std::to_string(i) + " k=" + std::to_string(rep.in[i].k));
+    }
+}
+
 // A rejected mtp_draft_chain_verify changes nothing: a linked verify step whose row count is not 1 + k is
 // Error(Api) before any MTP KV row, trunk KV row or GDN step is touched.
 TEST_F(Spec, DraftChainVerifyRejectsAMislinkedStepBeforeTouchingState) {

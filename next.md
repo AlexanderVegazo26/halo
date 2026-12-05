@@ -437,9 +437,24 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     and matches). A key change can record twice before replaying: the first re-record allocates the buffers whose
     size changed, and fresh buffers are zero-filled, so that recording is not replayable (the trunk's is the same).
     20 hand mutants, 19 killed, 1 equivalent guard (the recording's forms flag: replay_decode needs replay_form, and the RoPE table cap that would turn a form off is out of reach in the tests) (~/.cache/halo-loop/q65mtpreplay/mutants.py). tok/s not measured.
-    **Next slice:** (3e) the fused `HALO_MTP_CHAIN` tick (`mtp_draft_chain_verify`: one recording for draft chain +
-    verify; the chain's per-depth MTP lengths need words like slice 3d-ii-a's), then the `HALO_MTP_DEVICE_HIDDEN`
-    draft depths (a fixed device hidden buffer in and out of the kept one-row recording).
+    **Done 2026-12-05, slice 3e-i, the draft chain in the replay forms (opt-in):** under `Qwen35Options::replay_form`
+    `record_chain` (`mtp_draft_chain` and the chain half of `mtp_draft_chain_verify`) gives every depth's rows of a
+    sequence its own int32 word holding its MTP KV length at that depth (len0 at depth 1, len0 + n + d - 2 at depth
+    d >= 2), all known before recording and imported once for the whole chain (`ChainRec::lens`, depth-major; a step
+    import's bytes must not change while it lives, so they are not filled per depth); a recorded depth checks its word
+    against the MTP KV length (Error(Api) on a mismatch). The block table is imported once after reserving every
+    depth's rows and off = position - length is the same at every depth, so one RoPE range (`ChainRec::replay_positions`
+    = largest capacity + max(off, 0)) serves all depths. Same plain fallbacks as record_mtp (RoPE past
+    `Limits::max_rope_replay_table_bytes`, KV / attention past 2^31 rows). Bit for bit the plain model:
+    BackendLimits.ReplayFormDraftChainReadsPerDepthLengthWordsAndMatchesThePlainModel (a 2-sequence chain of depths
+    3 and 2 over one and two blocks, then a 1-row chain; drafts, logit bits, MTP KV lengths and pool; per-depth form
+    counts; RoPE range 33; a 17-row RoPE cap keeps only RoPE plain), red on the old code; on RADV
+    VulkanSpec.ReplayFormForwardsAreBitwiseThePlainForms's chain variant (fused draft + verify ticks) now drafts through
+    the replay-form chain. 5 hand mutants all killed (~/.cache/halo-loop/q65chainform/mutants.py). Nothing replays the
+    chain yet; tok/s not measured (default path unchanged).
+    **Next slice:** (3e-ii) the fused `HALO_MTP_CHAIN` tick kept and replayed (`mtp_draft_chain_verify`: one recording
+    for draft chain + verify, rewriting the chain's length / position / token / hidden words and the verify's), then the
+    `HALO_MTP_DEVICE_HIDDEN` draft depths (a fixed device hidden buffer in and out of the kept one-row recording).
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -615,6 +630,10 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   Slice 3d-i, verify-step replay with MTP on (2026-12-05), and slice 3d-ii-b, the per-depth draft steps replay too
   (2026-12-05): `--variants replay-mtp` against the MTP baseline, `--repeat 3` (verify and host-hidden draft
   forwards replay; `EngineStats::replay_mtp_replayed` / `replay_replayed` show how many).
+  Slice 3e-i, the draft chain in the replay forms (2026-12-05): with `HALO_REPLAY_DECODE=1` + `HALO_MTP_CHAIN=1`
+  every chain depth records replay-form RoPE / KV write / attention (status words and their barriers on RADV,
+  capacity-sized RoPE table) and nothing replays the chain until slice 3e-ii, so check `replay-mtp` + chain against
+  chain alone for a tok/s loss before 3e-ii lands.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

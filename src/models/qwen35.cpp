@@ -1730,6 +1730,12 @@ struct ChainRec {
     // its id's element in seq_ids. Imported once for the whole chain (slots_dev), each depth reads its run.
     std::vector<std::uint32_t> slots;
     TensorRef slots_dev{};
+    // Qwen35Options::replay_form: every depth's MTP KV length words, depth-major (depth d of sequence si at
+    // (d - 1) * n_seq + si), all filled and imported once before depth 1 is recorded (a step import's bytes must not
+    // change while it lives); the RoPE replay range record_chain chose for every depth (0 = plain RoPE).
+    std::vector<std::int32_t> lens;
+    TensorRef lens_dev{};
+    std::uint32_t replay_positions = 0;
 };
 
 /// Every check of a draft chain, before any state is touched.
@@ -1805,6 +1811,58 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
     for (SeqRows& s : seqs) I.import_kv(st, s);
     const TensorRef rids = st.import_ro(std::as_bytes(std::span(ids1)));
     const TensorRef rpos1 = st.import_ro(std::as_bytes(std::span(pos1)));
+    // Qwen35Options::replay_form (next.md step 4 slice 3e): the chain's MTP block in the replay forms, as record_mtp's.
+    // Each depth's rows of a sequence read their start row / history length from a word holding that sequence's MTP
+    // KV length at that depth: len0 at depth 1 (its n teacher-forced rows), len0 + n + d - 2 at depth d >= 2 (one row
+    // per deeper depth). All of them are known now and imported once for the whole chain (a step import's bytes must
+    // not change while it lives). The block table imported above covers every depth's rows (reserved up front) and every depth
+    // keeps off = position - length = pos0 - len0, so one RoPE range serves all depths: the largest cap + max(off, 0).
+    const std::size_t n_depths = std::max<std::size_t>(max_k, 1);
+    rc.lens.clear();
+    rc.lens_dev = {};
+    rc.replay_positions = 0;
+    // The word of sequence si at depth d (1-based), set to its current MTP KV length; empty = the plain form.
+    const auto len_word = [&](std::size_t si, std::size_t d) -> TensorRef {
+        if (rc.lens_dev.empty()) return {};
+        const std::uint64_t cap = std::uint64_t{steps[si].kv->blocks().size()} * steps[si].kv->pool().layout().block_tokens;
+        if (cap > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) return {};  // no int32 word
+        const std::size_t at = (d - 1) * n_seq + si;
+        HALO_CHECK(static_cast<std::size_t>(rc.lens[at]) == steps[si].kv->length(), ErrorCode::Api,
+                   "draft chain: sequence {} depth {}: length word {} but MTP KV length {}", si, d, rc.lens[at],
+                   steps[si].kv->length());
+        return TensorRef{rc.lens_dev.buffer, rc.lens_dev.offset + at * sizeof(std::int32_t), sizeof(std::int32_t), 0};
+    };
+    const auto cap_rows = [&](std::size_t si) {
+        return static_cast<std::uint32_t>(std::uint64_t{steps[si].kv->blocks().size()} * steps[si].kv->pool().layout().block_tokens);
+    };
+    if (I.replay_form) {
+        rc.lens.assign(n_depths * n_seq, 0);
+        for (std::size_t si = 0; si < n_seq; ++si) {
+            for (std::size_t d = 1; d <= n_depths; ++d) {
+                const std::size_t len = rc.len0[si] + (d == 1 ? 0 : seqs[si].n + d - 2);
+                // Past int32 no word is used (len_word: cap bounds every length); 0 keeps the import well-formed.
+                rc.lens[(d - 1) * n_seq + si] =
+                    len <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? static_cast<std::int32_t>(len) : 0;
+            }
+        }
+        rc.lens_dev = st.import_ro(std::as_bytes(std::span(rc.lens)));
+        std::uint64_t max_rp = 0;
+        for (std::size_t si = 0; si < n_seq; ++si) {
+            const std::uint64_t cap = std::uint64_t{steps[si].kv->blocks().size()} * steps[si].kv->pool().layout().block_tokens;
+            const std::uint64_t len = rc.len0[si];
+            const auto pos0 = static_cast<std::uint64_t>(seqs[si].pos0);
+            max_rp = std::max(max_rp, cap + (pos0 > len ? pos0 - len : 0));
+            seqs[si].row_word = len_word(si, 1);
+            seqs[si].replay_rows = seqs[si].row_word.empty() ? 0U : cap_rows(si);
+        }
+        // Plain RoPE past the backend's indexed-table cap (Limits::max_rope_replay_table_bytes), as in record_mtp.
+        const std::uint64_t table_cap = I.limits.max_rope_replay_table_bytes;
+        if (max_rp <= std::numeric_limits<std::uint32_t>::max() &&
+            (table_cap == 0 || max_rp * std::uint64_t{I.rot} * 4 <= table_cap)) {
+            rc.replay_positions = static_cast<std::uint32_t>(max_rp);
+        }
+    }
+    const std::uint32_t replay_positions = rc.replay_positions;
     const std::uint64_t emb_row_bytes = tensor::row_bytes(M.embedding.ref.type(), static_cast<std::int64_t>(E));
     const TensorRef emb_table = TensorRef::of(*M.embedding.buf);
 
@@ -1821,7 +1879,7 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
         I.rms_norm(st, hh, Rd, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
         I.gemv(st, cat, Rd, M.eh_proj, a.x);
         I.rms_norm(st, a.x, Rd, E, M.block.attn_norm, a.xn);
-        I.decoder_layer(st, a, M.block, Rd, [&] { I.attention(st, a, *M.block.attn, 0, Rd, sd, rpos, 0); }, M.head_norm, hbuf);
+        I.decoder_layer(st, a, M.block, Rd, [&] { I.attention(st, a, *M.block.attn, 0, Rd, sd, rpos, replay_positions); }, M.head_norm, hbuf);
         return hbuf;
     };
 
@@ -1965,6 +2023,8 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
             prev[i] = static_cast<std::size_t>(std::lower_bound(P.at.begin(), P.at.end(), si) - P.at.begin());
             const std::int32_t pos = seqs[si].pos0 + static_cast<std::int32_t>(seqs[si].n + d - 2);
             sd[i] = {i, 1, steps[si].kv, pos, seqs[si].table};
+            sd[i].row_word = len_word(si, d);  // its MTP KV length after depths 1..d-1 (empty: plain form)
+            sd[i].replay_rows = sd[i].row_word.empty() ? 0U : cap_rows(si);
             rc.pos_d[d][i] = pos;
             D.last_row.push_back(i);
         }

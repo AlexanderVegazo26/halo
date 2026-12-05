@@ -1003,6 +1003,104 @@ TEST_F(BackendLimits, ReplayFormMtpForwardReadsItsOwnLengthWordAndMatchesThePlai
     EXPECT_TRUE(halo::test::bitwise(pool_storage(cn), pool_storage(cp), "capped: MTP KV pool"));
 }
 
+// next.md step 4 slice 3e: the draft chain (mtp_draft_chain, the chain half of mtp_draft_chain_verify) under
+// replay_form reads each depth's start row / history length from a word holding the sequence's MTP KV length at that
+// depth (len0, then len0 + n + d - 2), and one RoPE range (largest capacity + max(position - length, 0)) serves every depth.
+// Drafts (index and logit bits), MTP KV lengths and pool rows stay bit for bit the plain model's: a 2-sequence chain
+// of different depths (15-row catch-up with k = 3 over two blocks, 5 rows with k = 2), then a 1-row chain of the
+// first; past the RoPE table cap only RoPE goes plain.
+TEST_F(BackendLimits, ReplayFormDraftChainReadsPerDepthLengthWordsAndMatchesThePlainModel) {
+    const std::size_t E = nm_->hparams().n_embd;
+    std::uint32_t h_seed = 7;
+    const auto hidden = [&](std::size_t rows) {
+        std::vector<float> h(rows * E);
+        for (float& v : h) {
+            h_seed = h_seed * 1664525U + 1013904223U;
+            v = static_cast<float>(h_seed >> 8) / static_cast<float>(1U << 24) - 0.5f;
+        }
+        return h;
+    };
+    for (const std::uint64_t cap_rows : {std::uint64_t{0}, std::uint64_t{17}}) {
+        SCOPED_TRACE(cap_rows == 0 ? "no RoPE table cap" : "RoPE table capped at 17 rows");
+        hb::Limits lim = full_;
+        lim.max_rope_replay_table_bytes = cap_rows * nm_->hparams().rope_dim * 4;
+        ReplaySpy spy(*cpu_);
+        LimitedBackend capped(spy, lim);
+        Qwen35Options opts;
+        opts.replay_form = true;
+        const Qwen35 nw(*nm_, capped, opts);
+        const Qwen35 pl(*nm_, *cpu_);
+        if (!nw.has_mtp()) GTEST_SKIP() << "the tiny model has no MTP block";
+        KvPool pn(nw.kv_layout(), 8), pp(pl.kv_layout(), 8), mn(nw.mtp_kv_layout(), 8), mp(pl.mtp_kv_layout(), 8);
+        ASSERT_EQ(mn.layout().block_tokens, 16u) << "the capacities below assume 16-row MTP blocks";
+        TestSeq an(pn, mn, nw.gdn_shape(), 1), ap(pp, mp, pl.gdn_shape(), 1);
+        TestSeq bn(pn, mn, nw.gdn_shape(), 1), bp(pp, mp, pl.gdn_shape(), 1);
+        Tokens gen(nw.n_vocab());
+        struct Row {
+            TestSeq* n;
+            TestSeq* p;
+            std::vector<std::int32_t> toks;
+            std::vector<float> h;
+            std::int32_t first_position;
+            std::size_t k;
+        };
+        std::size_t n_call = 0;
+        const auto chain = [&](const std::vector<Row>& rows) {
+            SCOPED_TRACE("chain " + std::to_string(n_call++));
+            std::vector<MtpStep> sn, sp;
+            std::vector<std::size_t> ks;
+            for (const Row& r : rows) {
+                for (const bool replay : {true, false}) {
+                    MtpStep m;
+                    m.tokens = r.toks;
+                    m.hidden = r.h;
+                    m.kv = replay ? &r.n->mtp_kv : &r.p->mtp_kv;
+                    m.first_position = r.first_position;
+                    (replay ? sn : sp).push_back(m);
+                }
+                ks.push_back(r.k);
+            }
+            StepResult rn, rp;
+            nw.mtp_draft_chain(sn, ks, rn);
+            pl.mtp_draft_chain(sp, ks, rp);
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                SCOPED_TRACE("sequence " + std::to_string(i) + ", k = " + std::to_string(rows[i].k));
+                ASSERT_EQ(rn.seqs[i].argmax.size(), rows[i].k) << "one draft per depth";
+                ASSERT_EQ(rp.seqs[i].argmax.size(), rows[i].k) << "one draft per depth (plain model)";
+                for (std::size_t d = 0; d < rows[i].k; ++d) {
+                    EXPECT_EQ(rn.seqs[i].argmax[d].index, rp.seqs[i].argmax[d].index) << "depth " << d + 1 << " draft token";
+                    EXPECT_TRUE(halo::test::bitwise(std::vector<float>{rn.seqs[i].argmax[d].value},
+                                                    std::vector<float>{rp.seqs[i].argmax[d].value},
+                                                    "depth " + std::to_string(d + 1) + " draft logit"));
+                }
+                EXPECT_EQ(rows[i].n->mtp_kv.length(), rows[i].p->mtp_kv.length()) << "MTP KV length";
+            }
+            EXPECT_TRUE(halo::test::bitwise(pool_storage(mn), pool_storage(mp), "MTP KV pool"));
+        };
+        // a: 15 rows + 2 deeper drafts = 17 rows (capacity 32, offset 1); b: 5 + 1 = 6 rows (capacity 16, offset 1).
+        // Depths: 1 (a, b), 2 (a, b), 3 (a): five KV writes / attention calls, two RoPE calls per depth.
+        chain({Row{&an, &ap, gen.next(15), hidden(15), 1, 3}, Row{&bn, &bp, gen.next(5), hidden(5), 1, 2}});
+        ASSERT_EQ(an.mtp_kv.length(), 17u) << "15 teacher-forced rows + depths 2 and 3";
+        ASSERT_EQ(bn.mtp_kv.length(), 6u) << "5 teacher-forced rows + depth 2";
+        EXPECT_EQ(spy.kv.replay, 5u) << "one replay-form KV write per participant per depth";
+        EXPECT_EQ(spy.att.replay, 5u) << "one replay-form attention per participant per depth";
+        if (cap_rows == 0) {
+            EXPECT_EQ(spy.rope.replay, 6u) << "two replay-form RoPE calls (q, k) per depth";
+            EXPECT_EQ(spy.rope_range, 33u) << "the batch's largest capacity 32 + (position 1 - length 0)";
+        } else {
+            EXPECT_EQ(spy.rope.plain, 6u) << "range 33 is past the 17-row cap: plain RoPE at every depth";
+        }
+        // a again, one row at the Speculator's position (MTP length 17 + 1), k = 2: 18 rows, capacity 32.
+        chain({Row{&an, &ap, gen.next(1), hidden(1), 18, 2}});
+        EXPECT_EQ(spy.kv.replay, 7u) << "two more replay-form KV writes (depths 1, 2)";
+        EXPECT_EQ(spy.att.replay, 7u) << "two more replay-form attention calls";
+        if (cap_rows == 0) EXPECT_EQ(spy.rope_range, 33u) << "capacity 32 + (position 18 - length 17)";
+        EXPECT_EQ(spy.kv.plain + spy.att.plain, 0u) << "plain KV writes " << spy.kv.plain << ", attention " << spy.att.plain;
+        EXPECT_EQ(cap_rows == 0 ? spy.rope.plain : spy.rope.replay, 0u)
+            << "RoPE forms: replay " << spy.rope.replay << ", plain " << spy.rope.plain;
+    }
+}
+
 // next.md step 4 slice 3b: a kept decode recording replays by rewriting the words the replay forms read, so
 // replay_decode without replay_form is refused when the model is built.
 TEST_F(BackendLimits, ReplayDecodeNeedsTheReplayForm) {
