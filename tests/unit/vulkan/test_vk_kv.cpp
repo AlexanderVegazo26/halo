@@ -1333,3 +1333,171 @@ TEST(VkKv, KvWriteDeviceStartRowValidation) {
     s.submit_and_wait();
     EXPECT_EQ(hv::read_status(st, 0), 0u) << "the accepted device-start kv_write (rows 0..1, cap 64) flagged its rows";
 }
+
+TEST(VkKv, AttentionReadsItsLengthOnTheDeviceAndReplaysAtNewLengths) {
+    for (const char* name : {"HALO_VK_OP_TIMINGS", "HALO_VK_SYNC_EVERY"}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            GTEST_SKIP() << name << " is set: no recording is replayable";
+    }
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    constexpr std::uint32_t n_head = 4, n_kv = 2, hd = 64, bt = 4, T = 2, wg = 32;
+    constexpr std::size_t kv_dim = std::size_t{n_kv} * hd, S = 48;
+    constexpr std::uint32_t cap = 45;  // below the table's 48 rows: the cap, not the table, decides
+    // A first length, shorter, zero, across tiles of 32 keys, exactly filling the cap, one row past
+    // it, a q_offset whose end wraps past 2^32, then a clean length again (status back to 0).
+    const std::uint32_t steps[] = {9, 3, 0, 37, cap - T, cap - T + 1, 0xFFFFFFFFu, 11};
+    for (const hv::KvType t : {hv::KvType::F32, hv::KvType::F16, hv::KvType::Q8}) {
+        SCOPED_TRACE(std::string("kv ") + kv_name(t));
+        std::mt19937 rng(static_cast<unsigned>(71 + static_cast<unsigned>(t)));
+        PoolFixture f(kv_dim, bt, S, S, rng);
+        const std::vector<std::uint32_t> image = encode_pool(t, f.pool_bytes(), kv_dim);
+        const std::vector<float> qv = uniform(rng, std::size_t{T} * n_head * hd, -1.0f, 1.0f);
+        const std::vector<std::uint32_t> table = f.table();
+        ASSERT_GE(table.size() * bt, std::size_t{cap});
+        hv::OpsOptions o;
+        o.attention_workgroup = wg;
+        hv::Ops ops(ctx, o);
+        const Placed bq = place(ctx, std::span<const float>(qv), 4);
+        const Placed bp = place(ctx, std::span<const std::uint32_t>(image), 12);
+        const Placed btab = place(ctx, std::span<const std::uint32_t>(table), 8);
+        const std::vector<float> init(std::size_t{T} * n_head * hd, 999.0f);
+        const Placed ref_o = place(ctx, std::span<const float>(init), 4), dev_o = place(ctx, std::span<const float>(init), 4);
+        const Placed ref_st = place_status(ctx), dev_st = place_status(ctx);
+        const std::vector<std::uint32_t> first{steps[0]};
+        Placed qw = place(ctx, std::span<const std::uint32_t>(first), 8);
+        ASSERT_TRUE(qw.buf.host_visible()) << "the test rewrites the q_offset word through a mapped buffer";
+        auto args = [&](const Placed& out, const Placed& st) {
+            hv::AttentionArgs a;
+            a.q = bq.view();
+            a.kv_pool = bp.view();
+            a.n_pool_blocks = static_cast<std::uint32_t>(f.pool->total_blocks());
+            a.n_layers = k_layers;
+            a.layer = k_layer;
+            a.block_tokens = bt;
+            a.block_table = btab.view();
+            a.n_head = n_head;
+            a.n_kv_head = n_kv;
+            a.head_dim = hd;
+            a.n_tokens = T;
+            a.scale = 0.125f;
+            a.out = out.view();
+            a.status = st.view();
+            a.kv_type = t;
+            return a;
+        };
+        hv::AttentionArgs d = args(dev_o, dev_st);
+        d.q_offset_word = qw.view();
+        d.rows_cap = cap;
+        hv::Stream ds(ctx);
+        std::vector<std::uint32_t> prev;  // out after the last valid step
+        for (std::size_t i = 0; i < std::size(steps); ++i) {
+            const std::uint32_t qo = steps[i];
+            SCOPED_TRACE("step " + std::to_string(i) + " q_offset " + std::to_string(qo));
+            if (i == 0) {
+                ops.attention(ds, d);
+                ds.submit_and_wait();
+                ASSERT_TRUE(ds.replayable()) << "a lone attention recording should be replayable";
+            } else {
+                qw.buf.upload(std::span<const std::uint32_t>(&qo, 1), qw.lead);
+                ds.replay();
+                ds.wait();
+            }
+            const bool valid = std::uint64_t{qo} + T <= cap;
+            const std::vector<std::uint32_t> got = dev_o.read<std::uint32_t>(init.size());
+            EXPECT_EQ(hv::read_status(dev_st.buf, dev_st.lead), valid ? 0u : hv::k_status_bad_index)
+                << "device-length attention status: q_offset " << qo << " + n_tokens " << T << " vs rows_cap " << cap
+                << " should " << (valid ? "leave it 0" : "set k_status_bad_index");
+            if (!valid) {  // a flagged call writes nothing: out keeps the previous step's result
+                EXPECT_EQ(got, prev) << "a q_offset past rows_cap must leave out untouched";
+                continue;
+            }
+            hv::AttentionArgs r = args(ref_o, ref_st);  // the reference: the push-constant length
+            r.q_offset = qo;
+            hv::Stream rs(ctx);
+            ops.attention(rs, r);
+            rs.submit_and_wait();
+            ASSERT_EQ(hv::read_status(ref_st.buf, ref_st.lead), 0u) << "reference attention status";
+            const std::vector<std::uint32_t> want = ref_o.read<std::uint32_t>(init.size());
+            prev = got;
+            std::size_t bad = 0, first_bad = 0;
+            for (std::size_t w = 0; w < want.size(); ++w)
+                if (got[w] != want[w] && bad++ == 0) first_bad = w;
+            EXPECT_EQ(bad, 0u) << bad << " output floats differ from a push-constant attention at q_offset " << qo
+                               << " (first: element " << first_bad << ", token " << first_bad / (n_head * hd)
+                               << ", head " << first_bad / hd % n_head << ")";
+        }
+    }
+}
+
+TEST(VkKv, AttentionDeviceLengthValidation) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops ops(ctx);
+    hv::Buffer pool = hv::Buffer::create(ctx, 1 << 16, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer tab = hv::Buffer::create(ctx, 64, hv::MemoryUsage::DeviceLocal);  // 16 entries = 64 rows at bt 4
+    hv::Buffer qo = hv::Buffer::create(ctx, 1 << 12, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer st = hv::Buffer::create(ctx, 16, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer qw = hv::Buffer::create(ctx, 16, hv::MemoryUsage::DeviceLocal);
+    hv::Buffer par = hv::Buffer::create(ctx, 16, hv::MemoryUsage::DeviceLocal);
+    // The accepted call really runs: q_offset 0, every table entry block 0 (a valid block).
+    tab.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(16, 0u)));
+    qw.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(4, 0u)));
+    pool.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(1 << 14, 0u)));
+    qo.upload(std::span<const std::uint32_t>(std::vector<std::uint32_t>(1 << 10, 0u)));
+    const std::vector<std::int32_t> parents{-1, 0};
+    par.upload(std::span<const std::int32_t>(parents));
+    hv::AttentionArgs w;
+    w.q = hv::BufferView(qo, 0, 2 * 2 * 32 * 4);
+    w.kv_pool = pool;
+    w.n_pool_blocks = 4;
+    w.n_layers = 1;
+    w.block_tokens = 4;
+    w.block_table = tab;
+    w.n_head = 2;
+    w.n_kv_head = 1;
+    w.head_dim = 32;
+    w.n_tokens = 2;
+    w.out = hv::BufferView(qo, 2048, 2 * 2 * 32 * 4);
+    w.status = hv::BufferView(st, 0, 4);
+    w.q_offset_word = hv::BufferView(qw, 0, 4);
+    w.rows_cap = 64;
+    hv::Stream s(ctx);
+    EXPECT_NO_THROW(ops.attention(s, w)) << "q_offset_word + rows_cap 64 over a 16-entry table";
+    auto rejects = [&](const char* what, const hv::AttentionArgs& a, halo::ErrorCode code = halo::ErrorCode::Kernel) {
+        try {
+            ops.attention(s, a);
+            ADD_FAILURE() << what << " accepted";
+        } catch (const halo::Error& e) {
+            EXPECT_EQ(e.code(), code) << what << ": " << e.what();
+        }
+    };
+    hv::AttentionArgs a = w;
+    a.rows_cap = 0;
+    rejects("q_offset_word without rows_cap", a);
+    a = w;
+    a.q_offset_word = {};
+    rejects("rows_cap without q_offset_word", a);
+    a = w;
+    a.q_offset = 1;
+    rejects("a push q_offset beside q_offset_word", a);
+    a = w;
+    a.rows_cap = 65;
+    rejects("rows_cap past the table's 64 rows", a);
+    a = w;
+    a.rows_cap = 1;
+    rejects("rows_cap below n_tokens 2", a);
+    a = w;
+    a.q_offset_word = hv::BufferView(qo, 2048, 4);
+    rejects("q_offset_word overlapping out", a);
+    a = w;
+    a.q_offset_word = hv::BufferView(st, 0, 4);
+    rejects("q_offset_word overlapping status", a);
+    a = w;
+    a.tree_parent = hv::BufferView(par, 0, 8);
+    a.q_offset_word = hv::BufferView(qo, 2048, 4);
+    rejects("q_offset_word with tree attention, before its view is checked", a, halo::ErrorCode::Unsupported);
+    a = w;
+    a.tree_parent = hv::BufferView(par, 0, 8);
+    rejects("q_offset_word with tree attention", a, halo::ErrorCode::Unsupported);
+    s.submit_and_wait();
+    EXPECT_EQ(hv::read_status(st, 0), 0u) << "the accepted device-length attention (q_offset 0, cap 64) flagged it";
+}

@@ -121,7 +121,7 @@ void check_status(std::uint32_t word, std::string_view op) {
     if (word == 0) return;
     std::string what;
     if ((word & k_status_bad_block) != 0) what += " bad-block (a block-table entry >= n_pool_blocks)";
-    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table, or a KV write row at or past rows_cap)";
+    if ((word & k_status_bad_index) != 0) what += " bad-index (a row id or rope position outside its table, a KV write row at or past rows_cap, or an attention length past rows_cap)";
     if ((word & ~(k_status_bad_block | k_status_bad_index)) != 0) what += " unknown bits";
     throw_error(ErrorCode::Kernel, "{}: device status 0x{:x}:{}", op, word, what);
 }
@@ -253,7 +253,20 @@ void Ops::attention(Stream& stream, const AttentionArgs& a) {
     const PoolGeometry g = pool_geometry(a.n_layers, a.layer, a.block_tokens, kv_dim, a.kv_type, op);
     const DeviceInfo& info = ctx_->info();
     const std::uint64_t align = info.min_storage_buffer_offset_alignment;
-    const std::uint64_t rows_end = checked_add(std::uint64_t{a.q_offset}, a.n_tokens, op);
+    // Replayable form: q_offset is read on the device and the table covers rows_cap rows; the
+    // shader flags (k_status_bad_index) a length past rows_cap instead of reading past it.
+    const bool device_qoff = !a.q_offset_word.empty();
+    HALO_CHECK(device_qoff == (a.rows_cap > 0), ErrorCode::Kernel,
+               "{}: q_offset_word and rows_cap go together (q_offset_word {}, rows_cap {})", op,
+               device_qoff ? "set" : "empty", a.rows_cap);
+    HALO_CHECK(!device_qoff || a.q_offset == 0, ErrorCode::Kernel,
+               "{}: with q_offset_word the q_offset is read on the device; q_offset must be 0, got {}", op, a.q_offset);
+    HALO_CHECK(!device_qoff || a.rows_cap >= a.n_tokens, ErrorCode::Kernel,
+               "{}: rows_cap {} is below n_tokens {}", op, a.rows_cap, a.n_tokens);
+    HALO_CHECK(!device_qoff || a.tree_parent.empty(), ErrorCode::Unsupported,
+               "{}: tree attention has no replayable form (q_offset_word must be empty)", op);
+    const std::uint64_t rows_end =
+        device_qoff ? std::uint64_t{a.rows_cap} : checked_add(std::uint64_t{a.q_offset}, a.n_tokens, op);
     (void)to_u32(rows_end, "attention history rows");
     const std::uint32_t items = to_u32(checked_mul(std::uint64_t{a.n_tokens}, a.n_head, op), "attention items");
     const std::uint64_t q_row = checked_add(checked_mul(std::uint64_t{a.n_head} - 1, qhs, op), a.head_dim, op) * k_f32;
@@ -265,6 +278,11 @@ void Ops::attention(Stream& stream, const AttentionArgs& a) {
     const Operand os = status_operand(a.status, align, op);
     require_disjoint(oo, "out", {{&oq, "q"}, {&op_pool, "kv_pool"}, {&ot, "block_table"}, {&os, "status"}}, op);
     require_disjoint(os, "status", {{&oq, "q"}, {&op_pool, "kv_pool"}, {&ot, "block_table"}}, op);
+    // Without q_offset_word the table is bound again in the (unread) q_offset slot.
+    const Operand oqw = device_qoff ? operand(a.q_offset_word, 1, 4, Access::Floats, align, op, "q_offset_word") : ot;
+    // The status word is zeroed and atomically written in the same dispatch that reads the length.
+    if (device_qoff) require_disjoint(oqw, "q_offset_word", {{&oo, "out"}, {&os, "status"}}, op);
+    const std::uint32_t qoff_off = device_qoff ? oqw.off : 0u;
     if (!a.tree_parent.empty()) {
         // Tree attention (opt-in HALO_MTP_TREE): its own shader, fp32 pool only.
         HALO_CHECK(a.kv_type == KvType::F32, ErrorCode::Unsupported,
@@ -295,13 +313,13 @@ void Ops::attention(Stream& stream, const AttentionArgs& a) {
             std::uint32_t n_head, n_kv_head, head_dim, n_tokens, q_offset;
             float scale;
             std::uint32_t n_pool_blocks, block_words, layer_off, bt, row_words, q_off, q_stride, q_head_stride, pool_off,
-                tab_off, o_off, o_stride, st_off;
+                tab_off, o_off, o_stride, st_off, qoff_off, rows_cap;
         } qpush{a.n_head,        a.n_kv_head,     a.head_dim,   a.n_tokens,   a.q_offset,  a.scale,
                 a.n_pool_blocks, g.block_floats,  g.layer_off,  a.block_tokens, g.row_words, oq.off,
                 oq.stride,       qhs,             op_pool.off,  ot.off,       oo.off,      oo.stride,
-                os.off};
-        const Kernel& qk = kernel(kv_shader("attention", a.kv_type), 5, sizeof(QPush), {{0, wg}}, {wg, 1, 1});
-        const std::array qbindings{oq.binding, op_pool.binding, ot.binding, oo.binding, os.binding};
+                os.off,          qoff_off,        a.rows_cap};
+        const Kernel& qk = kernel(kv_shader("attention", a.kv_type), 6, sizeof(QPush), {{0, wg}}, {wg, 1, 1});
+        const std::array qbindings{oq.binding, op_pool.binding, ot.binding, oo.binding, os.binding, oqw.binding};
         const GroupCount qgroups = grid_1d(items, info.max_workgroup_count[0], info.max_workgroup_count[1]);
         zero_status(stream, a.status);
         stream.dispatch(qk, qbindings, qpush, qgroups, 0b11000);  // out + status written
@@ -311,13 +329,13 @@ void Ops::attention(Stream& stream, const AttentionArgs& a) {
         std::uint32_t n_head, n_kv_head, head_dim, n_tokens, q_offset;
         float scale;
         std::uint32_t n_pool_blocks, block_floats, layer_off, bt, kv_dim, q_off, q_stride, q_head_stride, pool_off,
-            tab_off, o_off, o_stride, st_off;
+            tab_off, o_off, o_stride, st_off, qoff_off, rows_cap;
     } push{a.n_head,       a.n_kv_head,     a.head_dim,  a.n_tokens,      a.q_offset,
            a.scale,        a.n_pool_blocks, g.block_floats, g.layer_off,  a.block_tokens,
            static_cast<std::uint32_t>(kv_dim), oq.off,  oq.stride,       qhs,          op_pool.off,
-           ot.off,         oo.off,          oo.stride,   os.off};
-    const Kernel& k = kernel("attention", 5, sizeof(Push), {{0, wg}}, {wg, 1, 1});
-    const std::array bindings{oq.binding, op_pool.binding, ot.binding, oo.binding, os.binding};
+           ot.off,         oo.off,          oo.stride,   os.off,          qoff_off,     a.rows_cap};
+    const Kernel& k = kernel("attention", 6, sizeof(Push), {{0, wg}}, {wg, 1, 1});
+    const std::array bindings{oq.binding, op_pool.binding, ot.binding, oo.binding, os.binding, oqw.binding};
     const GroupCount groups = grid_1d(items, info.max_workgroup_count[0], info.max_workgroup_count[1]);
     zero_status(stream, a.status);
     stream.dispatch(k, bindings, push, groups, 0b11000);  // out + status written

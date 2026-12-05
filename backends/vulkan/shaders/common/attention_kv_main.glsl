@@ -22,6 +22,7 @@ layout(local_size_x_id = 0) in;
 const uint MAX_HD = 256u;
 const uint DIMS = 4u;
 const uint STATUS_BAD_BLOCK = 4u;
+const uint STATUS_BAD_INDEX = 8u;
 const uint NO_ROW = 0xFFFFFFFFu;
 
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
@@ -29,6 +30,7 @@ layout(std430, binding = 1) readonly buffer Pool { uint pool[]; };
 layout(std430, binding = 2) readonly buffer Tab { uint tab[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(std430, binding = 4) buffer St { uint st[]; };
+layout(std430, binding = 5) readonly buffer QOffW { uint qoff_w[]; };  // replayable form only
 
 layout(push_constant) uniform Push {
     uint n_head;
@@ -43,6 +45,8 @@ layout(push_constant) uniform Push {
     uint bt;
     uint row_words;    // words of one K (or V) row in this format
     uint q_off, q_stride, q_head_stride, pool_off, tab_off, o_off, o_stride, st_off;
+    uint qoff_off;  // replayable form: q_offset = qoff_w[qoff_off]
+    uint rows_cap;  // 0 = push-constant q_offset; else rows the table covers
 } pc;
 
 shared float qs[MAX_HD];
@@ -85,6 +89,13 @@ float dot8(uint kb, uint n) {
 void main() {
     const uint item = halo_group_id();
     if (item >= pc.n_tokens * pc.n_head) return;
+    // Replayable form: the history length is read on the device (uniform per workgroup), and a
+    // length the table doesn't cover (or one that wraps past 2^32) is flagged; no key is read and out is not written.
+    const uint q_offset = pc.rows_cap == 0u ? pc.q_offset : qoff_w[pc.qoff_off];
+    if (pc.rows_cap != 0u && (q_offset + pc.n_tokens < q_offset || q_offset + pc.n_tokens > pc.rows_cap)) {
+        if (gl_LocalInvocationID.x == 0u) atomicOr(st[pc.st_off], STATUS_BAD_INDEX);
+        return;
+    }
     const uint tid = gl_LocalInvocationID.x;
     const uint t = item / pc.n_head;
     const uint h = item % pc.n_head;
@@ -99,7 +110,7 @@ void main() {
     for (uint d = tid; d < hd; d += WG) qs[d] = q[qb + d];
     barrier();
 
-    const uint n_keys = pc.q_offset + t + 1u;
+    const uint n_keys = q_offset + t + 1u;
     const uint v_delta = pc.bt * pc.row_words;
     const float NEG_INF = uintBitsToFloat(0xFF800000u);
     float m = NEG_INF;

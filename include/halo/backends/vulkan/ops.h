@@ -406,6 +406,13 @@ struct KvWriteArgs {
 /// result differs from the CPU's exact three-pass order within the bound in test_vk_kv.cpp.
 /// Limits: head_dim <= 256 and head_dim <= 4 * attention_workgroup (Error(Unsupported)).
 /// Unlike hip::AttentionArgs there is no workspace (the online form needs none).
+///  - q_offset_word (optional, replayable form; next.md step 4): one uint32 word holding
+///    `q_offset`, read on the device when the dispatch runs, so a replayed recording attends
+///    the history length the caller stored there since. Needs rows_cap > 0 and q_offset == 0;
+///    block_table must then cover rows_cap rows. If q_offset_word + n_tokens exceeds rows_cap
+///    (or wraps past 2^32) the op sets k_status_bad_index, reads no key and leaves out
+///    untouched. Must not overlap out or status. Not for tree attention (Error(Unsupported)). Empty
+///    (default) = the push-constant q_offset.
 struct AttentionArgs {
     BufferView q{};
     std::uint32_t q_head_stride = 0;
@@ -430,6 +437,8 @@ struct AttentionArgs {
     /// Runs the separate `attention_tree` shader (fp32 pool only; Error(Unsupported) otherwise).
     /// Empty (default) = the ordinary attention, unchanged.
     BufferView tree_parent{};
+    BufferView q_offset_word{};  ///< replayable form: q_offset on the device (see above)
+    std::uint32_t rows_cap = 0;  ///< replayable form: history rows block_table covers (> 0)
 };
 
 // ---------------------------------------------------------------- chunked GATED_DELTANET (WS-F2 V4)

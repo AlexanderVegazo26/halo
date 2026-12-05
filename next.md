@@ -235,7 +235,21 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     form, only the written rows' table entries must name pool blocks (an unreserved tail is fine on both backends).
     15 hand mutants, all killed except the Vulkan adapter's start == 0 check, which the op level repeats
     (~/.cache/halo-loop/q65kvbe/mutants.py). Nothing passes it yet; tok/s not measured (default path unchanged).
-    **Next slices:** (2, rest) the attention length and the
+    **Done 2026-12-05, slice 2's attention length (Vulkan op level):** `vulkan::AttentionArgs::q_offset_word` (one
+    uint32 word) with `rows_cap` makes `attention` (fp32, fp16 and Q8 pools) read its `q_offset` on the device when
+    the dispatch runs, so a replayed recording attends however many history rows the caller stored there since; the
+    block table is bound for `rows_cap` rows, and a q_offset + n_tokens past `rows_cap` (or one that wraps past 2^32)
+    sets `k_status_bad_index`, reads no key and leaves out untouched (the check is uniform per workgroup, so the early
+    return never splits a barrier). Host checks: the pair goes together, `q_offset` must be 0 then, `rows_cap` >=
+    n_tokens, the table must cover `rows_cap` rows, the word must not overlap out or status (Error(Kernel)); tree
+    attention refuses the form (Error(Unsupported)). Without the word nothing changes (the table is bound again in
+    the unread slot; two more push words). One recording replayed over eight rewritten words (shorter, zero, across
+    key tiles, exactly at the cap, one past it, wrapping, then clean again) equals push-constant attention at the same
+    q_offset bit for bit in all three formats (VkKv.AttentionReadsItsLengthOnTheDeviceAndReplaysAtNewLengths,
+    VkKv.AttentionDeviceLengthValidation; 22 hand mutants, 21 killed, the word-offset-0 one equivalent on RADV
+    (alignment 4); ~/.cache/halo-loop/q65attn/mutants.py). Not yet exposed through `backend::AttentionArgs`; nothing
+    passes it yet; tok/s not measured (default path unchanged).
+    **Next slices:** (2, rest) the attention length through `backend::AttentionArgs` (as the KV start went), and the
     GDN/conv ring `live` index come from a device buffer instead of push constants; (3) `Qwen35` keeps one stream per fixed decode shape (R = 1, then the MTP verify R = k + 1)
     with every per-step buffer at a fixed address, records it once and replays it while the shape and the block table's
     capacity hold, re-recording otherwise; bitwise equal to the recorded path on RADV.
