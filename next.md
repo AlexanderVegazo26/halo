@@ -477,8 +477,28 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     the verify key already changes with it) and the MTP block count (same storage with fewer blocks only follows a
     rollback, and the chain reserves its rows before the key check) (~/.cache/halo-loop/q65chainreplay/mutants.py). tok/s not measured
     (`--variants mtp-chain,replay-mtp-chain`, To measure).
-    **Next slice:** (3f) the `HALO_MTP_DEVICE_HIDDEN` draft depths (a fixed device hidden buffer in and out of the
-    kept one-row MTP recording), then chained ticks of several sequences.
+    **Done 2026-12-06, slice 3f, the `HALO_MTP_DEVICE_HIDDEN` draft depths replay (opt-in, `HALO_REPLAY_DECODE=1`):**
+    every kept MTP recording now copies its last hidden row into one fixed device buffer of the model
+    (`Impl::mtp_dev_hidden`, n_embd floats, under `mtp_replay_mu`; `MtpRec::hidden_out`) and hands that buffer out as
+    `SeqOutput::hidden_device` when the step sets `want_hidden_device` (the copy costs nothing in `StepCost`, so
+    `want_hidden_device` is not in the key, like `want_hidden`), and a third slot keeps the one-row steps whose
+    `MtpStep::hidden_device` is that buffer: the recording reads it and writes the next depth's hidden into it in place
+    (the stream's hazard tracking puts a barrier between the read and the write). So the depth-1 catch-up + draft
+    (host hidden in, device hidden out) replays in slot 0 / 1 and depths 2..k in slot 2, with no fresh buffer per
+    depth. A device hidden that is not the model's current buffer (a plain step's fresh one, the caller's own) takes
+    the plain path. When a host-hidden kept step would overwrite the buffer while a caller still holds it (more owners
+    than the Impl and the recordings that baked it), the model takes a fresh buffer and leaves the old one to its
+    holder; every recording holds the buffer it baked (`MtpReplay::dev`, in the key), so those re-record and an old
+    buffer never dangles or reappears at a reused address. Contract change under `replay_decode` only: a kept step's
+    handed-out device hidden is valid until the next kept MTP step (the per-depth Speculator drops it after the draft
+    phase). Bit for bit the plain model: VulkanSpec.ReplayedDeviceHiddenMtpDraftsAreBitwiseThePlainMtpForward (24
+    forward-level ticks of k = 3 / 2 device-hidden depths, 1- and 2-row catch-ups, MTP KV rollbacks and table growth:
+    every draft token and logit bits, host hidden rows, every handed-out device hidden downloaded, cost, MTP KV; every
+    step through a kept recording, most device depths replay and get back the buffer they passed; a held buffer is
+    never overwritten; a foreign device hidden takes the plain path) and VulkanSpec.ReplayedVerifyStepsAreBitwiseThePlainSpeculator
+    (its device_hidden k = 3 runs now draft every depth through the kept recordings), red on the old code. Hand
+    mutants: ~/.cache/halo-loop/q65devhidden/mutants.py. tok/s not measured (`--variants mtp-device-hidden,replay-mtp-device-hidden`, To measure).
+    **Next slice:** (3g) chained ticks of several sequences (a batch of one-row draft depths / fused ticks).
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -660,6 +680,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   chain alone for a tok/s loss before 3e-ii lands.
   Slice 3e-ii, the fused chain + verify tick replays (2026-12-05): `--variants mtp-chain,replay-mtp-chain`, `--repeat 3`
   (`EngineStats::replay_chain_replayed` shows how many fused ticks replayed; host time per tick, record vs replay).
+  Slice 3f, the device-hidden draft depths replay (2026-12-06): `--variants mtp-device-hidden,replay-mtp-device-hidden`,
+  `--repeat 3` (`EngineStats::replay_mtp_replayed` now counts depths 2..k too; host time per tick, record vs replay).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their
