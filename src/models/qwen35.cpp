@@ -522,6 +522,11 @@ bool fuse_norm = false;
         /// replay writes again; batch row r at r * E) instead of into the call's SeqOutput::hidden; mtp_forward
         /// (one-sequence steps only) its hidden rows.
         std::vector<float>* hidden_rows = nullptr;
+        /// Qwen35Options::replay_decode kept trunk recording: record_forward copies a want_hidden_device step's rows
+        /// into entry si (a fixed device buffer a replay writes again), reusing it when its size fits and nobody but
+        /// this vector holds it, else putting a fresh one there, instead of a fresh buffer per call. Sized to the
+        /// steps by the caller; null: a fresh buffer per want_hidden_device step (the plain path).
+        std::vector<std::shared_ptr<Buffer>>* hidden_devs = nullptr;
         StepCost& cost;
         /// The last sync() completed (fence waited without throwing). Only then may the stream be
         /// pooled: after a failed submit/wait (e.g. device lost) it is destroyed instead.
@@ -1588,10 +1593,17 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         }
         if (s.want_hidden_device) {
             // Every row stays on the device for the MTP (MtpStep::hidden_device): one D2D copy into a Buffer that
-            // outlives this call, instead of a download here and an upload there. Never a kept recording
-            // (decode_replay_shape), so a fresh buffer per step.
+            // outlives this call, instead of a download here and an upload there. The kept recording
+            // (st.hidden_devs) copies into its fixed buffer for this sequence, which a replay writes again; a
+            // buffer a caller still holds is never written: it gets a fresh one (and the recording re-records).
             const std::size_t bytes = seqs[si].n * E * kF32;
-            o.hidden_device = std::shared_ptr<Buffer>(I.be->allocate(bytes, backend::Tier::Vram));
+            if (st.hidden_devs != nullptr) {
+                std::shared_ptr<Buffer>& b = st.hidden_devs->at(si);
+                if (!b || b.use_count() > 1 || b->bytes() != bytes) b = std::shared_ptr<Buffer>(I.be->allocate(bytes, backend::Tier::Vram));
+                o.hidden_device = b;
+            } else {
+                o.hidden_device = std::shared_ptr<Buffer>(I.be->allocate(bytes, backend::Tier::Vram));
+            }
             I.be->copy(*st.s, backend::CopyArgs{Impl::rows_at(hbuf, seqs[si].r0, E), TensorRef::of(*o.hidden_device), bytes, {}});
         }
         if (s.logits == LogitsMode::None) continue;
@@ -1630,13 +1642,14 @@ struct TrunkKey {
     std::size_t ring = 0;
     std::size_t rows = 0, slots = 0;  // the recorded step's tokens and rollback slots (R = k + 1 verify: k + 1, k + 1)
     bool want_hidden = false;
+    bool want_hidden_device = false;  // the recording copies the rows into DecodeReplay::hidden_dev (one more op)
 
     [[nodiscard]] bool same_key(const SeqStep& s) const noexcept {
         return kv == s.kv && pool == &s.kv->pool() && pool_id == s.kv->pool().storage_id() &&
                gdn_id == s.gdn->storage_id() && pool_blocks == s.kv->pool().total_blocks() &&
                blocks == s.kv->blocks().data() && n_blocks == s.kv->blocks().size() && gdn == s.gdn &&
                ring == s.gdn->ring_size() && rows == s.tokens.size() && slots == s.n_state_slots &&
-               want_hidden == s.want_hidden;
+               want_hidden == s.want_hidden && want_hidden_device == s.want_hidden_device;
     }
     void set_key(const SeqStep& s) noexcept {
         kv = s.kv;
@@ -1651,6 +1664,7 @@ struct TrunkKey {
         rows = s.tokens.size();
         slots = s.n_state_slots;
         want_hidden = s.want_hidden;
+        want_hidden_device = s.want_hidden_device;
     }
 };
 
@@ -1666,6 +1680,9 @@ struct Qwen35::Impl::DecodeReplay {
     TrunkRec tr;
     std::vector<std::byte> words;  // the head's argmax words (row r0 + j of every sequence), written again by every replay
     std::vector<float> hidden;     // the want_hidden rows (row r of the batch at r * E), written again by every replay
+    /// Per sequence (batch order): the device buffer a want_hidden_device step's rows are copied into (rows x n_embd
+    /// fp32), handed out as SeqOutput::hidden_device and written again by every replay; null for the others.
+    std::vector<std::shared_ptr<Buffer>> hidden_dev;
     std::vector<std::size_t> len_rec;  // the recorded history lengths (StepResult::cost swaps their attention shares)
     bool forms = false;       // the recording read every per-step scalar from a word (else never replayed)
 
@@ -1674,6 +1691,16 @@ struct Qwen35::Impl::DecodeReplay {
         if (keys.size() != steps.size()) return false;
         for (std::size_t si = 0; si < steps.size(); ++si) {
             if (!keys[si].same_key(steps[si])) return false;
+        }
+        return true;
+    }
+    /// May a replay write every device hidden buffer the recording copies into? Not while a caller still holds one
+    /// (a SeqOutput::hidden_device it was handed): that step re-records into a fresh buffer instead.
+    [[nodiscard]] bool hidden_dev_free() const noexcept {
+        for (std::size_t si = 0; si < keys.size(); ++si) {
+            if (keys[si].want_hidden_device && (si >= hidden_dev.size() || !hidden_dev[si] || hidden_dev[si].use_count() > 1)) {
+                return false;
+            }
         }
         return true;
     }
@@ -1702,8 +1729,7 @@ bool decode_replay_shape(const Impl& I, std::span<const SeqStep> steps, const Tr
         const SeqStep& s = steps[si];
         bool rows_in_order = s.logit_rows.size() == s.tokens.size();
         for (std::size_t j = 0; rows_in_order && j < s.logit_rows.size(); ++j) rows_in_order = s.logit_rows[j] == j;
-        if (!s.tree_parents.empty() || s.prefill || s.logits != LogitsMode::Argmax || !rows_in_order || tr.gseqs[si].chunked ||
-            s.want_hidden_device) {
+        if (!s.tree_parents.empty() || s.prefill || s.logits != LogitsMode::Argmax || !rows_in_order || tr.gseqs[si].chunked) {
             return false;
         }
     }
@@ -1728,7 +1754,7 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
     try {
         if (!slot) slot = std::make_shared<Impl::DecodeReplay>(I);
         Impl::DecodeReplay& c = *slot;
-        if (c.forms && c.same_key(steps) && c.st.s->replayable()) {
+        if (c.forms && c.same_key(steps) && c.hidden_dev_free() && c.st.s->replayable()) {
             // Same sequences, pools and block tables: rewrite the words in place, re-read them, run the recording
             // again. Each sequence's rows sit at its recorded r0 (same sequences, same row counts, same order).
             for (std::size_t si = 0; si < steps.size(); ++si) {
@@ -1757,6 +1783,7 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
                     const auto first = c.hidden.begin() + static_cast<std::ptrdiff_t>(r0 * E);
                     o.hidden.assign(first, first + static_cast<std::ptrdiff_t>(n * E));
                 }
+                if (c.keys[si].want_hidden_device) o.hidden_device = c.hidden_dev[si];
                 for (std::size_t i = 0; i < n_attn; ++i) {
                     I.attention_len_cost(rec, n, c.len_rec[si]);
                     I.attention_len_cost(now, n, steps[si].kv->length());
@@ -1775,6 +1802,13 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         c.st.recycle();
         c.st.head_words = &c.words;
         c.st.hidden_rows = &c.hidden;
+        // Keep each device hidden buffer only for a sequence index that still wants one (record_forward reuses it
+        // when its size fits and no caller holds it); free the rest.
+        c.hidden_dev.resize(steps.size());
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            if (!steps[si].want_hidden_device) c.hidden_dev[si].reset();
+        }
+        c.st.hidden_devs = &c.hidden_dev;
         c.tr = std::move(vtr);
         c.cost = {};
         c.cost.weight_passes = 1;
@@ -2287,7 +2321,11 @@ bool chain_replay_shape(const Impl& I, std::span<const MtpStep> mtp, std::span<c
                         std::span<const SeqStep> verify, std::span<const std::ptrdiff_t> chain_of, const TrunkRec& tr) {
     if (!I.replay_decode || mtp.empty() || mtp.size() != verify.size()) return false;
     for (std::size_t i = 0; i < mtp.size(); ++i) {
-        if (chain_of[i] != static_cast<std::ptrdiff_t>(i) || k[i] < 1 || mtp[i].hidden_device) return false;
+        // A verify that keeps its rows on the device takes the plain path: the kept chain recording has no fixed
+        // device hidden buffer to copy them into (DecodeReplay::hidden_dev is the lone trunk step's).
+        if (chain_of[i] != static_cast<std::ptrdiff_t>(i) || k[i] < 1 || mtp[i].hidden_device || verify[i].want_hidden_device) {
+            return false;
+        }
     }
     return decode_replay_shape(I, verify, tr, ForwardOptions{});
 }

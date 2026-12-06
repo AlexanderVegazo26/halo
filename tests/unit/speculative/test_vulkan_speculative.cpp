@@ -1457,8 +1457,8 @@ TEST_F(VulkanSpec, ReplayedDeviceHiddenMtpDraftsAreBitwiseThePlainMtpForward) {
 // MtpStep::hidden_device of several rows reads them from there. A prompt (9 rows), one-row decode steps and 3-row
 // verify-shaped steps on a replay_decode model fed through the device rows must equal the plain model fed through
 // the host rows bit for bit: the downloaded device rows equal the host hidden rows, every trunk and MTP argmax
-// token and logit bits, the trunk KV and the MTP KV. Steps that keep a device hidden, and MTP steps with several
-// device rows, never touch the kept recordings (the plain path records them); a too-small buffer is refused.
+// token and logit bits, the trunk KV and the MTP KV. The one-row decode steps go through the kept recordings (ReplayDecodeKeepsTheTrunkDeviceHiddenRows... below pins their buffers); MTP steps with several device
+// rows never touch the kept recordings (the plain path records them); a too-small buffer is refused.
 TEST_F(VulkanSpec, TrunkDeviceHiddenRowsFeedTheMtpBitwiseLikeTheHostRows) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     const VkModel host(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
@@ -1549,8 +1549,9 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenRowsFeedTheMtpBitwiseLikeTheHostRows) {
         }
     }
     const hm::ReplayStats after = dev.model->replay_stats();
-    EXPECT_EQ(after.recorded + after.replayed, before.recorded + before.replayed)
-        << "a trunk step that keeps a device hidden must take the plain path";
+    EXPECT_EQ(after.recorded + after.replayed, before.recorded + before.replayed + 4)
+        << "the 4 one-row decode steps keeping a device hidden go through the kept recordings (the prompt and the 3-row steps, "
+           "which take the chunked GDN form, do not)";
     EXPECT_EQ(after.mtp_recorded + after.mtp_replayed, before.mtp_recorded + before.mtp_replayed)
         << "an MTP step with device hidden rows from the trunk must take the plain path";
     EXPECT_TRUE(dump_kv(qd->kv) == dump_kv(qh->kv)) << "trunk KV rows differ";
@@ -1626,6 +1627,170 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenRowsFeedTheMtpBitwiseLikeTheHostRows) {
         EXPECT_TRUE(dump_kv(*da->mtp_kv) == dump_kv(*ha->mtp_kv)) << "batch sequence 0: MTP KV rows";
         EXPECT_TRUE(dump_kv(*db->mtp_kv) == dump_kv(*hb2->mtp_kv)) << "batch sequence 1: MTP KV rows";
     }
+}
+
+// next.md step 4, the Speculator's device-hidden prerequisite: under replay_decode a kept trunk step with
+// SeqStep::want_hidden_device copies its rows into a fixed device buffer of the recording per sequence (part of the
+// key), so a decode / verify step that keeps its hidden on the device replays instead of re-recording every tick. On a
+// replay_decode model against the plain model fed through host rows: one-row decode steps, 3-row verify-shaped steps
+// and a 2-sequence batch must hand out device rows equal to the host rows, argmax tokens and logit bits equal, the
+// same buffer again once the caller dropped it, and most repeated steps replay. A caller still holding the buffer
+// gets a fresh one (the step records) and its held rows are never overwritten; a step without want_hidden_device
+// gets none; the trunk KVs end equal.
+TEST_F(VulkanSpec, ReplayDecodeKeepsTheTrunkDeviceHiddenRowsInAFixedBufferPerSequence) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel host(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel dev(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    auto qh = host.seq(), qd = dev.seq(), hb = host.seq(), db = dev.seq();
+    struct Drop {  // the kept recordings bind qd / db: drop them before those go
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*dev.model};
+    const std::size_t E = host.model->n_embd();
+    const auto vocab = static_cast<std::size_t>(host.model->n_vocab());
+    // One trunk step per (host, dev) sequence pair, the same tokens: host rows on the plain model, device rows (when
+    // `device`) on the replaying one. Returns the dev result; checks every row and the device rows against the host's.
+    struct Pair {
+        SequenceState* h;
+        SequenceState* d;
+        Toks toks;
+    };
+    const auto step = [&](std::vector<Pair> ps, bool device, const char* what) {
+        std::vector<std::vector<std::size_t>> rows(ps.size());
+        std::vector<hm::SeqStep> sh(ps.size()), sd(ps.size());
+        for (std::size_t i = 0; i < ps.size(); ++i) {
+            rows[i].resize(ps[i].toks.size());
+            for (std::size_t j = 0; j < rows[i].size(); ++j) rows[i][j] = j;
+            for (hm::SeqStep* s : {&sh[i], &sd[i]}) {
+                s->tokens = ps[i].toks;
+                s->logit_rows = rows[i];
+                s->logits = hm::LogitsMode::Argmax;
+                s->gdn_path = hm::GdnPath::Recurrent;
+                s->n_state_slots = ps[i].toks.size() == 3 ? 3 : 0;  // a k = 2 verify keeps its rollback slots
+            }
+            sh[i].kv = &ps[i].h->kv;
+            sh[i].gdn = &ps[i].h->gdn;
+            sh[i].want_hidden = true;
+            sd[i].kv = &ps[i].d->kv;
+            sd[i].gdn = &ps[i].d->gdn;
+            sd[i].want_hidden_device = device;
+        }
+        hm::StepResult th, td;
+        host.model->forward(sh, th);
+        dev.model->forward(sd, td);
+        for (std::size_t i = 0; i < ps.size(); ++i) {
+            if (sh[i].n_state_slots == 0) continue;
+            ps[i].h->gdn.commit_rows_kept(3, 3);  // every verify row accepted
+            ps[i].d->gdn.commit_rows_kept(3, 3);
+        }
+        for (std::size_t i = 0; i < ps.size(); ++i) {
+            SCOPED_TRACE(std::string(what) + ", sequence " + std::to_string(i) + " fed " + str(ps[i].toks));
+            for (std::size_t j = 0; j < rows[i].size(); ++j) {
+                EXPECT_EQ(td.seqs.at(i).argmax.at(j).index, th.seqs.at(i).argmax.at(j).index) << "trunk argmax of row " << j;
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(td.seqs[i].argmax[j].value), std::bit_cast<std::uint32_t>(th.seqs[i].argmax[j].value))
+                    << "trunk logit bits of row " << j;
+            }
+            EXPECT_TRUE(td.seqs[i].hidden.empty()) << "no host rows unless want_hidden";
+            if (device) {
+                if (td.seqs[i].hidden_device == nullptr) {
+                    ADD_FAILURE() << "want_hidden_device must hand out a device buffer";
+                    continue;
+                }
+                EXPECT_EQ(td.seqs[i].hidden_device->bytes(), th.seqs[i].hidden.size() * sizeof(float))
+                    << "the buffer holds exactly this sequence's rows";
+                EXPECT_TRUE(read_dev(*dev.be, *td.seqs[i].hidden_device, th.seqs[i].hidden.size()) == th.seqs[i].hidden)
+                    << "the device hidden rows differ from the host hidden rows";
+            } else {
+                EXPECT_EQ(td.seqs[i].hidden_device, nullptr) << "no device hidden unless asked";
+            }
+        }
+        if (ps.size() == 2 && device && td.seqs[0].hidden_device && td.seqs[1].hidden_device) {
+            EXPECT_NE(td.seqs[0].hidden_device.get(), td.seqs[1].hidden_device.get()) << what << ": each sequence has its own buffer";
+        }
+        for (std::size_t i = 0; i < ps.size(); ++i) ps[i].toks = {th.seqs[i].argmax.back().index};
+        return std::pair{std::move(td), std::move(th)};
+    };
+    const auto counts = [&] {
+        const hm::ReplayStats r = dev.model->replay_stats();
+        return std::pair{r.recorded, r.replayed};
+    };
+    Toks prompt(7);
+    for (std::size_t j = 0; j < prompt.size(); ++j) prompt[j] = static_cast<std::int32_t>((j * 97 + 11) % vocab);
+    std::int32_t next = step({{qh.get(), qd.get(), prompt}}, false, "prompt").second.seqs.at(0).argmax.back().index;
+
+    // One-row decode steps, the buffer dropped after each: the same buffer comes back, and the steps replay.
+    {
+        const auto [rec0, rep0] = counts();
+        const hb::Buffer* last = nullptr;
+        std::size_t same = 0;
+        constexpr std::size_t kSteps = 10;
+        for (std::size_t t = 0; t < kSteps && !HasFatalFailure(); ++t) {
+            auto [td, th] = step({{qh.get(), qd.get(), Toks{next}}}, true, ("decode step " + std::to_string(t)).c_str());
+            next = th.seqs.at(0).argmax.back().index;
+            if (td.seqs.at(0).hidden_device.get() == last) ++same;
+            last = td.seqs[0].hidden_device.get();
+        }
+        const auto [rec1, rep1] = counts();
+        EXPECT_EQ(rec1 + rep1 - rec0 - rep0, kSteps) << "every decode step goes through the kept recording";
+        EXPECT_GE(rep1 - rep0, kSteps / 2) << "most repeated decode steps keeping a device hidden replay: " << rep1 - rep0 << " of " << kSteps;
+        EXPECT_GE(same * 2, kSteps) << "a dropped buffer is handed out again: " << same << " of " << kSteps;
+    }
+    // want_hidden_device is part of the key: after replayable recordings with it (the loop above), a step without it
+    // records (and gets no buffer); after replayable recordings without it, a step with it records and gets one.
+    bool prev = true;  // the loop above kept device rows
+    for (const bool device : {false, false, false, true}) {
+        const auto [rec0, rep0] = counts();
+        auto [td, th] = step({{qh.get(), qd.get(), Toks{next}}}, device, device ? "device step after plain ones" : "step without device rows");
+        next = th.seqs.at(0).argmax.back().index;
+        const auto [rec1, rep1] = counts();
+        if (device != prev) EXPECT_EQ(rec1, rec0 + 1) << "a want_hidden_device change must re-record, not replay";
+        prev = device;
+    }
+    // A caller still holding the buffer: the next step gets a fresh one and records; the held rows stay intact.
+    {
+        auto [td0, th0] = step({{qh.get(), qd.get(), Toks{next}}}, true, "step whose buffer is held");
+        next = th0.seqs.at(0).argmax.back().index;
+        const std::shared_ptr<hb::Buffer> held = td0.seqs.at(0).hidden_device;
+        ASSERT_NE(held, nullptr);
+        td0 = {};
+        const auto [rec0, rep0] = counts();
+        auto [td1, th1] = step({{qh.get(), qd.get(), Toks{next}}}, true, "step after a held buffer");
+        next = th1.seqs.at(0).argmax.back().index;
+        const auto [rec1, rep1] = counts();
+        EXPECT_NE(td1.seqs.at(0).hidden_device.get(), held.get()) << "a kept step must not hand out (and overwrite) a buffer the caller holds";
+        EXPECT_EQ(rep1, rep0) << "a held buffer must not be written by a replay";
+        EXPECT_EQ(rec1, rec0 + 1) << "the step records into a fresh buffer";
+        EXPECT_TRUE(read_dev(*dev.be, *held, E) == th0.seqs[0].hidden) << "the held device hidden was overwritten";
+    }
+    // 3-row verify-shaped steps, repeated: each replays once the shape repeats.
+    {
+        const auto [rec0, rep0] = counts();
+        constexpr std::size_t kSteps = 6;
+        for (std::size_t t = 0; t < kSteps && !HasFatalFailure(); ++t) {
+            const Toks v{next, static_cast<std::int32_t>((t * 7 + 5) % vocab), static_cast<std::int32_t>((t * 13 + 2) % vocab)};
+            next = step({{qh.get(), qd.get(), v}}, true, ("verify step " + std::to_string(t)).c_str()).second.seqs.at(0).argmax.back().index;
+        }
+        const auto [rec1, rep1] = counts();
+        EXPECT_GE(rep1 - rep0, kSteps / 2) << "most repeated 3-row steps keeping a device hidden replay: " << rep1 - rep0 << " of " << kSteps;
+    }
+    EXPECT_TRUE(dump_kv(qd->kv) == dump_kv(qh->kv)) << "lone sequence: trunk KV rows differ";
+    // A batch of two sequences: each its own buffer, the batch replays.
+    {
+        std::vector<Pair> ps{{qh.get(), qd.get(), Toks{next}}, {hb.get(), db.get(), Toks{3, 8}}};
+        const auto [rec0, rep0] = counts();
+        constexpr std::size_t kSteps = 6;
+        for (std::size_t t = 0; t < kSteps && !HasFatalFailure(); ++t) {
+            auto [td, th] = step(ps, true, ("batch step " + std::to_string(t)).c_str());
+            for (std::size_t i = 0; i < ps.size(); ++i) ps[i].toks = {th.seqs.at(i).argmax.back().index};
+        }
+        const auto [rec1, rep1] = counts();
+        EXPECT_EQ(rec1 + rep1 - rec0 - rep0, kSteps) << "every batch step goes through the kept recording";
+        EXPECT_GE(rep1 - rep0, kSteps / 2) << "most repeated batch steps keeping device hidden rows replay: " << rep1 - rep0 << " of " << kSteps;
+    }
+    EXPECT_TRUE(dump_kv(qd->kv) == dump_kv(qh->kv)) << "batch sequence 0: trunk KV rows differ";
+    EXPECT_TRUE(dump_kv(db->kv) == dump_kv(hb->kv)) << "batch sequence 1: trunk KV rows differ";
 }
 
 // next.md step 4 slice 3e-ii at the forward level: fused draft + verify ticks (mtp_draft_chain_verify of one
@@ -1800,6 +1965,65 @@ TEST_F(VulkanSpec, ReplayedFusedTicksAreBitwiseThePlainFusedTickOnEveryRow) {
     EXPECT_TRUE(dump_kv(qr->kv) == dump_kv(qp->kv)) << "trunk KV rows differ from the plain model's";
     EXPECT_TRUE(qr->gdn.snapshot().data == qp->gdn.snapshot().data) << "GDN recurrent/conv state differs";
     EXPECT_TRUE(dump_kv(*qr->mtp_kv) == dump_kv(*qp->mtp_kv)) << "MTP KV rows differ from the plain model's";
+    // A verify that keeps its rows on the device (SeqStep::want_hidden_device) takes the plain fused path: the kept
+    // chain recording has no fixed device buffer for them. Repeated, so a chain recording would replay: every tick
+    // must still hand out device rows equal to the plain model's host rows and leave every kept counter alone.
+    for (std::size_t i = 0; i < 3 && !HasFatalFailure(); ++i) {
+        SCOPED_TRACE("device-hidden verify fused tick " + std::to_string(i));
+        constexpr std::size_t k = 2;
+        const std::size_t T = qp->kv.length();
+        qp->mtp_kv->truncate(T - n);
+        qr->mtp_kv->truncate(T - n);
+        Toks mt(n);
+        for (std::size_t j = 0; j + 1 < n; ++j) mt[j] = static_cast<std::int32_t>((i * 29 + j * 11 + 3) % vocab);
+        mt[n - 1] = next;
+        const std::vector<float> mh(n * E, 0.25F + 0.125F * static_cast<float>(i));
+        hm::MtpStep m;
+        m.tokens = mt;
+        m.hidden = mh;
+        m.first_position = static_cast<std::int32_t>(T - n + 1);
+        Toks vt(k + 1, 0);
+        vt[0] = next;
+        const std::array<std::size_t, k + 1> rows{0, 1, 2};
+        hm::SeqStep v;
+        v.tokens = vt;
+        v.logit_rows = rows;
+        v.n_state_slots = k + 1;
+        v.gdn_path = hm::GdnPath::Recurrent;
+        const std::array<std::size_t, 1> ks{k};
+        const std::array<std::ptrdiff_t, 1> link{0};
+        hm::StepResult dp, vp, dr, vr;
+        m.kv = &*qp->mtp_kv;
+        v.kv = &qp->kv;
+        v.gdn = &qp->gdn;
+        v.want_hidden = true;
+        plain.model->mtp_draft_chain_verify(std::vector{m}, ks, dp, std::vector{v}, link, vp);
+        m.kv = &*qr->mtp_kv;
+        v.kv = &qr->kv;
+        v.gdn = &qr->gdn;
+        v.want_hidden = false;
+        v.want_hidden_device = true;
+        const hm::ReplayStats r0 = rep.model->replay_stats();
+        rep.model->mtp_draft_chain_verify(std::vector{m}, ks, dr, std::vector{v}, link, vr);
+        const hm::ReplayStats r1 = rep.model->replay_stats();
+        EXPECT_EQ(r1.chain_recorded + r1.chain_replayed + r1.recorded + r1.replayed,
+                  r0.chain_recorded + r0.chain_replayed + r0.recorded + r0.replayed)
+            << "a fused tick whose verify keeps a device hidden must take the plain path";
+        for (std::size_t j = 0; j <= k; ++j) {
+            EXPECT_EQ(vr.seqs.at(0).argmax.at(j).index, vp.seqs.at(0).argmax.at(j).index) << "verify row " << j << " argmax token";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(vr.seqs[0].argmax[j].value), std::bit_cast<std::uint32_t>(vp.seqs[0].argmax[j].value))
+                << "verify row " << j << " argmax logit bits";
+        }
+        ASSERT_NE(vr.seqs[0].hidden_device, nullptr) << "the verify's device rows must be handed out";
+        EXPECT_TRUE(read_dev(*rep.be, *vr.seqs[0].hidden_device, vp.seqs[0].hidden.size()) == vp.seqs[0].hidden)
+            << "the verify's device rows differ from the plain model's host rows";
+        for (SequenceState* q : {qp.get(), qr.get()}) {
+            q->kv.truncate(q->kv.length() - k);
+            q->gdn.commit_rows_kept(k + 1, 1);
+        }
+        next = vp.seqs[0].argmax[0].index;
+        n = 1;
+    }
     // The chain recording binds both KVs: dropping either frees it, and drop_mtp_replays() frees it too.
     rep.model->drop_replays(&qr->kv);
     EXPECT_FALSE(rep.model->replay_stats().chain_kept) << "drop_replays(trunk KV) frees the kept chain recording";

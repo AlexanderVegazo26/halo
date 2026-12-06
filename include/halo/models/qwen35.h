@@ -136,10 +136,16 @@ struct SeqStep {
     bool prefill = false;
     /// Keep the final output-normed hidden of EVERY row of this step on the device (SeqOutput::hidden_device: a fresh
     /// Buffer of rows x n_embd fp32, row i at i * n_embd): one device copy recorded into the forward, no download,
-    /// so the rows can feed an MtpStep::hidden_device directly. Independent of want_hidden (the host download). A
-    /// step that sets it never goes through a Qwen35Options::replay_decode recording (the plain path records it, and
-    /// a batch with such a step takes the plain path for every sequence). The buffer is allocated per step (rows x
-    /// n_embd x 4 bytes of VRAM: a long prompt's rows too), so a caller short on memory keeps it to decode steps.
+    /// so the rows can feed an MtpStep::hidden_device directly. Independent of want_hidden (the host download). On
+    /// the plain path the buffer is allocated per step (rows x n_embd x 4 bytes of VRAM: a long prompt's rows too),
+    /// so a caller short on memory keeps it to decode steps. Under Qwen35Options::replay_decode a kept trunk step
+    /// (one sequence or a batch) copies the rows into a fixed buffer of its recording per sequence instead, handed out
+    /// here and written again by the next kept step of the same shape; it is part of the recording's key. A caller
+    /// that still holds the shared_ptr then is never overwritten: that step gets a fresh buffer and re-records, and so
+    /// does the step after it (a fresh buffer's first recording zero-fills it, which no replay may repeat), so drop it
+    /// (e.g. once the MTP has read it) before the next step to keep replaying. Only the shared_ptr protects it: a raw
+    /// pointer or TensorRef kept past it is overwritten by the next replay. The fused tick's verify step
+    /// (mtp_draft_chain_verify) with it takes the plain path.
     bool want_hidden_device = false;
 };
 
@@ -173,7 +179,8 @@ struct SeqOutput {
     std::vector<cpu::TopKEntry> argmax;  ///< one per logit row (Argmax and Full)
     std::vector<float> logits;           ///< logit_rows.size() x n_vocab (Full only)
     std::vector<float> hidden;           ///< rows x n_embd (want_hidden only)
-    /// Trunk forward with SeqStep::want_hidden_device: every row's hidden, rows x n_embd floats (a fresh Buffer).
+    /// Trunk forward with SeqStep::want_hidden_device: every row's hidden, rows x n_embd floats (a fresh Buffer, or
+    /// under Qwen35Options::replay_decode the kept recording's buffer for this sequence: see SeqStep::want_hidden_device).
     /// MTP steps: the last hidden row as an n_embd-float device Buffer (MtpStep::want_hidden_device only). Under
     /// Qwen35Options::replay_decode a kept one-sequence step hands out the model's one fixed buffer instead of a
     /// fresh one: valid until the next kept MTP step (a step that passes it back as hidden_device overwrites it in
@@ -267,9 +274,11 @@ struct Qwen35Options {
     /// next.md step 4 slice 3b (opt-in: CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE; needs replay_form, Error(Api) at construction
     /// otherwise): forward() keeps the recording of its last decode step of one sequence or a batch of several
     /// (slice 3g-i; per sequence linear rows: a plain decode step, R = 1, or an MTP verify step, R = k + 1 with its
-    /// rollback slots (slice 3d); Argmax of every row in order, hidden rows optional, no prefill, no tree, no layer
+    /// rollback slots (slice 3d); Argmax of every row in order, hidden rows optional (host, and since next.md step 4's
+    /// device-hidden work device rows too: SeqStep::want_hidden_device), no prefill, no tree, no layer
     /// capture, the recurrent GDN path) with every per-step buffer at a fixed address, and runs the next step of the
-    /// same shape (the same sequences in the same order, each with the same rows, rollback slots and want_hidden) by
+    /// same shape (the same sequences in the same order, each with the same rows, rollback slots, want_hidden and
+    /// want_hidden_device, no device hidden buffer still held by a caller) by
     /// rewriting every sequence's token, position and ring live words in place (Backend::refresh_step_input) and
     /// replaying it (Stream::replay()) while every sequence, its KV pool and its block table (same blocks storage,
     /// same length) are the recorded ones; any other step re-records (a lone sequence's step and a batch keep
