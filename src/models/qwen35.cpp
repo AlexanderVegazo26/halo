@@ -221,7 +221,10 @@ bool fuse_norm = false;
     struct DecodeReplay;  // defined after TrunkRec
     bool replay_decode = false;
     mutable std::mutex replay_mu;  // forward() only try_locks it: a busy cache means the plain path
-    mutable std::shared_ptr<DecodeReplay> decode_replay;  // shared_ptr: deletable while DecodeReplay is incomplete
+    // Slot 0 keeps a lone sequence's step, slot 1 a batch's (slice 3g-i), so ticks that alternate between a lone
+    // sequence and a batch (requests joining and retiring) don't evict each other's recording.
+    // shared_ptr: deletable while DecodeReplay is incomplete.
+    mutable std::array<std::shared_ptr<DecodeReplay>, 2> decode_replay;
     // replay_stats() reads these without replay_mu, so a stats reader (e.g. a /metrics scrape) never waits for a
     // decode step nor makes forward()'s try_lock fall back to the plain path.
     mutable std::atomic<std::uint64_t> replay_recorded{0};
@@ -511,8 +514,9 @@ bool fuse_norm = false;
         /// Qwen35Options::replay_decode: head() downloads the argmax words here (fixed host memory a replay writes
         /// again) instead of a local vector.
         std::vector<std::byte>* head_words = nullptr;
-        /// Qwen35Options::replay_decode (one-sequence steps only): record_forward downloads the want_hidden rows
-        /// here (fixed host memory a replay writes again) instead of into the call's SeqOutput::hidden.
+        /// Qwen35Options::replay_decode: record_forward downloads the want_hidden rows here (fixed host memory a
+        /// replay writes again; batch row r at r * E) instead of into the call's SeqOutput::hidden; mtp_forward
+        /// (one-sequence steps only) its hidden rows.
         std::vector<float>* hidden_rows = nullptr;
         StepCost& cost;
         /// The last sync() completed (fence waited without throwing). Only then may the stream be
@@ -1559,12 +1563,23 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
     // KV/GDN state is genuinely intact — the precondition the engine's Memory-error retry
     // already assumes (M1) and a future per-sequence fault domain (H1) will need.
     std::vector<Impl::HeadReq> reqs;
+    // The kept recording (st.hidden_rows) takes every want_hidden row of the batch into one fixed buffer, row r at
+    // r * E, sized before any download is recorded (a later resize would move the memory the downloads target).
+    if (st.hidden_rows != nullptr && std::any_of(steps.begin(), steps.end(), [](const SeqStep& s) { return s.want_hidden; })) {
+        st.hidden_rows->resize(R * E);
+    }
     for (std::size_t si = 0; si < steps.size(); ++si) {
         const SeqStep& s = steps[si];
         SeqOutput& o = out.seqs[si];
         if (s.want_hidden) {
-            std::vector<float>& h = st.hidden_rows != nullptr ? *st.hidden_rows : o.hidden;
-            h.resize(s.tokens.size() * E);
+            const std::size_t n = s.tokens.size() * E;
+            std::span<float> h;
+            if (st.hidden_rows != nullptr) {
+                h = std::span(*st.hidden_rows).subspan(seqs[si].r0 * E, n);
+            } else {
+                o.hidden.resize(n);
+                h = o.hidden;
+            }
             st.download(Impl::rows_at(hbuf, seqs[si].r0, E), h);
         }
         if (s.logits == LogitsMode::None) continue;
@@ -1629,16 +1644,31 @@ struct TrunkKey {
 
 }  // namespace
 
-/// Qwen35Options::replay_decode: the kept recording of the last plain decode step. Not movable (the Step refers to
-/// `cost`, the recorded imports to `tr`'s vectors, the head download to `words`).
-struct Qwen35::Impl::DecodeReplay : TrunkKey {
+/// Qwen35Options::replay_decode: the kept recording of the last plain decode step (one sequence or a batch of
+/// several, slice 3g-i). Not movable (the Step refers to `cost`, the recorded imports to `tr`'s vectors, the head
+/// download to `words`).
+struct Qwen35::Impl::DecodeReplay {
+    std::vector<TrunkKey> keys;  // one per recorded sequence, in batch order (the rows' order in the recording)
     StepCost cost;  // the recording's cost (declared before st, which refers to it)
     Step st;
     TrunkRec tr;
-    std::vector<std::byte> words;  // the head's argmax words, written again by every replay
-    std::vector<float> hidden;     // the want_hidden rows, written again by every replay
-    std::size_t len_rec = 0;  // the recorded history length (StepResult::cost swaps its attention share)
+    std::vector<std::byte> words;  // the head's argmax words (row r0 + j of every sequence), written again by every replay
+    std::vector<float> hidden;     // the want_hidden rows (row r of the batch at r * E), written again by every replay
+    std::vector<std::size_t> len_rec;  // the recorded history lengths (StepResult::cost swaps their attention shares)
     bool forms = false;       // the recording read every per-step scalar from a word (else never replayed)
+
+    /// Same sequences in the same order, each with its recorded pool, block table, GDN state and shape?
+    [[nodiscard]] bool same_key(std::span<const SeqStep> steps) const noexcept {
+        if (keys.size() != steps.size()) return false;
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            if (!keys[si].same_key(steps[si])) return false;
+        }
+        return true;
+    }
+    /// Does the recording bind this sequence's KV?
+    [[nodiscard]] bool binds(const kv_cache::SequenceKv* kv) const noexcept {
+        return std::any_of(keys.begin(), keys.end(), [kv](const TrunkKey& k) { return k.kv == kv; });
+    }
 
     explicit DecodeReplay(const Impl& I) : st(I, cost) {}
     DecodeReplay(const DecodeReplay&) = delete;
@@ -1647,52 +1677,77 @@ struct Qwen35::Impl::DecodeReplay : TrunkKey {
 
 namespace {
 
-/// Is this validated step the shape Qwen35Options::replay_decode keeps: one sequence of linear decode rows (a plain
-/// decode step, R = 1, or an MTP verify step, R = k + 1 with its rollback slots), the argmax of every row in order,
-/// optionally its hidden rows, the recurrent GDN path?
+/// Is this validated step the shape Qwen35Options::replay_decode keeps: one or more sequences (slice 3g-i: a batch
+/// keeps one recording for the whole batch), each of linear decode rows (a plain decode step, R = 1, or an MTP
+/// verify step, R = k + 1 with its rollback slots), the argmax of every row in order, optionally its hidden rows,
+/// the recurrent GDN path?
 bool decode_replay_shape(const Impl& I, std::span<const SeqStep> steps, const TrunkRec& tr, const ForwardOptions& opts) {
-    if (!I.replay_decode || steps.size() != 1 || opts.capture_layer_inputs) return false;
-    const SeqStep& s = steps[0];
+    if (!I.replay_decode || steps.empty() || opts.capture_layer_inputs) return false;
     // A kernel-1 conv keeps the plain ring (its live slot baked in), so such a model never replays.
     const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
-    bool rows_in_order = s.logit_rows.size() == s.tokens.size();
-    for (std::size_t j = 0; rows_in_order && j < s.logit_rows.size(); ++j) rows_in_order = s.logit_rows[j] == j;
-    return s.tree_parents.empty() && !s.prefill && s.logits == LogitsMode::Argmax && rows_in_order &&
-           !tr.gseqs[0].chunked && (!any_gdn || I.conv_k >= 2);
+    if (any_gdn && I.conv_k < 2) return false;
+    for (std::size_t si = 0; si < steps.size(); ++si) {
+        const SeqStep& s = steps[si];
+        bool rows_in_order = s.logit_rows.size() == s.tokens.size();
+        for (std::size_t j = 0; rows_in_order && j < s.logit_rows.size(); ++j) rows_in_order = s.logit_rows[j] == j;
+        if (!s.tree_parents.empty() || s.prefill || s.logits != LogitsMode::Argmax || !rows_in_order || tr.gseqs[si].chunked) {
+            return false;
+        }
+    }
+    return true;
 }
 
-/// One begun decode step of decode_replay_shape through the kept recording: replayed when the recording matches
-/// the step and the stream can replay it, recorded again (into the same buffers) otherwise. Leaves out.seqs[0] and
-/// out.cost as the plain forward would. Drops the recording on any error.
-void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& slot, const SeqStep& s, TrunkRec& vtr,
-                           StepResult& out, std::uint64_t embd_row_bytes) {
+/// Whether a trunk decode slot keeps a recording (call with replay_mu held).
+void note_decode_kept(const Impl& I) noexcept {
+    I.replay_kept.store(std::any_of(I.decode_replay.begin(), I.decode_replay.end(), [](const auto& p) { return p != nullptr; }),
+                        std::memory_order_relaxed);
+}
+
+/// One begun decode step of decode_replay_shape (one sequence or a batch) through the kept recording: replayed when
+/// the recording matches the step (same sequences in the same order, each with its recorded key) and the stream can
+/// replay it, recorded again (into the same buffers) otherwise. Leaves out.seqs and out.cost as the plain forward
+/// would. Drops the recording on any error.
+void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& slot, std::span<const SeqStep> steps,
+                           TrunkRec& vtr, StepResult& out, std::uint64_t embd_row_bytes) {
     std::size_t n_attn = 0;
     for (const LayerW& l : I.layers) n_attn += l.kind == LayerKind::FullAttention ? 1 : 0;
-    const std::size_t len = s.kv->length();
+    const std::size_t E = I.E;
     try {
         if (!slot) slot = std::make_shared<Impl::DecodeReplay>(I);
         Impl::DecodeReplay& c = *slot;
-        if (c.forms && c.same_key(s) && c.st.s->replayable()) {
-            // Same sequence, pool and block table: rewrite the words in place, re-read them, run the recording again.
-            for (std::size_t i = 0; i < c.rows; ++i) {
-                c.tr.ids[i] = s.tokens[i];
-                c.tr.pos[i] = static_cast<std::int32_t>(len + i);
+        if (c.forms && c.same_key(steps) && c.st.s->replayable()) {
+            // Same sequences, pools and block tables: rewrite the words in place, re-read them, run the recording
+            // again. Each sequence's rows sit at its recorded r0 (same sequences, same row counts, same order).
+            for (std::size_t si = 0; si < steps.size(); ++si) {
+                const SeqStep& s = steps[si];
+                const std::size_t r0 = c.tr.seqs[si].r0, len = s.kv->length();
+                for (std::size_t i = 0; i < s.tokens.size(); ++i) {
+                    c.tr.ids[r0 + i] = s.tokens[i];
+                    c.tr.pos[r0 + i] = static_cast<std::int32_t>(len + i);
+                }
+                c.tr.live[si] = static_cast<std::int32_t>(s.gdn->live());
             }
-            c.tr.live[0] = static_cast<std::int32_t>(s.gdn->live());
             for (const auto& b : c.st.imports) I.be->refresh_step_input(*b);
             c.st.clean = false;
             c.st.s->replay();
             c.st.s->wait();
             c.st.clean = true;
             const std::vector<backend::ArgmaxResult> best = backend::decode_argmax(c.words);
-            out.seqs[0].argmax.resize(c.rows);
-            for (std::size_t j = 0; j < c.rows; ++j) out.seqs[0].argmax[j] = cpu::TopKEntry{best.at(j).index, best.at(j).value};
-            if (c.want_hidden) out.seqs[0].hidden = c.hidden;
-            // The recording's cost with its history length's attention share swapped for this step's.
+            // The recording's cost with every sequence's history length attention share swapped for this step's.
             StepCost rec, now;
-            for (std::size_t i = 0; i < n_attn; ++i) {
-                I.attention_len_cost(rec, c.rows, c.len_rec);
-                I.attention_len_cost(now, c.rows, len);
+            for (std::size_t si = 0; si < steps.size(); ++si) {
+                const std::size_t r0 = c.tr.seqs[si].r0, n = c.keys[si].rows;
+                SeqOutput& o = out.seqs[si];
+                o.argmax.resize(n);
+                for (std::size_t j = 0; j < n; ++j) o.argmax[j] = cpu::TopKEntry{best.at(r0 + j).index, best.at(r0 + j).value};
+                if (c.keys[si].want_hidden) {
+                    const auto first = c.hidden.begin() + static_cast<std::ptrdiff_t>(r0 * E);
+                    o.hidden.assign(first, first + static_cast<std::ptrdiff_t>(n * E));
+                }
+                for (std::size_t i = 0; i < n_attn; ++i) {
+                    I.attention_len_cost(rec, n, c.len_rec[si]);
+                    I.attention_len_cost(now, n, steps[si].kv->length());
+                }
             }
             out.cost = c.cost;
             out.cost.kv_bytes = out.cost.kv_bytes - rec.kv_bytes + now.kv_bytes;
@@ -1703,29 +1758,38 @@ void forward_decode_replay(const Impl& I, std::shared_ptr<Impl::DecodeReplay>& s
         // Record (again): the previous recording's buffers are handed out again, so this one zero-fills none of
         // them and the next step can replay it. The validated TrunkRec moves in: its vectors are the step words.
         c.forms = false;
+        c.keys.clear();
         c.st.recycle();
         c.st.head_words = &c.words;
         c.st.hidden_rows = &c.hidden;
         c.tr = std::move(vtr);
         c.cost = {};
         c.cost.weight_passes = 1;
-        const std::array<SeqStep, 1> one{s};
-        record_forward(I, c.st, one, c.tr, out, ForwardOptions{}, {}, embd_row_bytes);
+        record_forward(I, c.st, steps, c.tr, out, ForwardOptions{}, {}, embd_row_bytes);
         // head() submitted and waited (row 0 wants its argmax): no second, empty submission, which would end the
         // replayable recording.
         out.cost = c.cost;
-        if (s.want_hidden) out.seqs[0].hidden = c.hidden;
-        c.set_key(s);
-        c.len_rec = len;
         const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
-        c.forms = (n_attn == 0 || (!c.tr.seqs[0].row_word.empty() && c.tr.replay_positions > 0)) &&
-                  (!any_gdn || !c.tr.gseqs[0].live_word.empty());
+        bool forms = n_attn == 0 || c.tr.replay_positions > 0;
+        c.keys.resize(steps.size());
+        c.len_rec.resize(steps.size());
+        for (std::size_t si = 0; si < steps.size(); ++si) {
+            const SeqStep& s = steps[si];
+            if (s.want_hidden) {
+                const auto first = c.hidden.begin() + static_cast<std::ptrdiff_t>(c.tr.seqs[si].r0 * E);
+                out.seqs[si].hidden.assign(first, first + static_cast<std::ptrdiff_t>(s.tokens.size() * E));
+            }
+            c.keys[si].set_key(s);
+            c.len_rec[si] = s.kv->length();
+            forms = forms && (n_attn == 0 || !c.tr.seqs[si].row_word.empty()) && (!any_gdn || !c.tr.gseqs[si].live_word.empty());
+        }
+        c.forms = forms;
         c.st.drop_spare();
         I.replay_recorded.fetch_add(1, std::memory_order_relaxed);
         I.replay_kept.store(true, std::memory_order_relaxed);
     } catch (...) {
         slot.reset();  // aborts the stream; the next decode step records afresh
-        I.replay_kept.store(false, std::memory_order_relaxed);
+        note_decode_kept(I);
         throw;
     }
 }
@@ -2317,7 +2381,7 @@ void Qwen35::forward(std::span<const SeqStep> steps, StepResult& out, const Forw
     if (decode_replay_shape(I, steps, tr, opts)) {
         std::unique_lock<std::mutex> lk(I.replay_mu, std::try_to_lock);
         if (lk.owns_lock()) {  // else another thread holds the kept recording: the plain path below
-            forward_decode_replay(I, I.decode_replay, steps[0], tr, out, embedding_row_bytes());
+            forward_decode_replay(I, I.decode_replay[steps.size() > 1 ? 1 : 0], steps, tr, out, embedding_row_bytes());
             commit_forward(steps);
             return;
         }
@@ -2727,10 +2791,10 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
 void Qwen35::drop_replays(const kv_cache::SequenceKv* only) const {
     {
         const std::lock_guard<std::mutex> lk(impl_->replay_mu);
-        if (impl_->decode_replay && (only == nullptr || impl_->decode_replay->kv == only)) {
-            impl_->decode_replay.reset();
-            impl_->replay_kept.store(false, std::memory_order_relaxed);
+        for (auto& slot : impl_->decode_replay) {
+            if (slot && (only == nullptr || slot->binds(only))) slot.reset();
         }
+        note_decode_kept(*impl_);
     }
     const std::lock_guard<std::mutex> lk(impl_->mtp_replay_mu);
     for (auto& slot : impl_->mtp_replay) {

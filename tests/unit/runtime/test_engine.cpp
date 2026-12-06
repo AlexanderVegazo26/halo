@@ -1053,7 +1053,7 @@ TEST_F(VulkanEngine, ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTic
         last_replayed = s.replay_replayed;
     }
     EXPECT_EQ(plain->stats().replay_recorded + plain->stats().replay_replayed, 0u) << "replay off counts nothing";
-    // Concurrent sequences (overlap is likely, not forced): whatever mix of batched ticks (never the kept shape) and
+    // Concurrent sequences (overlap is likely, not forced): whatever mix of batched ticks (a kept shape since slice 3g-i) and
     // lone decode steps they get, each must match its solo greedy output.
     const Toks p0 = prompt("p0");
     const Toks p1 = prompt("p1");

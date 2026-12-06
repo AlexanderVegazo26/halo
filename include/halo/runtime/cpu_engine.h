@@ -121,9 +121,10 @@ struct CpuEngineOptions {
     /// with HALO_KV_FP16 / HALO_KV_TYPE=f16|q8 engine creation fails with Error(Config).
     std::optional<bool> mtp_tree;
     /// Keep and replay the plain decode step's recording (next.md step 4 slice 3c; Qwen35Options::replay_form +
-    /// replay_decode): a decode tick of one sequence, one token, no drafts, rewrites the recording's token /
-    /// position / ring words and replays it instead of recording the forward again. Greedy output is bit for bit
-    /// the same; only steps outside that shape (prefill, batches, MTP verify, sampling) record as before. The kept
+    /// replay_decode): a greedy decode or verify tick (one sequence or the same batch of several, slice 3g-i)
+    /// rewrites the recording's token / position / ring words and replays it instead of recording the forward
+    /// again. Greedy output is bit for bit the same; every member of a batch must have the kept shape (see
+    /// Qwen35Options::replay_decode: e.g. a prefilling or sampled member sends the whole tick down the plain path). The kept
     /// recording is dropped whenever a sequence retires. nullopt = the HALO_REPLAY_DECODE=1 env flag (read once,
     /// default off). CPU and Vulkan backends only: on HIP engine creation fails with Error(Config).
     std::optional<bool> replay_decode;

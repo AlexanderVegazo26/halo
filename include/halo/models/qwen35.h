@@ -255,18 +255,20 @@ struct Qwen35Options {
     /// construction otherwise: HIP refuses the replay forms).
     bool replay_form = false;
     /// next.md step 4 slice 3b (opt-in: CpuEngineOptions::replay_decode / HALO_REPLAY_DECODE; needs replay_form, Error(Api) at construction
-    /// otherwise): forward() keeps the recording of its last decode step of one sequence (linear rows: a plain
-    /// decode step, R = 1, or an MTP verify step, R = k + 1 with its rollback slots (slice 3d); Argmax of every row
-    /// in order, hidden rows optional, no prefill, no tree, no layer capture, the recurrent GDN path) with every
-    /// per-step buffer at a fixed address, and runs the next step of the same shape (rows, rollback slots,
-    /// want_hidden) by rewriting its token, position and ring live words in place (Backend::refresh_step_input) and
-    /// replaying it (Stream::replay()) while the sequence, its KV pool and its block table (same blocks storage,
-    /// same length) are the recorded ones; any other step re-records (CPU streams never replay, so there every
+    /// otherwise): forward() keeps the recording of its last decode step of one sequence or a batch of several
+    /// (slice 3g-i; per sequence linear rows: a plain decode step, R = 1, or an MTP verify step, R = k + 1 with its
+    /// rollback slots (slice 3d); Argmax of every row in order, hidden rows optional, no prefill, no tree, no layer
+    /// capture, the recurrent GDN path) with every per-step buffer at a fixed address, and runs the next step of the
+    /// same shape (the same sequences in the same order, each with the same rows, rollback slots and want_hidden) by
+    /// rewriting every sequence's token, position and ring live words in place (Backend::refresh_step_input) and
+    /// replaying it (Stream::replay()) while every sequence, its KV pool and its block table (same blocks storage,
+    /// same length) are the recorded ones; any other step re-records (a lone sequence's step and a batch keep
+    /// separate recordings, so alternating between them evicts neither) (CPU streams never replay, so there every
     /// step re-records). The fused draft + verify tick (mtp_draft_chain_verify) has its own kept recording (below). Results, state and
     /// StepResult::cost are bit for bit the plain forward's. The kept recording binds the sequence's KV pool and
-    /// GDN slab; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a new state at a
-    /// destroyed one's address re-records instead of replaying. drop_replays() frees the kept recording and its
-    /// buffers (e.g. when the sequence ends).
+    /// GDN slab of every sequence; it is matched by their storage ids (KvPool::storage_id, GdnState::storage_id), so a
+    /// new state at a destroyed one's address re-records instead of replaying. drop_replays() frees the kept
+    /// recording and its buffers (e.g. when one of its sequences ends).
     /// Slice 3d-ii-b: mtp_forward() keeps two more recordings beside it (draft and verify alternate every tick), one
     /// for one-row steps and one for longer ones: its last step of one sequence with host hidden rows and the Argmax
     /// of one row (the per-depth Speculator's drafts: the depth-1 catch-up + draft and every deeper one-row draft),
@@ -351,8 +353,8 @@ public:
     [[nodiscard]] ReplayStats replay_stats() const noexcept;
     /// Drops the kept decode and MTP draft recordings and their buffers (Qwen35Options::replay_decode; a no-op
     /// otherwise), e.g. when the sequence it last decoded ends. With `only` set, drops each only when it was recorded
-    /// for that KV (a trunk SequenceKv names the decode recording, an MTP one the draft recording; another
-    /// sequence's recordings stay).
+    /// for that KV (a trunk SequenceKv names the decode recording, also a batch's that holds it; an MTP one the draft
+    /// recording; other sequences' recordings stay).
     void drop_replays(const kv_cache::SequenceKv* only = nullptr) const;
     /// Drops every kept MTP draft recording (Qwen35Options::replay_decode slice 3d-ii-b; a no-op otherwise), e.g.
     /// when a sequence retires or loses its MTP KV: the next draft step records afresh.

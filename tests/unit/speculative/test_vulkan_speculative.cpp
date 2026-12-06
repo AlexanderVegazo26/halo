@@ -729,6 +729,180 @@ TEST_F(VulkanSpec, ReplayedVerifyForwardsAreBitwiseThePlainForwardOnEveryRow) {
     EXPECT_TRUE(qr->gdn.snapshot().data == qp->gdn.snapshot().data) << "GDN recurrent/conv state differs";
 }
 
+// next.md step 4 slice 3g-i: a batch of several sequences' linear decode rows (plain decode R = 1 beside MTP verify
+// steps R = k + 1 with rollback slots, hidden rows on some) keeps one recording for the whole batch and replays it
+// while the same sequences come in the same order with the same keys. Each key field changes alone after a
+// replayable step (the batch order, one sequence's row count, rollback slots and want_hidden, the batch size both
+// ways), so a key check that missed one would replay the wrong recording; tokens change every step, the verify rows
+// are rolled back by a cycling count (positions and ring live slots move per sequence), and each table grows every
+// 16 rows.
+// Every row's argmax token and logit bits, every sequence's hidden rows, StepResult::cost and the final KV / GDN
+// state of every sequence must equal the plain model's; the repeated batch must replay, and drop_replays() of any
+// sequence in the kept batch frees it.
+TEST_F(VulkanSpec, ReplayedBatchedDecodeStepsAreBitwiseThePlainForward) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    constexpr std::size_t n_seq = 3;
+    std::array<std::unique_ptr<SequenceState>, n_seq> qp, qr;
+    for (std::size_t i = 0; i < n_seq; ++i) {
+        qp[i] = plain.seq();
+        qr[i] = rep.seq();
+    }
+    struct Drop {  // the kept recording binds qr: drop it before they go, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const auto vocab = static_cast<std::size_t>(plain.model->n_vocab());
+    std::array<std::int32_t, n_seq> next{};
+    {
+        Toks p2 = prompt("p1");
+        std::reverse(p2.begin(), p2.end());
+        const std::array<Toks, n_seq> prompts{prompt("p0"), prompt("p1"), p2};
+        for (std::size_t i = 0; i < n_seq; ++i) {
+            const std::array<std::size_t, 1> last{prompts[i].size() - 1};
+            hm::SeqStep s;
+            s.tokens = prompts[i];
+            s.logit_rows = last;
+            s.prefill = true;
+            hm::StepResult op, orr;
+            s.kv = &qp[i]->kv;
+            s.gdn = &qp[i]->gdn;
+            plain.model->forward(std::vector{s}, op);
+            s.kv = &qr[i]->kv;
+            s.gdn = &qr[i]->gdn;
+            rep.model->forward(std::vector{s}, orr);
+            next[i] = op.seqs.at(0).argmax.at(0).index;
+            ASSERT_EQ(orr.seqs.at(0).argmax.at(0).index, next[i]) << "prefill argmax of sequence " << i;
+        }
+    }
+    struct Member {
+        std::size_t seq, rows, slots;
+        bool hidden;
+        bool operator==(const Member&) const = default;
+    };
+    // Mostly [0: plain decode, 1: R = 3 verify with hidden]; five entries per 24 change one key field alone. The
+    // three-sequence batch runs long enough to replay, so the two-sequence step after it meets a replayable recording
+    // of more sequences than it brings (a key check that only compared the shared prefix would replay it).
+    constexpr std::size_t n_main = 73;  // ends on the default batch
+    const auto batch_of = [&](std::size_t i) -> std::vector<Member> {
+        const Member a{0, 1, 0, false}, b{1, 3, 3, true};
+        if (i >= n_main) {  // lone ticks of sequence 2 between batches of [1, 0]
+            return i % 2 == 0 ? std::vector<Member>{{2, 1, 0, false}} : std::vector<Member>{b, a};
+        }
+        switch (i % 24) {
+            case 5: return {b, a};                                  // the order alone
+            case 9: return {{0, 1, 0, true}, b};                    // sequence 0's want_hidden alone
+            case 13: return {a, {1, 2, 2, true}};                   // sequence 1's row count (and its slots)
+            case 17: return {a, {1, 3, 0, true}};                   // sequence 1's rollback slots alone
+            case 21:
+            case 22:
+            case 23: return {a, b, {2, 2, 2, false}};               // a third sequence joins for 3 steps (replays)
+            default: return {a, b};
+        }
+    };
+    const hm::ReplayStats before = rep.model->replay_stats();
+    // Then lone and batched ticks alternate (a request joining and leaving every tick): the lone step and the batch
+    // keep separate recordings, so after each has recorded both replay instead of evicting each other.
+    constexpr std::size_t n_alt = 16, n_steps = n_main + n_alt;
+    std::uint64_t alt_replayed = 0;
+    for (std::size_t i = 0; i < n_steps; ++i) {
+        const std::vector<Member> batch = batch_of(i);
+        std::string what = "batched step " + std::to_string(i) + ":";
+        for (const Member& m : batch) {
+            what += " [seq " + std::to_string(m.seq) + " R " + std::to_string(m.rows) + " slots " + std::to_string(m.slots) +
+                    (m.hidden ? " hidden" : "") + " at length " + std::to_string(qp[m.seq]->length()) + "]";
+        }
+        SCOPED_TRACE(what);
+        std::vector<Toks> toks(batch.size());
+        std::vector<std::vector<std::size_t>> rows(batch.size());
+        std::vector<hm::SeqStep> sp(batch.size()), sr(batch.size());
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            const Member& m = batch[bi];
+            toks[bi].push_back(next[m.seq]);
+            for (std::size_t j = 1; j < m.rows; ++j) {
+                toks[bi].push_back(static_cast<std::int32_t>((static_cast<std::size_t>(next[m.seq]) * 7 + j * 13 + i * 5 + m.seq * 3) % vocab));
+            }
+            for (std::size_t j = 0; j < m.rows; ++j) rows[bi].push_back(j);
+            for (auto* v : {&sp, &sr}) {
+                hm::SeqStep& s = (*v)[bi];
+                s.tokens = toks[bi];
+                s.logit_rows = rows[bi];
+                s.want_hidden = m.hidden;
+                s.n_state_slots = m.slots;
+                s.gdn_path = hm::GdnPath::Recurrent;
+            }
+            sp[bi].kv = &qp[m.seq]->kv;
+            sp[bi].gdn = &qp[m.seq]->gdn;
+            sr[bi].kv = &qr[m.seq]->kv;
+            sr[bi].gdn = &qr[m.seq]->gdn;
+        }
+        hm::StepResult op, orr;
+        plain.model->forward(sp, op);
+        const hm::ReplayStats s0 = rep.model->replay_stats();
+        rep.model->forward(sr, orr);
+        const hm::ReplayStats s1 = rep.model->replay_stats();
+        EXPECT_EQ(s1.recorded + s1.replayed, s0.recorded + s0.replayed + 1) << "the batch must go through the kept recording";
+        if (i > 0 && i < n_main && batch_of(i - 1) != batch) {
+            EXPECT_EQ(s1.recorded, s0.recorded + 1) << "a changed batch key must re-record, not replay";
+        }
+        if (i >= n_main) alt_replayed += s1.replayed - s0.replayed;
+        ASSERT_EQ(orr.seqs.size(), batch.size());
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            const Member& m = batch[bi];
+            SCOPED_TRACE("sequence " + std::to_string(m.seq) + " at batch position " + std::to_string(bi));
+            ASSERT_EQ(orr.seqs[bi].argmax.size(), op.seqs.at(bi).argmax.size()) << "argmax rows";
+            for (std::size_t j = 0; j < m.rows; ++j) {
+                const auto& a = op.seqs[bi].argmax[j];
+                const auto& b = orr.seqs[bi].argmax[j];
+                EXPECT_EQ(b.index, a.index) << "row " << j << " argmax token (fed " << toks[bi][j] << ")";
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                    << "row " << j << " argmax logit bits, replay_decode " << b.value << " vs plain " << a.value;
+            }
+            EXPECT_EQ(orr.seqs[bi].hidden.size(), op.seqs[bi].hidden.size()) << "hidden rows";
+            EXPECT_TRUE(orr.seqs[bi].hidden == op.seqs[bi].hidden) << "the hidden rows differ from the plain model's";
+        }
+        EXPECT_EQ(orr.cost.kv_bytes, op.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+        EXPECT_EQ(orr.cost.activation_bytes, op.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+        EXPECT_EQ(orr.cost.total(), op.cost.total()) << "StepResult::cost.total()";
+        EXPECT_EQ(orr.cost.weight_passes, op.cost.weight_passes) << "StepResult::cost.weight_passes";
+        // The Speculator's commit per verify sequence: keep 1..R rows (cycling per sequence), continue from the last
+        // kept row's argmax; a plain decode row keeps its one row.
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            const Member& m = batch[bi];
+            const std::size_t kept = m.slots > 0 ? 1 + (i + m.seq) % m.rows : m.rows;
+            for (SequenceState* q : {qp[m.seq].get(), qr[m.seq].get()}) {
+                q->kv.truncate(q->kv.length() - m.rows + kept);
+                if (m.slots > 0) q->gdn.commit_rows_kept(m.rows, kept);
+            }
+            next[m.seq] = op.seqs[bi].argmax[kept - 1].index;
+        }
+    }
+    const hm::ReplayStats st = rep.model->replay_stats();
+    const std::uint64_t rec = st.recorded - before.recorded, played = st.replayed - before.replayed;
+    EXPECT_EQ(rec + played, n_steps) << "every batched decode step goes through the kept recording";
+    // Per 24 steps 5 change the key and 5 step back (a key change records twice: its first recording allocates the
+    // buffers whose size changed, zero-filled, so it is not replayable); the tables grow every ~8 steps.
+    EXPECT_GE(played, n_steps / 6) << "the repeated batch should replay between changes; recorded " << rec;
+    // 16 alternating ticks: each slot records twice at first, then a table growth now and then re-records one.
+    EXPECT_GE(alt_replayed, n_alt / 2) << "alternating lone and batched ticks must replay their own recordings";
+    EXPECT_TRUE(st.kept) << "the last batch's recording must be kept";
+    // The kept lone recording is sequence 2's, the kept batch [1, 0].
+    rep.model->drop_replays(&qr[2]->kv);
+    EXPECT_TRUE(rep.model->replay_stats().kept) << "drop_replays(the lone sequence) must keep the batch's recording";
+    rep.model->drop_replays(&qr[0]->kv);
+    EXPECT_FALSE(rep.model->replay_stats().kept) << "drop_replays(the batch's second member) must free the batch's recording";
+    for (std::size_t i = 0; i < n_seq; ++i) {
+        SCOPED_TRACE("sequence " + std::to_string(i));
+        EXPECT_EQ(qr[i]->length(), qp[i]->length());
+        EXPECT_EQ(qr[i]->gdn.live(), qp[i]->gdn.live()) << "GDN ring live slot";
+        EXPECT_TRUE(dump_kv(qr[i]->kv) == dump_kv(qp[i]->kv)) << "trunk KV rows differ from the plain model's";
+        EXPECT_TRUE(qr[i]->gdn.snapshot().data == qp[i]->gdn.snapshot().data) << "GDN recurrent/conv state differs";
+    }
+}
+
 // next.md step 4 slice 3d-ii-b at the forward level: per-depth MTP draft steps (one sequence, host hidden, the
 // Argmax of one row) through the replaying model's kept MTP recording, against the plain model. Tokens and hidden
 // rows change every step (a replay must re-read both), the MTP KV is rolled back now and then (the length word

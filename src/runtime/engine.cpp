@@ -493,8 +493,8 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
                   "opt-in; HALO_MTP_CHAIN=1 and HALO_MTP_DEVICE_HIDDEN=1 ticks of one sequence too; not "
                   "temperature > 0 yet)");
     } else if (replay_decode_) {
-        HALO_INFO("runtime", "greedy decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; not with "
-                  "temperature > 0)");
+        HALO_INFO("runtime", "greedy decode steps replay their kept recording (HALO_REPLAY_DECODE, opt-in; batches of "
+                  "the same sequences too; not with temperature > 0)");
     }
     pr.kv_dtype = kv_type == backend::KvType::F16 ? memory::DtypeSize::f16()
                   : kv_type == backend::KvType::Q8 ? memory::DtypeSize{"q8_kv", 32, 36}  // [fp32 scale | 32 x int8]
