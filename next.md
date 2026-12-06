@@ -574,10 +574,26 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     tick records twice per 16 tokens even alone (trunk and MTP block tables grow on different ticks, and the
     re-record after a key change allocates zero-filled buffers, so the next tick records once more): 8 of the 23
     batched fused ticks recorded (To measure: whether that host time matters).
-    **Next slice:** the device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says
-    batched drafting is worth it; otherwise the next unchecked code step of steps 4-6 above. Code steps of 4-6 still
-    open: keeping the trunk's hidden on the device for the MTP (step 4, a small win per the 2026-11-17 check, needs
-    `SequenceState::last_hidden` / the MTP queue / checkpoints on the device).
+    **Done 2026-12-06, the trunk hidden on the device, model side (slice 1 of "keep the MTP hidden state on the
+    device" above):** `SeqStep::want_hidden_device` keeps every row of a trunk step's output-normed hidden in a fresh
+    device Buffer (`SeqOutput::hidden_device`, rows x n_embd, one D2D copy recorded into the forward, no download), and
+    `MtpStep::hidden_device` now takes several rows (a buffer of >= rows x n_embd; `mtp_draft_chain*` still one row).
+    Neither goes through a replay_decode recording: a trunk step with it takes the plain path (`decode_replay_shape`,
+    so the whole batch and a fused tick's verify do), and so does an MTP step with several device rows.
+    VulkanSpec.TrunkDeviceHiddenRowsFeedTheMtpBitwiseLikeTheHostRows: a 9-row prompt, one-row decode steps, 3-row
+    verify-shaped steps and a 2-sequence batch (3 + 2 rows) fed through the device rows on a replay_decode model equal
+    the plain model fed through the host rows bit for bit (device rows = host rows, trunk and MTP argmax tokens and
+    logit bits, MTP hidden rows and cost, trunk and MTP KV), no kept recording is touched, a too-small buffer is
+    refused. Hand mutants (one row copied, the last row copied, batch row offsets dropped on either side, device steps
+    allowed to replay) all fail it; the relaxed size check survives because the backend's copy bounds check still
+    refuses the step (~/.cache/halo-loop/q65trunkdev/mutants.py). The Speculator does not use it yet (tok/s not measured).
+    **Next slice:** the Speculator side: carry `SequenceState::last_hidden` / `mtp_queue_hidden` as device rows on
+    Vulkan (host copies only where checkpoints and the engine's prefix cache need them), set `want_hidden_device` on
+    the verify / prefill steps and feed the MTP depth-1 catch-up from them. Caveat from the slice-1 review: today such
+    a verify loses its replay_decode recording (the step takes the plain path), so the Speculator slice must first give
+    the kept trunk recordings a fixed device hidden buffer (as MTP slot 2 has) or it trades a ~20 KiB memcpy per row
+    for a full re-record per tick. Also open: the device-hidden depths of a batch (one fixed buffer per batch row) if
+    3g-ii's measurement says batched drafting is worth it.
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -770,6 +786,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   Slice 3g-iii, batched fused chain ticks replay (2026-12-06): same concurrent-request run with `HALO_MTP_CHAIN=1`:
   `EngineStats::replay_chain_replayed` against `replay_chain_recorded` and host time per fused tick, with and without
   `HALO_REPLAY_DECODE=1`.
+  Trunk hidden on the device, model side (2026-12-06): nothing to measure until the Speculator sets
+  `SeqStep::want_hidden_device` (next slice).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

@@ -1586,6 +1586,14 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
             }
             st.download(Impl::rows_at(hbuf, seqs[si].r0, E), h);
         }
+        if (s.want_hidden_device) {
+            // Every row stays on the device for the MTP (MtpStep::hidden_device): one D2D copy into a Buffer that
+            // outlives this call, instead of a download here and an upload there. Never a kept recording
+            // (decode_replay_shape), so a fresh buffer per step.
+            const std::size_t bytes = seqs[si].n * E * kF32;
+            o.hidden_device = std::shared_ptr<Buffer>(I.be->allocate(bytes, backend::Tier::Vram));
+            I.be->copy(*st.s, backend::CopyArgs{Impl::rows_at(hbuf, seqs[si].r0, E), TensorRef::of(*o.hidden_device), bytes, {}});
+        }
         if (s.logits == LogitsMode::None) continue;
         o.argmax.resize(s.logit_rows.size());
         if (s.logits == LogitsMode::Full) o.logits.resize(s.logit_rows.size() * I.n_vocab);
@@ -1694,7 +1702,8 @@ bool decode_replay_shape(const Impl& I, std::span<const SeqStep> steps, const Tr
         const SeqStep& s = steps[si];
         bool rows_in_order = s.logit_rows.size() == s.tokens.size();
         for (std::size_t j = 0; rows_in_order && j < s.logit_rows.size(); ++j) rows_in_order = s.logit_rows[j] == j;
-        if (!s.tree_parents.empty() || s.prefill || s.logits != LogitsMode::Argmax || !rows_in_order || tr.gseqs[si].chunked) {
+        if (!s.tree_parents.empty() || s.prefill || s.logits != LogitsMode::Argmax || !rows_in_order || tr.gseqs[si].chunked ||
+            s.want_hidden_device) {
             return false;
         }
     }
@@ -2514,13 +2523,13 @@ void validate_mtp(const Impl& I, const kv_cache::KvLayout& want_kv, std::span<co
         check_tokens(s.tokens, I.n_vocab, "mtp_forward", si);
         check_kv(s.kv, want_kv, "mtp_forward", si);
         if (s.hidden_device) {
-            // Device-resident hidden of one row (see MtpStep::hidden_device): no host copy exists.
-            HALO_CHECK(s.hidden.empty() && s.tokens.size() == 1 && s.hidden_device->bytes() >= E * kF32 &&
+            // Device-resident hidden rows (see MtpStep::hidden_device): no host copy exists.
+            HALO_CHECK(s.hidden.empty() && s.hidden_device->bytes() >= s.tokens.size() * E * kF32 &&
                            s.hidden_device->backend() == I.be,
                        ErrorCode::Api,
-                       "mtp_forward step {}: hidden_device needs a one-row step with no host hidden and a {}-byte buffer of "
-                       "this backend",
-                       si, E * kF32);
+                       "mtp_forward step {}: hidden_device needs no host hidden and a buffer of this backend of at least {} "
+                       "bytes ({} rows)",
+                       si, s.tokens.size() * E * kF32, s.tokens.size());
         } else {
             HALO_CHECK(s.hidden.size() == s.tokens.size() * E, ErrorCode::Api, "mtp_forward step {}: {} hidden floats for {} rows",
                        si, s.hidden.size(), s.tokens.size());
@@ -2607,7 +2616,8 @@ void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, M
     } else {
         for (std::size_t si = 0; si < steps.size(); ++si) {
             if (steps[si].hidden_device) {
-                I.be->copy(*st.s, backend::CopyArgs{TensorRef::of(*steps[si].hidden_device), Impl::rows_at(hh, seqs[si].r0, E), E * kF32, {}});
+                I.be->copy(*st.s, backend::CopyArgs{TensorRef::of(*steps[si].hidden_device), Impl::rows_at(hh, seqs[si].r0, E),
+                                                    seqs[si].n * E * kF32, {}});
             } else {
                 I.be->upload(*st.s, Impl::rows_at(hh, seqs[si].r0, E), std::as_bytes(steps[si].hidden));
             }
@@ -2759,8 +2769,8 @@ namespace {
 
 /// The kept MTP slot of this validated step under Qwen35Options::replay_decode, or -1: one sequence, the argmax of
 /// one row (a per-depth draft: the depth-1 catch-up + draft, or a deeper one-row draft), optionally its host and/or
-/// device hidden out. Host hidden rows in: slot 0 (one row) or 1 (several); a device hidden in (one row,
-/// validate_mtp): slot 2, which mtp_forward takes only when that buffer is the model's own Impl::mtp_dev_hidden.
+/// device hidden out. Host hidden rows in: slot 0 (one row) or 1 (several); a device hidden in of one row:
+/// slot 2 (several device rows: the plain path), which mtp_forward takes only when that buffer is the model's own Impl::mtp_dev_hidden.
 /// Slice 3g-ii: a batch of several sequences, each with host hidden rows in, no device hidden out and the argmax of
 /// one row (the per-depth Speculator's batched drafts): slot 3 when every member has one row (depths >= 2), 4 when
 /// some member brings a catch-up of several (depth 1), so a tick's depths don't evict each other (one fixed device
@@ -2778,7 +2788,9 @@ int mtp_replay_slot(const Impl& I, std::span<const MtpStep> steps) {
     }
     const MtpStep& s = steps[0];
     if (s.logits != LogitsMode::Argmax || s.logit_rows.size() != 1 || s.first_position < 0) return -1;
-    if (s.hidden_device) return 2;
+    // Several device rows: the plain path (explicit; mtp_dev_hidden_for would refuse them too, since the model's own
+    // buffer holds one row).
+    if (s.hidden_device) return s.tokens.size() == 1 ? 2 : -1;
     return s.tokens.size() == 1 ? 0 : 1;
 }
 

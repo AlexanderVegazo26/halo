@@ -1452,6 +1452,182 @@ TEST_F(VulkanSpec, ReplayedDeviceHiddenMtpDraftsAreBitwiseThePlainMtpForward) {
     }
 }
 
+// next.md step 4, the trunk's hidden on the device for the MTP (model side): a trunk step with
+// SeqStep::want_hidden_device keeps every row's output-normed hidden in a device Buffer (rows x n_embd), and an
+// MtpStep::hidden_device of several rows reads them from there. A prompt (9 rows), one-row decode steps and 3-row
+// verify-shaped steps on a replay_decode model fed through the device rows must equal the plain model fed through
+// the host rows bit for bit: the downloaded device rows equal the host hidden rows, every trunk and MTP argmax
+// token and logit bits, the trunk KV and the MTP KV. Steps that keep a device hidden, and MTP steps with several
+// device rows, never touch the kept recordings (the plain path records them); a too-small buffer is refused.
+TEST_F(VulkanSpec, TrunkDeviceHiddenRowsFeedTheMtpBitwiseLikeTheHostRows) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel host(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel dev(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    ASSERT_TRUE(host.model->has_mtp()) << "the tiny model needs its MTP block for this test";
+    auto qh = host.seq(), qd = dev.seq();
+    struct Drop {  // in case anything was kept: drop it before qd goes
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*dev.model};
+    if (!qh->mtp_kv || !qd->mtp_kv) GTEST_FAIL() << "the sequences need an MTP KV";
+    const std::size_t E = host.model->n_embd();
+    const auto vocab = static_cast<std::size_t>(host.model->n_vocab());
+    const hm::ReplayStats before = dev.model->replay_stats();
+    std::int32_t next = 0;
+    // One trunk step of `toks` then one MTP step over the same rows on both models.
+    const auto tick = [&](const Toks& toks, bool prefill, bool also_host_rows) {
+        const std::size_t n = toks.size();
+        SCOPED_TRACE(std::to_string(n) + "-row step at length " + std::to_string(qh->kv.length()) + (prefill ? " (prompt)" : ""));
+        std::vector<std::size_t> rows(prefill ? 1 : n);
+        for (std::size_t j = 0; j < rows.size(); ++j) rows[j] = prefill ? n - 1 : j;
+        hm::SeqStep s;
+        s.tokens = toks;
+        s.logit_rows = rows;
+        s.logits = hm::LogitsMode::Argmax;
+        s.prefill = prefill;
+        hm::StepResult th, td;
+        s.kv = &qh->kv;
+        s.gdn = &qh->gdn;
+        s.want_hidden = true;
+        host.model->forward(std::vector{s}, th);
+        s.kv = &qd->kv;
+        s.gdn = &qd->gdn;
+        s.want_hidden = also_host_rows;
+        s.want_hidden_device = true;
+        dev.model->forward(std::vector{s}, td);
+        ASSERT_EQ(td.seqs.at(0).argmax.size(), th.seqs.at(0).argmax.size());
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            EXPECT_EQ(td.seqs[0].argmax[j].index, th.seqs[0].argmax[j].index) << "trunk argmax of logit row " << rows[j];
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(td.seqs[0].argmax[j].value), std::bit_cast<std::uint32_t>(th.seqs[0].argmax[j].value))
+                << "trunk logit bits of row " << rows[j];
+        }
+        EXPECT_EQ(th.seqs[0].hidden_device, nullptr) << "no device hidden unless asked";
+        ASSERT_NE(td.seqs[0].hidden_device, nullptr) << "want_hidden_device must hand out a device buffer";
+        ASSERT_GE(td.seqs[0].hidden_device->bytes(), n * E * sizeof(float)) << "the device buffer holds every row";
+        EXPECT_TRUE(read_dev(*dev.be, *td.seqs[0].hidden_device, n * E) == th.seqs[0].hidden)
+            << "the device hidden rows differ from the host hidden rows";
+        if (also_host_rows) {
+            EXPECT_TRUE(td.seqs[0].hidden == th.seqs[0].hidden) << "want_hidden next to want_hidden_device";
+        } else {
+            EXPECT_TRUE(td.seqs[0].hidden.empty()) << "no host rows unless want_hidden";
+        }
+        next = th.seqs[0].argmax.back().index;
+        // The MTP over the same rows: row i embeds the token after row i and reads row i's hidden.
+        Toks mt(toks.begin() + 1, toks.end());
+        mt.push_back(next);
+        const std::array<std::size_t, 1> last{n - 1};
+        hm::MtpStep m;
+        m.tokens = mt;
+        m.logit_rows = last;
+        m.first_position = static_cast<std::int32_t>(qh->mtp_kv->length()) + 1;
+        m.want_hidden = true;
+        hm::StepResult mh, md;
+        m.kv = &*qh->mtp_kv;
+        m.hidden = th.seqs[0].hidden;
+        host.model->mtp_forward(std::vector{m}, mh);
+        m.kv = &*qd->mtp_kv;
+        m.hidden = {};
+        m.hidden_device = td.seqs[0].hidden_device;
+        dev.model->mtp_forward(std::vector{m}, md);
+        EXPECT_EQ(md.seqs.at(0).argmax.at(0).index, mh.seqs.at(0).argmax.at(0).index) << "MTP draft (fed " << str(mt) << ")";
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(md.seqs[0].argmax[0].value), std::bit_cast<std::uint32_t>(mh.seqs[0].argmax[0].value))
+            << "MTP draft logit bits";
+        EXPECT_TRUE(md.seqs[0].hidden == mh.seqs[0].hidden) << "MTP hidden rows";
+        EXPECT_EQ(md.cost.total(), mh.cost.total()) << "MTP StepResult::cost";
+    };
+    Toks prompt(9);
+    for (std::size_t j = 0; j < prompt.size(); ++j) prompt[j] = static_cast<std::int32_t>((j * 131 + 17) % vocab);
+    tick(prompt, true, false);
+    for (std::size_t t = 0; t < 6 && !HasFatalFailure(); ++t) {
+        if (t % 3 == 2) {
+            tick(Toks{next, static_cast<std::int32_t>((t * 7 + 5) % vocab), static_cast<std::int32_t>((t * 13 + 2) % vocab)}, false,
+                 t == 5);
+        } else {
+            tick(Toks{next}, false, t == 1);
+        }
+    }
+    const hm::ReplayStats after = dev.model->replay_stats();
+    EXPECT_EQ(after.recorded + after.replayed, before.recorded + before.replayed)
+        << "a trunk step that keeps a device hidden must take the plain path";
+    EXPECT_EQ(after.mtp_recorded + after.mtp_replayed, before.mtp_recorded + before.mtp_replayed)
+        << "an MTP step with device hidden rows from the trunk must take the plain path";
+    EXPECT_TRUE(dump_kv(qd->kv) == dump_kv(qh->kv)) << "trunk KV rows differ";
+    EXPECT_TRUE(dump_kv(*qd->mtp_kv) == dump_kv(*qh->mtp_kv)) << "MTP KV rows differ";
+    // A device buffer shorter than the step's rows is refused before anything runs.
+    {
+        std::vector<float> h(E, 0.5F);
+        const Toks two{3, 4};
+        const std::array<std::size_t, 1> r1{1};
+        hm::MtpStep m;
+        m.tokens = two;
+        m.logit_rows = r1;
+        m.first_position = static_cast<std::int32_t>(qd->mtp_kv->length()) + 1;
+        m.kv = &*qd->mtp_kv;
+        m.hidden_device = dev_of(*dev.be, h);
+        const std::size_t len = qd->mtp_kv->length(), blocks = qd->mtp_kv->blocks().size();
+        hm::StepResult o;
+        EXPECT_THROW(dev.model->mtp_forward(std::vector{m}, o), halo::Error) << "one row of hidden for a 2-row MTP step";
+        EXPECT_EQ(qd->mtp_kv->length(), len) << "a refused step leaves the MTP KV length alone";
+        EXPECT_EQ(qd->mtp_kv->blocks().size(), blocks) << "a refused step reserves no MTP KV blocks";
+    }
+    // A batch: two sequences in one trunk forward (3 and 2 rows), each keeping its own rows on the device, then one
+    // MTP batch reading each sequence's buffer into its own rows; against the same batch over the host rows.
+    {
+        auto ha = host.seq(), hb2 = host.seq(), da = dev.seq(), db = dev.seq();
+        if (!ha->mtp_kv || !hb2->mtp_kv || !da->mtp_kv || !db->mtp_kv) GTEST_FAIL() << "the batch sequences need an MTP KV";
+        const Toks ta{5, 9, 14}, tb{21, 2};
+        const std::array<std::size_t, 1> la{2}, lb{1};
+        const auto trunk = [&](SequenceState& q, const Toks& t, std::span<const std::size_t> r, bool device) {
+            hm::SeqStep s;
+            s.tokens = t;
+            s.kv = &q.kv;
+            s.gdn = &q.gdn;
+            s.logit_rows = r;
+            s.want_hidden = !device;
+            s.want_hidden_device = device;
+            return s;
+        };
+        hm::StepResult th, td;
+        host.model->forward(std::vector{trunk(*ha, ta, la, false), trunk(*hb2, tb, lb, false)}, th);
+        dev.model->forward(std::vector{trunk(*da, ta, la, true), trunk(*db, tb, lb, true)}, td);
+        ASSERT_EQ(td.seqs.size(), 2U);
+        for (std::size_t i = 0; i < 2; ++i) {
+            ASSERT_NE(td.seqs[i].hidden_device, nullptr) << "batch sequence " << i << ": device hidden";
+            EXPECT_TRUE(read_dev(*dev.be, *td.seqs[i].hidden_device, th.seqs[i].hidden.size()) == th.seqs[i].hidden)
+                << "batch sequence " << i << ": its own device rows must equal its host rows";
+        }
+        const Toks ma{9, 14, th.seqs[0].argmax.at(0).index}, mb{2, th.seqs[1].argmax.at(0).index};
+        const auto mtp = [&](SequenceState& q, const Toks& t, std::span<const std::size_t> r, const hm::StepResult& tr, std::size_t i,
+                             bool device) {
+            hm::MtpStep m;
+            m.tokens = t;
+            m.kv = &*q.mtp_kv;
+            m.first_position = 1;
+            m.logit_rows = r;
+            m.want_hidden = true;
+            if (device) {
+                m.hidden_device = tr.seqs[i].hidden_device;
+            } else {
+                m.hidden = tr.seqs[i].hidden;
+            }
+            return m;
+        };
+        hm::StepResult mh, md;
+        host.model->mtp_forward(std::vector{mtp(*ha, ma, la, th, 0, false), mtp(*hb2, mb, lb, th, 1, false)}, mh);
+        dev.model->mtp_forward(std::vector{mtp(*da, ma, la, td, 0, true), mtp(*db, mb, lb, td, 1, true)}, md);
+        for (std::size_t i = 0; i < 2; ++i) {
+            EXPECT_EQ(md.seqs.at(i).argmax.at(0).index, mh.seqs.at(i).argmax.at(0).index) << "batch sequence " << i << ": MTP draft";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(md.seqs[i].argmax[0].value), std::bit_cast<std::uint32_t>(mh.seqs[i].argmax[0].value))
+                << "batch sequence " << i << ": MTP draft logit bits";
+            EXPECT_TRUE(md.seqs[i].hidden == mh.seqs[i].hidden) << "batch sequence " << i << ": MTP hidden rows";
+        }
+        EXPECT_TRUE(dump_kv(*da->mtp_kv) == dump_kv(*ha->mtp_kv)) << "batch sequence 0: MTP KV rows";
+        EXPECT_TRUE(dump_kv(*db->mtp_kv) == dump_kv(*hb2->mtp_kv)) << "batch sequence 1: MTP KV rows";
+    }
+}
+
 // next.md step 4 slice 3e-ii at the forward level: fused draft + verify ticks (mtp_draft_chain_verify of one
 // sequence, host hidden) through the replaying model's kept chain recording, against the plain model's fused tick.
 // The tokens, hidden rows and lengths change every tick (a replay must re-read every word), the trunk and MTP KVs are

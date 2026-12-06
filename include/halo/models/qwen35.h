@@ -134,6 +134,13 @@ struct SeqStep {
     /// the same row decoded alone, which greedy speculative decoding relies on (a verify of 9 rows,
     /// or several sequences' rows in one forward, would otherwise exceed the GEMM's 8-vector gate).
     bool prefill = false;
+    /// Keep the final output-normed hidden of EVERY row of this step on the device (SeqOutput::hidden_device: a fresh
+    /// Buffer of rows x n_embd fp32, row i at i * n_embd): one device copy recorded into the forward, no download,
+    /// so the rows can feed an MtpStep::hidden_device directly. Independent of want_hidden (the host download). A
+    /// step that sets it never goes through a Qwen35Options::replay_decode recording (the plain path records it, and
+    /// a batch with such a step takes the plain path for every sequence). The buffer is allocated per step (rows x
+    /// n_embd x 4 bytes of VRAM: a long prompt's rows too), so a caller short on memory keeps it to decode steps.
+    bool want_hidden_device = false;
 };
 
 /// One sequence of an MTP step (D-005): row i = MTP(embed(tokens[i]), hidden[i]) at RoPE
@@ -146,9 +153,11 @@ struct MtpStep {
     std::span<const std::size_t> logit_rows;
     LogitsMode logits = LogitsMode::Argmax;
     bool want_hidden = false;              ///< post shared_head_norm hidden of every row
-    /// Device-resident hidden for a ONE-row step: a Buffer of >= n_embd fp32 that an earlier
-    /// mtp_forward on this same backend returned in SeqOutput::hidden_device. When set, `hidden`
-    /// must be empty and nothing is uploaded (the row is copied device-side, in stream order).
+    /// Device-resident hidden: a Buffer of >= rows x n_embd fp32 (row i at i * n_embd) on this same backend, e.g.
+    /// the SeqOutput::hidden_device an earlier mtp_forward (one row) or trunk forward (SeqStep::want_hidden_device,
+    /// every row of that step) returned. When set, `hidden` must be empty and nothing is uploaded (the rows are
+    /// copied device-side, in stream order). Several rows: mtp_forward only (mtp_draft_chain* take one row), and
+    /// never through a Qwen35Options::replay_decode recording (the plain path).
     /// Additive: null (the default) is the host path, unchanged; the CPU backend accepts it too.
     /// Under Qwen35Options::replay_decode, passing back the model's own buffer (a kept step's
     /// SeqOutput::hidden_device) to a kept one-row step overwrites it in place with that step's hidden:
@@ -164,7 +173,8 @@ struct SeqOutput {
     std::vector<cpu::TopKEntry> argmax;  ///< one per logit row (Argmax and Full)
     std::vector<float> logits;           ///< logit_rows.size() x n_vocab (Full only)
     std::vector<float> hidden;           ///< rows x n_embd (want_hidden only)
-    /// Last hidden row as an n_embd-float device Buffer (MtpStep::want_hidden_device only). Under
+    /// Trunk forward with SeqStep::want_hidden_device: every row's hidden, rows x n_embd floats (a fresh Buffer).
+    /// MTP steps: the last hidden row as an n_embd-float device Buffer (MtpStep::want_hidden_device only). Under
     /// Qwen35Options::replay_decode a kept one-sequence step hands out the model's one fixed buffer instead of a
     /// fresh one: valid until the next kept MTP step (a step that passes it back as hidden_device overwrites it in
     /// place; any other kept step leaves it to a caller that still holds it and takes a new one, so a caller that

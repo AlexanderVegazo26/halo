@@ -20,7 +20,10 @@ using models::SeqStep;
 namespace {
 /// HALO_MTP_DEVICE_HIDDEN=1 (default off): chain the MTP hidden between draft depths on the device
 /// (MtpStep::hidden_device / want_hidden_device) instead of a download + upload per depth. The trunk
-/// hidden still round-trips through the host (it persists in the sequence / checkpoints).
+/// hidden still round-trips through the host here: the model can keep it on the device
+/// (SeqStep::want_hidden_device feeding a several-row MtpStep::hidden_device), but the Speculator keeps
+/// SequenceState::last_hidden / mtp_queue_hidden and the checkpoints on the host, and a trunk step that
+/// keeps a device hidden takes the plain (non-replay) path (next.md step 4).
 bool device_hidden_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("HALO_MTP_DEVICE_HIDDEN");
