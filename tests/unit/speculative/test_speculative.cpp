@@ -660,11 +660,12 @@ TEST_F(Spec, ReplayFormDraftChainVerifyEqualsThePlainModel) {
     }
 }
 
-// next.md step 4 slice 3e-ii on the CPU (streams never replay there): a one-sequence fused tick under
-// Qwen35Options::replay_decode records into the kept chain recording and equals the plain model's fused tick bit for
-// bit (drafts, verify rows, hidden, costs, trunk KV, GDN state, MTP KV); a two-sequence tick is not a kept shape and
-// takes the plain path; drop_mtp_replays() frees the recording.
-TEST_F(Spec, ReplayDecodeKeepsTheOneSequenceFusedTickAndMatchesThePlainModel) {
+// next.md step 4 slices 3e-ii / 3g-iii on the CPU (streams never replay there): a one-sequence fused tick and a
+// two-sequence one under Qwen35Options::replay_decode record into the kept chain recordings and equal the plain model's
+// fused tick bit for bit (drafts, verify rows, hidden, costs, trunk KV, GDN state, MTP KV); a batch with a sequence
+// that drafts nothing (an unlinked verify step, more verify than chain steps) is not a kept shape and takes the plain
+// path; drop_mtp_replays() frees the recording.
+TEST_F(Spec, ReplayDecodeKeepsTheFusedTickOfOneOrSeveralSequencesAndMatchesThePlainModel) {
     halo::models::Qwen35Options opts;
     opts.replay_form = true;
     opts.replay_decode = true;
@@ -717,8 +718,26 @@ TEST_F(Spec, ReplayDecodeKeepsTheOneSequenceFusedTickAndMatchesThePlainModel) {
         const halo::models::ReplayStats r0 = rf.replay_stats();
         const auto tf = halo::test::run_chain_verify_tick(rf, rep.in, /*fused=*/true);
         const auto tp = halo::test::run_chain_verify_tick(model(), pl.in, /*fused=*/true);
-        EXPECT_EQ(rf.replay_stats().chain_recorded, r0.chain_recorded) << "a two-sequence fused tick takes the plain path";
+        const halo::models::ReplayStats r1 = rf.replay_stats();
+        EXPECT_EQ(r1.chain_recorded, r0.chain_recorded + 1) << "a two-sequence fused tick records into the kept batch recording";
+        EXPECT_TRUE(r1.chain_kept) << "the batched fused tick leaves its recording kept";
+        EXPECT_EQ(r1.recorded + r1.mtp_recorded, r0.recorded + r0.mtp_recorded) << "the decode / MTP draft recordings stay unused";
         halo::test::expect_same_tick(tf, tp, "two-sequence fused tick vs plain model");
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            halo::test::expect_same_seq_state(*rep.s[i], *pl.s[i], dump_kv, "batched fused tick sequence " + std::to_string(i));
+        }
+        rf.drop_mtp_replays();
+        EXPECT_FALSE(rf.replay_stats().chain_kept) << "drop_mtp_replays() frees the kept batch chain recording";
+    }
+    {
+        // The middle sequence drafts nothing: its verify step has no chain link, so the tick is not a kept shape.
+        const std::array<std::pair<const char*, std::size_t>, 3> plan{{{"p0", 2}, {"p1", 0}, {"p2", 1}}};
+        Side rep = make(sr, rf, rkv, &rmtp, plan), pl = make(sp, model(), *tiny_->kv_pool, tiny_->mtp_pool.get(), plan);
+        const halo::models::ReplayStats r0 = rf.replay_stats();
+        const auto tf = halo::test::run_chain_verify_tick(rf, rep.in, /*fused=*/true);
+        const auto tp = halo::test::run_chain_verify_tick(model(), pl.in, /*fused=*/true);
+        EXPECT_EQ(rf.replay_stats().chain_recorded, r0.chain_recorded) << "a fused tick with an unlinked verify step takes the plain path";
+        halo::test::expect_same_tick(tf, tp, "fused tick with an unlinked verify step vs plain model");
     }
 }
 

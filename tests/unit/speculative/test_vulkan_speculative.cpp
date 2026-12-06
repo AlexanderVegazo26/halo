@@ -1667,6 +1667,264 @@ TEST_F(VulkanSpec, ReplayedFusedTicksAreBitwiseThePlainFusedTickOnEveryRow) {
     }
 }
 
+// next.md step 4 slice 3g-iii at the forward level: fused draft + verify ticks of a batch of several sequences
+// (mtp_draft_chain_verify, chain step i linked to verify step i, host hidden) through the replaying model's kept batch
+// chain recording, against the plain model's fused tick. Tokens, hidden rows and lengths change every tick, the trunk
+// and MTP KVs roll back as the Speculator would, the block tables grow every 16 rows, and after at least two ticks of
+// the same key (a replayable recording) one key field of one member changes alone: its first_position - MTP KV
+// length, a member swapped for another sequence, its k, the order, its want_hidden, a third member joining (and,
+// once its batch is replayable, leaving) and its depth-1 row count. Every draft, every verify row, the hidden rows, both costs and every
+// sequence's final trunk KV, GDN state and MTP KV must equal the plain model's, and a repeated batch replays. Then lone
+// ticks of sequence 2 alternate with batches of [1, 0] (each re-records the one kept recording, still bit for bit), a
+// tick whose chain steps come in the other order (chain_of {1, 0}) takes the plain path, and drop_replays frees the
+// recording only for a KV one of its members binds.
+TEST_F(VulkanSpec, ReplayedBatchedFusedTicksAreBitwiseThePlainFusedTickOnEveryRow) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    ASSERT_TRUE(plain.model->has_mtp()) << "the tiny model needs its MTP block for this test";
+    constexpr std::size_t n_seq = 3;
+    std::array<std::unique_ptr<SequenceState>, n_seq> qp, qr;
+    for (std::size_t i = 0; i < n_seq; ++i) {
+        qp[i] = plain.seq();
+        qr[i] = rep.seq();
+    }
+    struct Drop {  // the kept recordings bind qr: drop them before they go, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const std::size_t E = plain.model->n_embd();
+    const auto vocab = static_cast<std::size_t>(plain.model->n_vocab());
+    std::array<std::int32_t, n_seq> next{};
+    std::array<std::size_t, n_seq> n_rows{1, 1, 1};  // each sequence's next depth-1 rows: its previous tick's kept rows
+    {
+        Toks p2 = prompt("p1");
+        std::reverse(p2.begin(), p2.end());
+        const std::array<Toks, n_seq> prompts{prompt("p0"), prompt("p1"), p2};
+        for (std::size_t q = 0; q < n_seq; ++q) {
+            const std::array<std::size_t, 1> last{prompts[q].size() - 1};
+            hm::SeqStep s;
+            s.tokens = prompts[q];
+            s.logit_rows = last;
+            s.prefill = true;
+            hm::StepResult op, orr;
+            s.kv = &qp[q]->kv;
+            s.gdn = &qp[q]->gdn;
+            plain.model->forward(std::vector{s}, op);
+            s.kv = &qr[q]->kv;
+            s.gdn = &qr[q]->gdn;
+            rep.model->forward(std::vector{s}, orr);
+            next[q] = op.seqs.at(0).argmax.at(0).index;
+            ASSERT_EQ(orr.seqs.at(0).argmax.at(0).index, next[q]) << "prefill argmax of sequence " << q;
+            // The MTP KV one row behind the trunk (the first tick's depth 1 is x alone, at MTP position L).
+            const Toks mt(prompts[q].size() - 1, 7);
+            const std::vector<float> mh(mt.size() * E, 0.125F);
+            hm::MtpStep m;
+            m.tokens = mt;
+            m.hidden = mh;
+            m.logits = hm::LogitsMode::None;
+            m.first_position = 1;
+            hm::StepResult mo;
+            m.kv = &*qp[q]->mtp_kv;
+            plain.model->mtp_forward(std::vector{m}, mo);
+            m.kv = &*qr[q]->mtp_kv;
+            rep.model->mtp_forward(std::vector{m}, mo);
+        }
+    }
+    struct Member {
+        std::size_t seq = 0, k = 1;
+        bool hidden = false;
+        std::int32_t off = 1;  // first_position - MTP KV length (the Speculator's + 1)
+    };
+    constexpr std::size_t cycle = 27;
+    constexpr std::size_t n_main = 2 * cycle;
+    const auto batch_of = [](std::size_t i) -> std::vector<Member> {
+        const Member a{.seq = 0, .k = 3, .hidden = true}, b{.seq = 1, .k = 2}, c{.seq = 2, .k = 1, .hidden = true};
+        if (i >= n_main) return i % 2 == 0 ? std::vector<Member>{c} : std::vector<Member>{b, a};
+        switch (i % cycle) {
+            case 2: return {a, {.seq = 1, .k = 2, .off = 2}};    // sequence 1's first_position - length alone
+            case 5: return {a, c};                               // sequence 2 in sequence 1's place
+            case 8:
+            case 9: return {{.seq = 0, .k = 2, .hidden = true}, b};  // sequence 0's k alone
+            case 12: return {b, a};                              // the order alone
+            case 15: return {a, {.seq = 1, .k = 2, .hidden = true}};  // sequence 1's want_hidden alone
+            case 18:
+            case 19:
+            case 20: return {a, b, c};  // a third member joins for 3 ticks (replays), then leaves
+            default: return {a, b};     // tick 24's sequence 0 catches up 2 rows (tick 23 keeps 2)
+        }
+    };
+    // Sequence 1's verify always keeps two rows, so its depth 1 catches up 2 rows on every tick after its first and
+    // the batches that replay mix members of different depth-1 row counts. The others keep one row (every draft
+    // rejected), except sequence 0 on tick 23 of each cycle, which keeps two, so its tick-24 depth 1 changes alone.
+    const auto kept_of = [](std::size_t i, std::size_t q) {
+        return q == 1 || (i < n_main && i % cycle == 23 && q == 0) ? std::size_t{2} : std::size_t{1};
+    };
+    const hm::ReplayStats before = rep.model->replay_stats();
+    constexpr std::size_t n_alt = 16;
+    constexpr std::size_t n_ticks = n_main + n_alt + 1;  // the last tick links its chain steps in reverse order
+    using Key = std::vector<std::tuple<std::size_t, std::size_t, std::size_t, bool, std::int32_t>>;
+    std::optional<Key> last_main_key;
+    for (std::size_t i = 0; i < n_ticks; ++i) {
+        const bool permuted = i == n_ticks - 1;
+        const std::vector<Member> batch = permuted ? batch_of(0) : batch_of(i);
+        const std::size_t B = batch.size();
+        std::string what = "fused tick " + std::to_string(i) + (permuted ? " (chain steps reversed)" : "") + " batch [";
+        Key key;
+        for (const Member& mb : batch) {
+            what += "seq " + std::to_string(mb.seq) + " (k " + std::to_string(mb.k) + ", rows " + std::to_string(n_rows[mb.seq]) +
+                    (mb.hidden ? ", hidden" : "") + ", off " + std::to_string(mb.off) + ") ";
+            key.emplace_back(mb.seq, mb.k, n_rows[mb.seq], mb.hidden, mb.off);
+        }
+        SCOPED_TRACE(what + "]");
+        // Per member: its MTP and verify step (the host vectors live in these arrays for the whole tick).
+        std::vector<Toks> mts(B), vts(B);
+        std::vector<std::vector<float>> mhs(B);
+        std::vector<std::vector<std::size_t>> vrows(B);
+        std::vector<hm::MtpStep> mp(B), mr(B);
+        std::vector<hm::SeqStep> vpl(B), vre(B);
+        std::vector<std::size_t> ks(B);
+        std::vector<std::ptrdiff_t> link(B);
+        for (std::size_t j = 0; j < B; ++j) {
+            const Member& mb = batch[j];
+            const std::size_t q = mb.seq, n = n_rows[q], T = qp[q]->kv.length();
+            // The MTP KV ends n + off - 1 rows short of the trunk: depth 1's last row (x) sits at MTP position T.
+            const std::size_t mlen = T - n - static_cast<std::size_t>(mb.off - 1);
+            ASSERT_LE(mlen, qp[q]->mtp_kv->length()) << "the MTP KV of sequence " << q << " must only roll back";
+            qp[q]->mtp_kv->truncate(mlen);
+            qr[q]->mtp_kv->truncate(mlen);
+            mts[j].resize(n);
+            for (std::size_t r = 0; r + 1 < n; ++r) mts[j][r] = static_cast<std::int32_t>((i * 31 + r * 17 + q * 7 + 5) % vocab);
+            mts[j][n - 1] = next[q];
+            mhs[j].resize(n * E);
+            for (std::size_t x = 0; x < mhs[j].size(); ++x) {
+                mhs[j][x] = std::sin(0.29F * static_cast<float>(x) + 0.7F * static_cast<float>(i) + 1.3F * static_cast<float>(q));
+            }
+            vts[j].assign(mb.k + 1, 0);  // rows 1..k embed the chain's device ids
+            vts[j][0] = next[q];
+            vrows[j].resize(mb.k + 1);
+            for (std::size_t r = 0; r <= mb.k; ++r) vrows[j][r] = r;
+            hm::MtpStep m;
+            m.tokens = mts[j];
+            m.hidden = mhs[j];
+            m.first_position = static_cast<std::int32_t>(T - n + 1);
+            hm::SeqStep v;
+            v.tokens = vts[j];
+            v.logit_rows = vrows[j];
+            v.want_hidden = mb.hidden;
+            v.n_state_slots = mb.k + 1;
+            v.gdn_path = hm::GdnPath::Recurrent;
+            mp[j] = m;
+            mr[j] = m;
+            vpl[j] = v;
+            vre[j] = v;
+            mp[j].kv = &*qp[q]->mtp_kv;
+            mr[j].kv = &*qr[q]->mtp_kv;
+            vpl[j].kv = &qp[q]->kv;
+            vpl[j].gdn = &qp[q]->gdn;
+            vre[j].kv = &qr[q]->kv;
+            vre[j].gdn = &qr[q]->gdn;
+            ks[j] = mb.k;
+            link[j] = static_cast<std::ptrdiff_t>(j);
+        }
+        // Chain step c belongs to member chain_member(c): reversed on the permuted tick, linked back with chain_of.
+        const auto chain_member = [&](std::size_t c) { return permuted ? B - 1 - c : c; };
+        if (permuted) {
+            std::reverse(mp.begin(), mp.end());
+            std::reverse(mr.begin(), mr.end());
+            std::reverse(ks.begin(), ks.end());
+            for (std::size_t j = 0; j < B; ++j) link[j] = static_cast<std::ptrdiff_t>(B - 1 - j);
+        }
+        hm::StepResult dp, vp, dr, vr;
+        plain.model->mtp_draft_chain_verify(mp, ks, dp, vpl, link, vp);
+        const hm::ReplayStats r0 = rep.model->replay_stats();
+        rep.model->mtp_draft_chain_verify(mr, ks, dr, vre, link, vr);
+        const hm::ReplayStats r1 = rep.model->replay_stats();
+        if (permuted) {
+            EXPECT_EQ(r1.chain_recorded + r1.chain_replayed, r0.chain_recorded + r0.chain_replayed)
+                << "a fused tick whose chain_of is not the identity must take the plain path";
+        } else {
+            EXPECT_EQ(r1.chain_recorded + r1.chain_replayed, r0.chain_recorded + r0.chain_replayed + 1)
+                << "a kept-shape fused tick must go through the kept chain recording";
+        }
+        EXPECT_EQ(r1.recorded + r1.replayed + r1.mtp_recorded + r1.mtp_replayed,
+                  r0.recorded + r0.replayed + r0.mtp_recorded + r0.mtp_replayed)
+            << "a fused tick must not touch the decode / MTP draft recordings";
+        if (i < n_main) {
+            if (last_main_key && *last_main_key != key) {
+                EXPECT_EQ(r1.chain_recorded, r0.chain_recorded + 1) << "a new batch key must re-record the chain, not replay";
+            }
+            last_main_key = key;
+        }
+        ASSERT_EQ(dr.seqs.size(), B) << "draft results";
+        ASSERT_EQ(vr.seqs.size(), B) << "verify results";
+        for (std::size_t c = 0; c < B; ++c) {  // drafts, per chain step
+            const std::size_t j = chain_member(c), k = batch[j].k;
+            const std::string who = "chain step " + std::to_string(c) + " (sequence " + std::to_string(batch[j].seq) + ") ";
+            ASSERT_EQ(dr.seqs[c].argmax.size(), k) << who << "drafts";
+            ASSERT_EQ(dp.seqs.at(c).argmax.size(), k) << who << "plain drafts";
+            for (std::size_t d = 0; d < k; ++d) {
+                const auto& a = dp.seqs[c].argmax[d];
+                const auto& b = dr.seqs[c].argmax[d];
+                EXPECT_EQ(b.index, a.index) << who << "depth " << d + 1 << " draft id";
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                    << who << "depth " << d + 1 << " draft logit bits, replay_decode " << b.value << " vs plain " << a.value;
+            }
+        }
+        for (std::size_t j = 0; j < B; ++j) {  // verify rows, per member
+            const std::size_t k = batch[j].k;
+            const std::string who = "member " + std::to_string(j) + " (sequence " + std::to_string(batch[j].seq) + ") ";
+            ASSERT_EQ(vr.seqs[j].argmax.size(), k + 1) << who << "verify rows";
+            for (std::size_t r = 0; r <= k; ++r) {
+                const auto& a = vp.seqs.at(j).argmax.at(r);
+                const auto& b = vr.seqs[j].argmax[r];
+                EXPECT_EQ(b.index, a.index) << who << "verify row " << r << " argmax token";
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(b.value), std::bit_cast<std::uint32_t>(a.value))
+                    << who << "verify row " << r << " argmax logit bits, replay_decode " << b.value << " vs plain " << a.value;
+            }
+            EXPECT_EQ(vr.seqs[j].hidden.size(), vp.seqs[j].hidden.size()) << who << "verify hidden rows";
+            EXPECT_TRUE(vr.seqs[j].hidden == vp.seqs[j].hidden) << who << "verify hidden rows differ from the plain model's";
+        }
+        halo::test::expect_same_cost(dr.cost, dp.cost, "draft cost");
+        halo::test::expect_same_cost(vr.cost, vp.cost, "verify cost");
+        // The Speculator's commit: keep 1 or 2 rows, continue from the last kept row's argmax.
+        for (std::size_t j = 0; j < B; ++j) {
+            const std::size_t q = batch[j].seq, k = batch[j].k, kept = kept_of(i, q);
+            ASSERT_EQ(qr[q]->mtp_kv->length(), qp[q]->mtp_kv->length()) << "sequence " << q << " MTP KV length after the chain";
+            ASSERT_EQ(qr[q]->kv.length(), qp[q]->kv.length()) << "sequence " << q << " trunk KV length after the verify";
+            for (SequenceState* s : {qp[q].get(), qr[q].get()}) {
+                s->kv.truncate(s->kv.length() - (k + 1) + kept);
+                s->gdn.commit_rows_kept(k + 1, kept);
+            }
+            next[q] = vp.seqs[j].argmax[kept - 1].index;
+            n_rows[q] = kept;
+        }
+    }
+    const hm::ReplayStats st = rep.model->replay_stats();
+    const std::uint64_t rec = st.chain_recorded - before.chain_recorded, played = st.chain_replayed - before.chain_replayed;
+    EXPECT_EQ(rec + played, n_ticks - 1) << "every kept-shape fused tick goes through the kept chain recording";
+    // Per 27 ticks 14 change the batch key (ticks 2, 3, 5, 6, 8, 10, 12, 13, 15, 16, 18, 21, 24, 25: each change and
+    // its return), each followed by a tick that is not replayable yet, and the tables grow every ~16 rows: at least an
+    // eighth of the main ticks replay.
+    EXPECT_GE(played, n_main / 8) << "the repeated batch should replay between changes; recorded " << rec;
+    for (std::size_t q = 0; q < n_seq; ++q) {
+        SCOPED_TRACE("sequence " + std::to_string(q));
+        EXPECT_EQ(qr[q]->gdn.live(), qp[q]->gdn.live()) << "GDN ring live slot";
+        EXPECT_TRUE(dump_kv(qr[q]->kv) == dump_kv(qp[q]->kv)) << "trunk KV rows differ from the plain model's";
+        EXPECT_TRUE(qr[q]->gdn.snapshot().data == qp[q]->gdn.snapshot().data) << "GDN recurrent/conv state differs";
+        EXPECT_TRUE(dump_kv(*qr[q]->mtp_kv) == dump_kv(*qp[q]->mtp_kv)) << "MTP KV rows differ from the plain model's";
+    }
+    // The kept recording is the last batch [1, 0] (the permuted tick took the plain path): sequence 2's trunk KV is
+    // not one of its members', so dropping it keeps the recording; its second member's MTP KV frees it.
+    ASSERT_TRUE(rep.model->replay_stats().chain_kept);
+    rep.model->drop_replays(&qr[2]->kv);
+    EXPECT_TRUE(rep.model->replay_stats().chain_kept) << "drop_replays(sequence 2, not a member) must keep the batch's recording";
+    rep.model->drop_replays(&*qr[0]->mtp_kv);
+    EXPECT_FALSE(rep.model->replay_stats().chain_kept) << "drop_replays(MTP KV of the batch's second member) frees the recording";
+}
+
 // next.md step 4 slice 3e-ii through the Speculator: HALO_MTP_CHAIN ticks (host hidden, k = 1 and 3) on the replaying
 // model must emit the plain model's drafts and tokens with the same per-tick cost and end in the same state; every
 // fused tick goes through the kept chain recording and most of them replay.

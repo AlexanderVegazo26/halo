@@ -300,6 +300,11 @@ struct Qwen35Options {
     /// verify's token, position and live words, and replays; anything else re-records it. It binds the MTP KV as
     /// well, so drop_mtp_replays() frees it too. Drafts, verify rows, both costs and every KV / GDN state are bit for
     /// bit the plain fused tick's; ReplayStats::chain_* count it.
+    /// Slice 3g-iii: a fused tick of several sequences (chain step i linked to verify step i, every one of the shape
+    /// above) goes through the same kept recording: the next tick of the same sequences in the same order, each with
+    /// the key above, rewrites every sequence's words at its recorded rows and replays; any other batch (order, size,
+    /// member, one key field of one member) re-records it, and a chain_of that is not the identity takes the plain
+    /// path. drop_replays(kv) frees it when it binds that trunk or MTP KV of any member.
     bool replay_decode = false;
 };
 
@@ -312,7 +317,7 @@ struct ReplayStats {
     std::uint64_t mtp_recorded = 0;  ///< MTP draft steps recorded into the kept MTP stream
     std::uint64_t mtp_replayed = 0;  ///< MTP draft steps run by Stream::replay()
     bool mtp_kept = false;           ///< an MTP draft recording is kept now (drop_replays() / drop_mtp_replays() clear it)
-    /// The kept fused draft + verify tick (slice 3e-ii; mtp_draft_chain_verify of one sequence, see replay_decode).
+    /// The kept fused draft + verify ticks (slice 3e-ii / 3g-iii; mtp_draft_chain_verify, see replay_decode).
     std::uint64_t chain_recorded = 0;  ///< fused ticks recorded into the kept chain stream
     std::uint64_t chain_replayed = 0;  ///< fused ticks run by Stream::replay()
     bool chain_kept = false;           ///< a fused-tick recording is kept now (drop_replays() / drop_mtp_replays() clear it)

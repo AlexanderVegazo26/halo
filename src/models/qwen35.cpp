@@ -248,8 +248,10 @@ bool fuse_norm = false;
     mutable std::atomic<std::uint64_t> mtp_replay_recorded{0};
     mutable std::atomic<std::uint64_t> mtp_replay_replayed{0};
     mutable std::atomic<bool> mtp_replay_kept{false};
-    // The kept fused draft + verify tick (slice 3e-ii, mtp_draft_chain_verify of one sequence). It binds the MTP KV
-    // too, so it lives under mtp_replay_mu: drop_mtp_replays() frees it with the MTP draft recordings.
+    // The kept fused draft + verify tick (slice 3e-ii, mtp_draft_chain_verify; one sequence or a batch, slice 3g-iii).
+    // One slot: the engine drops it at every retire (drop_mtp_replays), so a lone and a batched tick only meet across
+    // a join, and a second slot would only hold the other one's buffers. It binds the MTP KV too, so it lives under
+    // mtp_replay_mu: drop_mtp_replays() frees it with the MTP draft recordings.
     struct ChainReplay;  // defined after ChainRec
     mutable std::shared_ptr<ChainReplay> chain_replay;
     mutable std::atomic<std::uint64_t> chain_replay_recorded{0};
@@ -1829,9 +1831,10 @@ struct ChainRec {
     std::vector<std::int32_t> lens;
     TensorRef lens_dev{};
     std::uint32_t replay_positions = 0;
-    /// Qwen35Options::replay_decode kept chain (one host-hidden step, slice 3e-ii): the depth-1 hidden rows are
-    /// imported from here (a step import a replay refreshes) and copied on the device, instead of a staged upload
-    /// (which a replay would not read again). Off: the plain upload of steps[i].hidden.
+    /// Qwen35Options::replay_decode kept chain (host-hidden steps, slice 3e-ii; a batch, slice 3g-iii): the depth-1
+    /// hidden rows of every sequence (R1 * E floats, sequence si's rows at seqs[si].r0 * E) are imported from here (a
+    /// step import a replay refreshes) and copied on the device, instead of a staged upload (which a replay would not
+    /// read again). Off: the plain upload of steps[i].hidden.
     std::vector<float> hidden;
     bool import_hidden = false;
 };
@@ -2190,68 +2193,94 @@ void decode_chain(const ChainRec& rc, StepResult& out, const DraftHead* dh) {
 
 }  // namespace
 
-/// Qwen35Options::replay_decode: the kept recording of the last fused draft + verify tick (mtp_draft_chain_verify,
-/// slice 3e-ii): one sequence's draft chain and its linked verify in one stream. Not movable (the Step refers to
-/// `cost`, the recorded imports to `rc`'s and `tr`'s vectors, the downloads to `rc.depths[*].words`, `words` and
-/// `hidden`).
+/// Qwen35Options::replay_decode: the kept recording of a fused draft + verify tick (mtp_draft_chain_verify, slice
+/// 3e-ii; a batch of several sequences, slice 3g-iii): every sequence's draft chain and its linked verify in one stream.
+/// Not movable (the Step refers to `cost`, the recorded imports to `rc`'s and `tr`'s vectors, the downloads to
+/// `rc.depths[*].words`, `words` and `hidden`).
 struct Qwen35::Impl::ChainReplay {
+    /// One sequence of the recorded tick: its verify half's key, and what its chain half binds or baked in: the MTP KV
+    /// (by its pool's storage id, see TrunkKey), its block-table storage and size after the chain's rows are reserved,
+    /// the depth-1 row count, the draft count and first_position - MTP KV length (RoPE's replay range covers cap +
+    /// off). The token, position, length, live and hidden words are rewritten per replay.
+    struct SeqKey {
+        TrunkKey verify;
+        const kv_cache::SequenceKv* mtp_kv = nullptr;
+        const kv_cache::KvPool* mtp_pool = nullptr;
+        std::uint64_t mtp_pool_id = 0;
+        std::size_t mtp_pool_blocks = 0;
+        const kv_cache::BlockId* mtp_blocks = nullptr;
+        std::size_t mtp_n_blocks = 0;
+        std::size_t mtp_rows = 0, k = 0;
+        std::int64_t off = 0;
+        std::size_t len0_rec = 0, len_rec = 0;  // the recorded MTP KV / trunk lengths (the costs swap their attention shares)
+
+        [[nodiscard]] bool same_key(const MtpStep& m, std::size_t km, const SeqStep& v) const noexcept {
+            return verify.same_key(v) && mtp_kv == m.kv && mtp_pool == &m.kv->pool() &&
+                   mtp_pool_id == m.kv->pool().storage_id() && mtp_pool_blocks == m.kv->pool().total_blocks() &&
+                   mtp_blocks == m.kv->blocks().data() && mtp_n_blocks == m.kv->blocks().size() &&
+                   mtp_rows == m.tokens.size() && k == km &&
+                   off == std::int64_t{m.first_position} - static_cast<std::int64_t>(m.kv->length());
+        }
+        /// `len0`: the MTP KV length on entry (record_chain has committed the chain's rows by now).
+        void set_key(const MtpStep& m, std::size_t km, const SeqStep& v, std::size_t len0) noexcept {
+            verify.set_key(v);
+            mtp_kv = m.kv;
+            mtp_pool = &m.kv->pool();
+            mtp_pool_id = m.kv->pool().storage_id();
+            mtp_pool_blocks = m.kv->pool().total_blocks();
+            mtp_blocks = m.kv->blocks().data();
+            mtp_n_blocks = m.kv->blocks().size();
+            mtp_rows = m.tokens.size();
+            k = km;
+            off = std::int64_t{m.first_position} - static_cast<std::int64_t>(len0);
+            len0_rec = len0;
+            len_rec = v.kv->length();
+        }
+    };
+
     StepCost cost;  // the recording's running cost (declared before st, which refers to it)
     Step st;
     ChainRec rc;
     TrunkRec tr;
-    std::vector<std::byte> words;  // the verify head's argmax words, written again by every replay
-    std::vector<float> hidden;     // the verify's want_hidden rows, written again by every replay
+    std::vector<std::byte> words;  // the verify head's argmax words (row r0 + j of every sequence), written again by every replay
+    std::vector<float> hidden;     // the verify's want_hidden rows (batch row r at r * E), written again by every replay
     StepCost draft_cost, verify_cost;  // the recording's two StepResult costs
-    // The verify half's key, and what the chain half binds or baked in: the MTP KV (by its pool's storage id, see
-    // TrunkKey), its block-table storage and size after the chain's rows are reserved, the depth-1 row count, the
-    // draft count and first_position - MTP KV length (RoPE's replay range covers cap + off). The token, position,
-    // length, live and hidden words are rewritten per replay.
-    TrunkKey verify_key;
-    const kv_cache::SequenceKv* mtp_kv = nullptr;
-    const kv_cache::KvPool* mtp_pool = nullptr;
-    std::uint64_t mtp_pool_id = 0;
-    std::size_t mtp_pool_blocks = 0;
-    const kv_cache::BlockId* mtp_blocks = nullptr;
-    std::size_t mtp_n_blocks = 0;
-    std::size_t mtp_rows = 0, k = 0;
-    std::int64_t off = 0;
-    std::size_t len0_rec = 0, len_rec = 0;  // the recorded MTP KV / trunk lengths (the costs swap their attention shares)
+    std::vector<SeqKey> keys;          // one per recorded sequence, in batch order (chain step i linked to verify step i)
     bool forms = false;  // the recording read every per-step scalar from a word (else never replayed)
 
     explicit ChainReplay(const Impl& I) : st(I, cost) {}
     ChainReplay(const ChainReplay&) = delete;
     ChainReplay& operator=(const ChainReplay&) = delete;
 
-    [[nodiscard]] bool same_key(const MtpStep& m, std::size_t km, const SeqStep& v) const noexcept {
-        return verify_key.same_key(v) && mtp_kv == m.kv && mtp_pool == &m.kv->pool() &&
-               mtp_pool_id == m.kv->pool().storage_id() && mtp_pool_blocks == m.kv->pool().total_blocks() &&
-               mtp_blocks == m.kv->blocks().data() && mtp_n_blocks == m.kv->blocks().size() && mtp_rows == m.tokens.size() &&
-               k == km && off == std::int64_t{m.first_position} - static_cast<std::int64_t>(m.kv->length());
+    /// Same sequences in the same order, each with its recorded KVs, block tables, GDN state and shape? `chains` must be
+    /// reserved for the chain's rows already (the block table the recording imported).
+    [[nodiscard]] bool same_key(std::span<const MtpStep> chains, std::span<const std::size_t> k,
+                                std::span<const SeqStep> verify) const noexcept {
+        if (keys.size() != chains.size()) return false;
+        for (std::size_t si = 0; si < chains.size(); ++si) {
+            if (!keys[si].same_key(chains[si], k[si], verify[si])) return false;
+        }
+        return true;
     }
-    /// `len0`: the MTP KV length on entry (record_chain has committed the chain's rows by now).
-    void set_key(const MtpStep& m, std::size_t km, const SeqStep& v, std::size_t len0) noexcept {
-        verify_key.set_key(v);
-        mtp_kv = m.kv;
-        mtp_pool = &m.kv->pool();
-        mtp_pool_id = m.kv->pool().storage_id();
-        mtp_pool_blocks = m.kv->pool().total_blocks();
-        mtp_blocks = m.kv->blocks().data();
-        mtp_n_blocks = m.kv->blocks().size();
-        mtp_rows = m.tokens.size();
-        k = km;
-        off = std::int64_t{m.first_position} - static_cast<std::int64_t>(len0);
+    /// Does the recording bind this KV (a trunk or an MTP one)?
+    [[nodiscard]] bool binds(const kv_cache::SequenceKv* kv) const noexcept {
+        return std::any_of(keys.begin(), keys.end(), [kv](const SeqKey& s) { return s.verify.kv == kv || s.mtp_kv == kv; });
     }
 };
 
 namespace {
 
-/// Is this validated fused tick the shape Qwen35Options::replay_decode keeps: one host-hidden chain step with k >= 1
-/// drafts linked to the one verify step, which is itself decode_replay_shape (k + 1 linear rows, the Argmax of every
-/// row in order, hidden rows optional, the recurrent GDN path)?
+/// Is this validated fused tick the shape Qwen35Options::replay_decode keeps: one or more host-hidden chain steps,
+/// each with k >= 1 drafts and linked to the verify step of the same index (chain_of[i] == i; slice 3g-iii: a batch
+/// keeps one recording for the whole tick), the verify steps being decode_replay_shape (k + 1 linear rows, the Argmax
+/// of every row in order, hidden rows optional, the recurrent GDN path)?
 bool chain_replay_shape(const Impl& I, std::span<const MtpStep> mtp, std::span<const std::size_t> k,
                         std::span<const SeqStep> verify, std::span<const std::ptrdiff_t> chain_of, const TrunkRec& tr) {
-    return I.replay_decode && mtp.size() == 1 && verify.size() == 1 && chain_of[0] == 0 && k[0] >= 1 &&
-           !mtp[0].hidden_device && decode_replay_shape(I, verify, tr, ForwardOptions{});
+    if (!I.replay_decode || mtp.empty() || mtp.size() != verify.size()) return false;
+    for (std::size_t i = 0; i < mtp.size(); ++i) {
+        if (chain_of[i] != static_cast<std::ptrdiff_t>(i) || k[i] < 1 || mtp[i].hidden_device) return false;
+    }
+    return decode_replay_shape(I, verify, tr, ForwardOptions{});
 }
 
 /// Whether the chain slot keeps a recording (call with mtp_replay_mu held).
@@ -2259,19 +2288,21 @@ void note_chain_kept(const Impl& I) noexcept {
     I.chain_replay_kept.store(I.chain_replay != nullptr, std::memory_order_relaxed);
 }
 
-/// One begun fused tick of chain_replay_shape through the kept recording: replayed when the recording matches the
-/// tick and the stream can replay it, recorded again (into the same buffers) otherwise. Leaves draft_out, verify_out,
-/// the MTP KV (grown by the chain's rows) and the trunk KV / GDN state (committed) as the plain fused tick would.
-/// Drops the recording on any error; the caller then truncates the MTP KV back to its entry length.
-void chain_verify_replay(const Impl& I, std::shared_ptr<Impl::ChainReplay>& slot, const MtpStep& m, std::size_t km,
-                         ChainRec& vrc, const SeqStep& v, TrunkRec& vtr, StepResult& draft_out, StepResult& verify_out,
-                         std::uint64_t embd_row_bytes) {
+/// One begun fused tick of chain_replay_shape (one sequence or a batch) through the kept recording: replayed when the
+/// recording matches the tick (same sequences in the same order, each with its recorded key) and the stream can
+/// replay it, recorded again (into the same buffers) otherwise. Leaves draft_out, verify_out, the MTP KVs (grown by
+/// the chain's rows) and the trunk KVs / GDN states (committed) as the plain fused tick would. Drops the recording on
+/// any error; the caller then truncates the MTP KVs back to their entry lengths.
+void chain_verify_replay(const Impl& I, std::shared_ptr<Impl::ChainReplay>& slot, std::span<const MtpStep> mtp,
+                         std::span<const std::size_t> k, ChainRec& vrc, std::span<const SeqStep> verify, TrunkRec& vtr,
+                         StepResult& draft_out, StepResult& verify_out, std::uint64_t embd_row_bytes) {
     std::size_t n_attn = 0;
     for (const LayerW& l : I.layers) n_attn += l.kind == LayerKind::FullAttention ? 1 : 0;
-    const std::size_t len0 = m.kv->length(), len = v.kv->length(), n = m.tokens.size();
+    const std::size_t E = I.E;
+    const std::size_t n_seq = mtp.size();
     const DraftHead* dh = I.draft_head ? &*I.draft_head : nullptr;
-    // The chain's attention shares: n rows at len0, then one row per deeper depth (record_chain's lengths).
-    const auto chain_attn = [&](StepCost& c, std::size_t l0) {
+    // A sequence's chain attention shares: n rows at len0, then one row per deeper depth (record_chain's lengths).
+    const auto chain_attn = [&](StepCost& c, std::size_t n, std::size_t km, std::size_t l0) {
         I.attention_len_cost(c, n, l0);
         for (std::size_t d = 2; d <= km; ++d) I.attention_len_cost(c, 1, l0 + n + d - 2);
     };
@@ -2279,27 +2310,51 @@ void chain_verify_replay(const Impl& I, std::shared_ptr<Impl::ChainReplay>& slot
         c.kv_bytes = c.kv_bytes - rec.kv_bytes + now.kv_bytes;
         c.activation_bytes = c.activation_bytes - rec.activation_bytes + now.activation_bytes;
     };
-    // The chain's rows (n at depth 1, one per deeper depth), reserved before the key check: its block table is the
-    // one the chain imports.
-    m.kv->reserve(n + km - 1);
+    std::vector<std::size_t> len0(n_seq);
+    for (std::size_t si = 0; si < n_seq; ++si) len0[si] = mtp[si].kv->length();
+    // The chains' rows (n at depth 1, one per deeper depth), reserved before the key check: their block tables are
+    // the ones the chain imports.
+    for (std::size_t si = 0; si < n_seq; ++si) mtp[si].kv->reserve(mtp[si].tokens.size() + k[si] - 1);
     try {
         if (!slot) slot = std::make_shared<Impl::ChainReplay>(I);
         Impl::ChainReplay& c = *slot;
-        if (c.forms && c.same_key(m, km, v) && c.st.s->replayable()) {
-            // Rewrite every word in place, re-read them, run the recording again.
+        if (c.forms && c.same_key(mtp, k, verify) && c.st.s->replayable()) {
+            // Rewrite every word in place, re-read them, run the recording again. Each sequence's rows sit where they
+            // were recorded (same sequences, same row and draft counts, same order).
             ChainRec& rc = c.rc;
-            for (std::size_t i = 0; i < n; ++i) {
-                rc.ids1[i] = m.tokens[i];
-                rc.pos1[i] = m.first_position + static_cast<std::int32_t>(i);
+            const std::size_t n_depths = rc.lens.size() / n_seq;
+            for (std::size_t si = 0; si < n_seq; ++si) {
+                const MtpStep& m = mtp[si];
+                const std::size_t r0 = rc.seqs[si].r0, n = m.tokens.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    rc.ids1[r0 + i] = m.tokens[i];
+                    rc.pos1[r0 + i] = m.first_position + static_cast<std::int32_t>(i);
+                }
+                rc.seqs[si].pos0 = m.first_position;
+                for (std::size_t d = 1; d <= n_depths; ++d) {
+                    const std::size_t len = len0[si] + (d == 1 ? 0 : n + d - 2);
+                    rc.lens[(d - 1) * n_seq + si] =
+                        len <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) ? static_cast<std::int32_t>(len) : 0;
+                }
+                std::copy(m.hidden.begin(), m.hidden.end(), rc.hidden.begin() + static_cast<std::ptrdiff_t>(r0 * E));
             }
-            for (std::size_t d = 2; d <= km; ++d) rc.pos_d[d][0] = m.first_position + static_cast<std::int32_t>(n + d - 2);
-            for (std::size_t d = 1; d <= km; ++d) rc.lens[d - 1] = static_cast<std::int32_t>(len0 + (d == 1 ? 0 : n + d - 2));
-            std::copy(m.hidden.begin(), m.hidden.end(), rc.hidden.begin());
-            for (std::size_t i = 0; i < c.verify_key.rows; ++i) {
-                c.tr.ids[i] = v.tokens[i];
-                c.tr.pos[i] = static_cast<std::int32_t>(len + i);
+            // Depth d >= 2: one row per participant (the sequences with k >= d, ascending).
+            for (std::size_t d = 2; d <= rc.max_k; ++d) {
+                const ChainDepth& D = rc.depths[d - 1];
+                for (std::size_t i = 0; i < D.at.size(); ++i) {
+                    const std::size_t si = D.at[i];
+                    rc.pos_d[d][i] = mtp[si].first_position + static_cast<std::int32_t>(mtp[si].tokens.size() + d - 2);
+                }
             }
-            c.tr.live[0] = static_cast<std::int32_t>(v.gdn->live());
+            for (std::size_t si = 0; si < n_seq; ++si) {
+                const SeqStep& v = verify[si];
+                const std::size_t r0 = c.tr.seqs[si].r0, len = v.kv->length();
+                for (std::size_t i = 0; i < v.tokens.size(); ++i) {
+                    c.tr.ids[r0 + i] = v.tokens[i];
+                    c.tr.pos[r0 + i] = static_cast<std::int32_t>(len + i);
+                }
+                c.tr.live[si] = static_cast<std::int32_t>(v.gdn->live());
+            }
             for (const auto& b : c.st.imports) I.be->refresh_step_input(*b);
             c.st.clean = false;
             c.st.s->replay();
@@ -2307,61 +2362,77 @@ void chain_verify_replay(const Impl& I, std::shared_ptr<Impl::ChainReplay>& slot
             c.st.clean = true;
             decode_chain(rc, draft_out, dh);
             const std::vector<backend::ArgmaxResult> best = backend::decode_argmax(c.words);
-            verify_out.seqs[0].argmax.resize(c.verify_key.rows);
-            for (std::size_t j = 0; j < c.verify_key.rows; ++j) {
-                verify_out.seqs[0].argmax[j] = cpu::TopKEntry{best.at(j).index, best.at(j).value};
-            }
-            if (c.verify_key.want_hidden) verify_out.seqs[0].hidden = c.hidden;
             StepCost crec, cnow, vrec, vnow;
-            chain_attn(crec, c.len0_rec);
-            chain_attn(cnow, len0);
-            for (std::size_t i = 0; i < n_attn; ++i) {
-                I.attention_len_cost(vrec, c.verify_key.rows, c.len_rec);
-                I.attention_len_cost(vnow, c.verify_key.rows, len);
+            for (std::size_t si = 0; si < n_seq; ++si) {
+                const Impl::ChainReplay::SeqKey& key = c.keys[si];
+                const std::size_t r0 = c.tr.seqs[si].r0, rows = key.verify.rows;
+                SeqOutput& o = verify_out.seqs[si];
+                o.argmax.resize(rows);
+                for (std::size_t j = 0; j < rows; ++j) o.argmax[j] = cpu::TopKEntry{best.at(r0 + j).index, best.at(r0 + j).value};
+                if (key.verify.want_hidden) {
+                    const auto first = c.hidden.begin() + static_cast<std::ptrdiff_t>(r0 * E);
+                    o.hidden.assign(first, first + static_cast<std::ptrdiff_t>(rows * E));
+                }
+                chain_attn(crec, key.mtp_rows, key.k, key.len0_rec);
+                chain_attn(cnow, key.mtp_rows, key.k, len0[si]);
+                for (std::size_t i = 0; i < n_attn; ++i) {
+                    I.attention_len_cost(vrec, rows, key.len_rec);
+                    I.attention_len_cost(vnow, rows, verify[si].kv->length());
+                }
             }
             draft_out.cost = c.draft_cost;
             swap_share(draft_out.cost, crec, cnow);
             verify_out.cost = c.verify_cost;
             swap_share(verify_out.cost, vrec, vnow);
-            m.kv->commit(n + km - 1);
+            for (std::size_t si = 0; si < n_seq; ++si) mtp[si].kv->commit(mtp[si].tokens.size() + k[si] - 1);
             I.chain_replay_replayed.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         // Record (again) into the previous recording's buffers, so this one zero-fills none of them and the next
         // tick can replay it. The validated ChainRec / TrunkRec move in: their vectors are the step words.
         c.forms = false;
+        c.keys.clear();
         c.st.recycle();
         c.st.head_words = &c.words;
         c.st.hidden_rows = &c.hidden;
         c.rc = std::move(vrc);
-        c.rc.hidden.assign(m.hidden.begin(), m.hidden.end());
+        c.rc.hidden.resize(c.rc.R1 * E);
+        for (std::size_t si = 0; si < n_seq; ++si) {
+            std::copy(mtp[si].hidden.begin(), mtp[si].hidden.end(), c.rc.hidden.begin() + static_cast<std::ptrdiff_t>(c.rc.seqs[si].r0 * E));
+        }
         c.rc.import_hidden = true;
         c.tr = std::move(vtr);
         c.cost = {};
-        const std::array<MtpStep, 1> one_m{m};
-        const std::array<std::size_t, 1> one_k{km};
-        record_chain(I, c.st, one_m, one_k, c.rc, /*ids_every_depth=*/true);  // commits the chain's MTP rows
+        record_chain(I, c.st, mtp, k, c.rc, /*ids_every_depth=*/true);  // commits the chains' MTP rows
         c.draft_cost = c.cost;
         c.cost = {};
         c.cost.weight_passes = 1;
-        std::vector<std::vector<TensorRef>> draft_ids(1);
-        for (std::size_t d = 1; d <= km; ++d) draft_ids[0].push_back(chain_draft_id(c.rc, 0, d));
-        const std::array<SeqStep, 1> one_v{v};
-        record_forward(I, c.st, one_v, c.tr, verify_out, ForwardOptions{}, draft_ids, embd_row_bytes);
+        std::vector<std::vector<TensorRef>> draft_ids(n_seq);
+        for (std::size_t si = 0; si < n_seq; ++si) {
+            for (std::size_t d = 1; d <= k[si]; ++d) draft_ids[si].push_back(chain_draft_id(c.rc, si, d));
+        }
+        record_forward(I, c.st, verify, c.tr, verify_out, ForwardOptions{}, draft_ids, embd_row_bytes);
         // head() submitted and waited for chain + verify (every verify row wants its argmax): no second, empty
         // submission, which would end the replayable recording.
         c.verify_cost = c.cost;
         decode_chain(c.rc, draft_out, dh);
         draft_out.cost = c.draft_cost;
         verify_out.cost = c.verify_cost;
-        if (v.want_hidden) verify_out.seqs[0].hidden = c.hidden;
-        c.set_key(m, km, v, len0);
-        c.len0_rec = len0;
-        c.len_rec = len;
         const bool any_gdn = std::any_of(I.layers.begin(), I.layers.end(), [](const LayerW& l) { return l.gdn.has_value(); });
-        c.forms = !c.rc.seqs[0].row_word.empty() && c.rc.replay_positions > 0 &&
-                  (n_attn == 0 || (!c.tr.seqs[0].row_word.empty() && c.tr.replay_positions > 0)) &&
-                  (!any_gdn || !c.tr.gseqs[0].live_word.empty());
+        bool forms = c.rc.replay_positions > 0 && (n_attn == 0 || c.tr.replay_positions > 0);
+        c.keys.resize(n_seq);
+        for (std::size_t si = 0; si < n_seq; ++si) {
+            const SeqStep& v = verify[si];
+            if (v.want_hidden) {
+                const auto first = c.hidden.begin() + static_cast<std::ptrdiff_t>(c.tr.seqs[si].r0 * E);
+                verify_out.seqs[si].hidden.assign(first, first + static_cast<std::ptrdiff_t>(v.tokens.size() * E));
+            }
+            // Recorded before verify's commit (commit_forward runs after this returns): v.kv->length() is the entry length.
+            c.keys[si].set_key(mtp[si], k[si], v, len0[si]);
+            forms = forms && !c.rc.seqs[si].row_word.empty() && (n_attn == 0 || !c.tr.seqs[si].row_word.empty()) &&
+                    (!any_gdn || !c.tr.gseqs[si].live_word.empty());
+        }
+        c.forms = forms;
         c.st.drop_spare();
         I.chain_replay_recorded.fetch_add(1, std::memory_order_relaxed);
         note_chain_kept(I);
@@ -2885,8 +2956,7 @@ void Qwen35::drop_replays(const kv_cache::SequenceKv* only) const {
     }
     note_mtp_kept(*impl_);
     if (only == nullptr) impl_->mtp_dev_hidden.reset();  // a caller still holding it keeps its own reference
-    const auto& chain = impl_->chain_replay;
-    if (chain && (only == nullptr || chain->verify_key.kv == only || chain->mtp_kv == only)) impl_->chain_replay.reset();
+    if (impl_->chain_replay && (only == nullptr || impl_->chain_replay->binds(only))) impl_->chain_replay.reset();
     note_chain_kept(*impl_);
 }
 
@@ -2925,7 +2995,6 @@ void Qwen35::mtp_draft_chain_verify(std::span<const MtpStep> mtp, std::span<cons
     constexpr const char* what = "mtp_draft_chain_verify";
     ChainRec rc;
     validate_chain(I, mtp_kv_layout(), mtp, k, rc, what);
-    const std::size_t rc_len0 = mtp.empty() ? 0 : rc.len0[0];  // the kept path moves rc away
     TrunkRec tr;
     validate_forward(I, gdn_shape(), kv_layout(), verify, tr, what);
     HALO_CHECK(chain_of.size() == verify.size(), ErrorCode::Api, "{}: {} chain links for {} verify steps", what, chain_of.size(),
@@ -2958,11 +3027,11 @@ void Qwen35::mtp_draft_chain_verify(std::span<const MtpStep> mtp, std::span<cons
     if (chain_replay_shape(I, mtp, k, verify, chain_of, tr)) {
         std::unique_lock<std::mutex> lk(I.mtp_replay_mu, std::try_to_lock);
         if (lk.owns_lock()) {  // else another thread holds the kept recordings: the plain path below
+            const std::vector<std::size_t> rc_len0 = rc.len0;  // the kept path moves rc away
             try {
-                chain_verify_replay(I, I.chain_replay, mtp[0], k[0], rc, verify[0], tr, draft_out, verify_out,
-                                    embedding_row_bytes());
+                chain_verify_replay(I, I.chain_replay, mtp, k, rc, verify, tr, draft_out, verify_out, embedding_row_bytes());
             } catch (...) {
-                mtp[0].kv->truncate(rc_len0);
+                for (std::size_t si = 0; si < mtp.size(); ++si) mtp[si].kv->truncate(rc_len0[si]);
                 throw;
             }
             commit_forward(verify);
