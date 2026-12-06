@@ -156,6 +156,10 @@ private:
 // Tick
 // ---------------------------------------------------------------------------------------
 
+/// A first prefill chunk keeps its trunk hidden on the device for the flush after it only up to this many times
+/// SpecConfig::mtp_flush_rows rows (the VRAM bound of that buffer; see SpecConfig::trunk_device_hidden).
+inline constexpr std::size_t kDeviceFlushChunks = 4;
+
 struct SpecConfig {
     std::size_t max_draft = 2;        ///< k cap (also capped by gdn.max_slots() - 1)
     GateConfig gate;
@@ -172,7 +176,12 @@ struct SpecConfig {
     /// on the device (SeqStep::want_hidden_device), and the next tick's MTP depth-1 catch-up reads them from there
     /// (MtpStep::hidden_device, several rows) instead of uploading SequenceState::mtp_queue_hidden + last_hidden.
     /// A whole prompt prefilled in one greedy step does the same when its queue stays below mtp_flush_rows (the first
-    /// decode tick's catch-up reads the prompt's rows); chunked and longer prompts keep only the host rows.
+    /// decode tick's catch-up reads the prompt's rows). A sequence's first prefill chunk whose queue reaches
+    /// mtp_flush_rows (more rows than that, greedy or not, up to kDeviceFlushChunks x mtp_flush_rows rows) keeps them
+    /// too, and flush_mtp moves them into the MTP KV from the device right after the tick
+    /// (Metrics::trunk_device_flush_rows; VRAM: at most 4 x 64 x n_embd floats per sequence by default, 5 MiB on the
+    /// 27B, held until that flush). Longer chunks and later chunks keep only the host rows (a later chunk's queue
+    /// starts with the previous chunk's last_hidden).
     /// The host rows are still downloaded (checkpoints, the prefix cache and every fallback read them). Per-depth
     /// drafting only: chained drafting (mtp_draft_chain*) takes a one-row device hidden, so it never uses it.
     /// nullopt = HALO_MTP_TRUNK_DEVICE_HIDDEN ("0" off, else on; read once) when set, otherwise
@@ -243,6 +252,9 @@ struct Metrics {
     std::uint64_t fused_ticks = 0;         ///< ticks whose draft chain + verify ran in one submit (draft_verify)
     /// MTP depth-1 rows read from the previous verify's device hidden instead of uploaded (trunk_device_hidden)
     std::uint64_t trunk_device_rows = 0;
+    /// MTP flush rows (flush_mtp) read from kept device hidden rows instead of uploaded: a long first prefill chunk's
+    /// (step()), or any kept rows still current when the engine flushes a retiring sequence
+    std::uint64_t trunk_device_flush_rows = 0;
 };
 
 /// Per-tick working state (one entry per StepRequest, same order).

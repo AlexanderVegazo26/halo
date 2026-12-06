@@ -62,6 +62,7 @@ namespace hb = halo::backend;
 namespace hm = halo::models;
 using halo::kv_cache::KvPool;
 using halo::speculative::GateMode;
+using halo::speculative::kDeviceFlushChunks;
 using halo::speculative::SpecConfig;
 using halo::speculative::Speculator;
 using halo::speculative::StepRequest;
@@ -1820,7 +1821,7 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
     for (const char* p : {"p0", "p1", "p2"}) {
         const Toks pr = prompt(p);
         // A prompt within mtp_flush_rows keeps its rows on the device for the first catch-up; a longer one is
-        // flushed from the host rows right after the prefill (p0 has 150 rows, p1 4).
+        // flushed right after the prefill (from its device rows: no buffer remains; p0 has 150 rows, p1 4).
         const std::size_t pre_rows = pr.size() <= SpecConfig{}.mtp_flush_rows ? pr.size() : 0;
         auto off = vk.spec(GateMode::Off, false, false);
         auto so = vk.seq();
@@ -1902,10 +1903,11 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
 // A prefill keeps its rows on the device only when they are exactly the next catch-up's and that catch-up can draft:
 // a whole prompt in one greedy step (nothing queued before it) whose queue stays below mtp_flush_rows. A chunk that
 // leaves the prompt unfinished keeps none (the next chunk queues its last_hidden first), nor does the chunk after it,
-// nor a non-greedy prefill; a prompt at the flush threshold would be flushed from the host rows right after the tick,
-// so it allocates none (prefill via draft_verify + commit: step() would flush and hide that). Lockstep against the host-row Speculator: the decode that follows must equal it bit for bit, and the first
-// decode tick reads exactly the kept rows.
-TEST_F(VulkanSpec, TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill) {
+// nor a non-greedy prefill. A prompt at the flush threshold keeps them too, for step()'s flush right after the tick
+// (TrunkDeviceHiddenFlushesALongFirstPrefillChunkFromTheDeviceRows); here the prefill runs via draft_verify + commit,
+// so nothing flushes and the first catch-up reads all of them. Lockstep against the host-row Speculator: the decode
+// that follows must equal it bit for bit, and the first decode tick reads exactly the kept rows.
+TEST_F(VulkanSpec, TrunkDeviceHiddenKeepsAPrefillOnlyWhenItsRowsAreTheNextBlock) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     const VkModel vk(ctx, *nm_, /*reuse=*/false);
     const auto make = [&](bool trunk, std::size_t flush) {
@@ -1933,7 +1935,7 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill) {
     const Case cases[] = {
         {"one chunk below the flush threshold", 64, n, n, n},
         {"one chunk, queue one row below the threshold", n, n, n, n},
-        {"one chunk, queue at the threshold", n - 1, n, 0, 0},
+        {"one chunk, queue at the threshold (kept for the flush)", n - 1, n, n, n},
         {"two chunks", 64, half, 0, 0},
         {"one chunk, non-greedy", 64, n, 0, 0, false},
     };
@@ -2002,6 +2004,184 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill) {
         }
         EXPECT_EQ(host.metrics().trunk_device_rows, 0u) << "explicit false keeps the host rows";
         expect_same_state(dev, *qb, host, *qa, "prefill device rows vs host rows");
+    }
+}
+
+// A sequence's first prefill chunk with more rows than mtp_flush_rows keeps its trunk hidden on the device, and the
+// flush right after the tick (step()) moves its queue (rows 0..n-2) into the MTP KV from there instead of uploading
+// it, greedy or not, last chunk or not. A later chunk's queue starts with the previous chunk's last_hidden, so it is
+// flushed from the host rows. Lockstep against the host-row Speculator: the MTP KV after the prefill, the decode that
+// follows and the final state bit for bit; the buffer never outlives the flush. A buffer whose bookkeeping no longer
+// matches the sequence (rows, length or MTP KV length off) is not read: flush_mtp falls back to the host rows.
+TEST_F(VulkanSpec, TrunkDeviceHiddenFlushesALongFirstPrefillChunkFromTheDeviceRows) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel vk(ctx, *nm_, /*reuse=*/false);
+    const auto make = [&](bool trunk, std::size_t flush) {
+        SpecConfig c;
+        c.max_draft = 2;
+        c.gate.mode = GateMode::Always;
+        c.device_hidden = false;
+        c.chain = false;
+        c.trunk_device_hidden = trunk;
+        c.mtp_flush_rows = flush;
+        return Speculator(*vk.model, c);
+    };
+    const Toks pr = prompt("p0");
+    ASSERT_GE(pr.size(), 120u) << "p0 must be long enough for a 100-row first chunk";
+    const std::size_t n = pr.size();
+    struct Case {
+        const char* name;
+        std::size_t flush;
+        std::size_t split;       // rows of the first chunk; n = one chunk
+        std::size_t flushed;     // rows flush_mtp read from the device over the prefill (0 = none)
+        std::size_t kept;        // device rows left after the prefill (a short whole prompt's, for the first catch-up)
+        bool greedy = true;
+    };
+    const Case cases[] = {
+        {"one chunk over the flush threshold", 64, n, n - 1, 0},
+        {"one chunk, queue at the threshold", n - 1, n, n - 1, 0},
+        {"one chunk, queue one row below the threshold (no flush)", n, n, 0, n},
+        {"one chunk over the threshold, non-greedy", 64, n, n - 1, 0, false},
+        {"first chunk over the threshold, second below", 64, 100, 99, 0},
+        {"both chunks over the threshold (the second from the host rows)", 32, 100, 99, 0},
+        {"first chunk at exactly the threshold's rows (queue one below: none)", 100, 100, 0, 0},
+        {"one chunk over the VRAM cap (kDeviceFlushChunks x threshold): host rows", n / kDeviceFlushChunks, n, 0, 0},
+        {"first chunk exactly at the VRAM cap", n / kDeviceFlushChunks, kDeviceFlushChunks * (n / kDeviceFlushChunks),
+         kDeviceFlushChunks * (n / kDeviceFlushChunks) - 1, 0},
+    };
+    constexpr std::size_t n_tokens = 12;
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto host = make(false, c.flush);
+        auto dev = make(true, c.flush);
+        auto qa = vk.seq();
+        auto qb = vk.seq();
+        const auto prefill = [&c](Speculator& sp, SequenceState& q, std::span<const std::int32_t> chunk, bool last) {
+            StepRequest r;
+            r.seq = &q;
+            r.greedy = c.greedy;
+            r.prefill = chunk;
+            r.want_output = last;
+            return step1(sp, r);
+        };
+        const std::span<const std::int32_t> all(pr);
+        Tick ta = prefill(host, *qa, all.first(c.split), c.split == n);
+        Tick tb = prefill(dev, *qb, all.first(c.split), c.split == n);
+        if (c.split < n) {
+            EXPECT_EQ(dev.metrics().trunk_device_flush_rows, c.flushed) << "rows the first chunk's flush read from the device";
+            EXPECT_FALSE(qb->hidden_device) << "device rows left after the first chunk";
+            ta = prefill(host, *qa, all.subspan(c.split), true);
+            tb = prefill(dev, *qb, all.subspan(c.split), true);
+        }
+        EXPECT_EQ(dev.metrics().trunk_device_flush_rows, c.flushed) << "rows flush_mtp read from the device";
+        EXPECT_EQ(dev.metrics().mtp_flush_rows, host.metrics().mtp_flush_rows) << "rows flushed, device vs host";
+        EXPECT_EQ(host.metrics().trunk_device_flush_rows, 0u) << "explicit false flushes from the host rows";
+        EXPECT_EQ(qb->hidden_device != nullptr, c.kept > 0) << "device rows after the prompt";
+        if (qb->hidden_device) EXPECT_EQ(qb->hidden_device_rows, c.kept) << "short prompt device rows";
+        ASSERT_TRUE(qa->mtp_kv && qb->mtp_kv) << "both sequences keep their MTP KV";
+        EXPECT_EQ(qb->mtp_kv->length(), qa->mtp_kv->length()) << "MTP KV length after the prefill";
+        EXPECT_EQ(qb->mtp_queue_size(), qa->mtp_queue_size()) << "MTP queue after the prefill";
+        EXPECT_TRUE(dump_kv(*qb->mtp_kv) == dump_kv(*qa->mtp_kv)) << "MTP KV rows after the prefill, device vs host flush";
+        Toks toks = ta.out.at(0).tokens;
+        ASSERT_EQ(tb.out.at(0).tokens, toks) << "prefill token";
+        if (!c.greedy) {  // a non-greedy prefill returns the last row's logits: continue greedily from their argmax
+            const std::vector<float>& la = ta.out[0].logits;
+            ASSERT_FALSE(la.empty()) << "non-greedy prefill logits";
+            ASSERT_TRUE(tb.out[0].logits == la) << "non-greedy prefill logits, device rows vs host rows";
+            toks = {static_cast<std::int32_t>(std::max_element(la.begin(), la.end()) - la.begin())};
+        }
+        while (toks.size() < n_tokens) {
+            StepRequest r;
+            r.token = toks.back();
+            r.max_draft = 2;
+            r.max_emit = n_tokens - toks.size();
+            r.seq = qa.get();
+            const Tick a = step1(host, r);
+            r.seq = qb.get();
+            const Tick b = step1(dev, r);
+            ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the host speculator emitted no token";
+            EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, device-flushed prompt vs host";
+            ASSERT_EQ(b.out[0].tokens, a.out[0].tokens)
+                << "emitted tokens, device-flushed prompt " << str(b.out[0].tokens) << " vs host " << str(a.out[0].tokens);
+            toks.insert(toks.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+        }
+        expect_same_state(dev, *qb, host, *qa, "prompt flushed from the device rows vs host rows");
+    }
+
+    // flush_mtp called directly on a long prompt's kept rows (draft_verify + commit: no flush yet): it reads them
+    // only while all three bookkeeping fields match, and drops the buffer either way.
+    enum class Stale { None, Rows, Length, MtpLength };
+    for (const Stale stale : {Stale::None, Stale::Rows, Stale::Length, Stale::MtpLength}) {
+        SCOPED_TRACE("direct flush, stale field " + std::to_string(static_cast<int>(stale)));
+        auto host = make(false, 64);
+        auto dev = make(true, 64);
+        auto qa = vk.seq();
+        auto qb = vk.seq();
+        for (auto [sp, q] : {std::pair{&host, qa.get()}, std::pair{&dev, qb.get()}}) {
+            StepRequest r;
+            r.seq = q;
+            r.prefill = pr;
+            Tick t;
+            sp->draft_verify(std::span(&r, 1), t);
+            sp->commit(std::span(&r, 1), t);
+        }
+        ASSERT_TRUE(qb->hidden_device) << "a long first chunk keeps its rows for the flush";
+        ASSERT_EQ(qb->hidden_device_rows, n) << "kept rows = the chunk's rows";
+        ASSERT_EQ(qb->hidden_device_rows, qb->mtp_queue_size() + 1) << "kept rows = queue + last_hidden";
+        EXPECT_FALSE(qa->hidden_device) << "the host-row speculator keeps no device rows";
+        if (stale == Stale::Rows) qb->hidden_device_rows += 1;
+        if (stale == Stale::Length) qb->hidden_device_len -= 1;
+        if (stale == Stale::MtpLength) qb->hidden_device_mtp_len += 1;
+        SequenceState* pa[] = {qa.get()};
+        SequenceState* pb[] = {qb.get()};
+        host.flush_mtp(pa);
+        dev.flush_mtp(pb);
+        EXPECT_EQ(dev.metrics().trunk_device_flush_rows, stale == Stale::None ? n - 1 : 0)
+            << "rows read from the device (a stale buffer must not be read)";
+        EXPECT_FALSE(qb->hidden_device) << "flush_mtp drops the buffer, read or not";
+        EXPECT_EQ(qb->mtp_queue_size(), 0u) << "queue flushed";
+        ASSERT_TRUE(qa->mtp_kv && qb->mtp_kv) << "both sequences keep their MTP KV";
+        EXPECT_TRUE(dump_kv(*qb->mtp_kv) == dump_kv(*qa->mtp_kv)) << "MTP KV rows, direct flush vs host";
+    }
+
+    // A decode verify's kept rows are read the same way when the engine flushes a retiring sequence (cache_retired):
+    // a short prompt, then one tick whose forced drafts (= plain greedy) are all accepted leaves 3 kept rows, queue 2.
+    {
+        SCOPED_TRACE("direct flush of a decode verify's kept rows");
+        const Toks p1 = prompt("p1");
+        auto off = vk.spec(GateMode::Off, false, false);
+        auto so = vk.seq();
+        const Toks plain = generate(off, *so, p1, 4, 0).tokens;
+        ASSERT_EQ(plain.size(), 4u);
+        auto host = make(false, 64);
+        auto dev = make(true, 64);
+        auto qa = vk.seq();
+        auto qb = vk.seq();
+        for (auto [sp, q] : {std::pair{&host, qa.get()}, std::pair{&dev, qb.get()}}) {
+            StepRequest pre;
+            pre.seq = q;
+            pre.prefill = p1;
+            ASSERT_EQ(step1(*sp, pre).out.at(0).tokens, Toks{plain[0]}) << "prefill token";
+            StepRequest r;
+            r.seq = q;
+            r.token = plain[0];
+            r.max_draft = 2;
+            r.max_emit = 3;
+            r.forced_drafts = std::span(plain).subspan(1, 2);
+            ASSERT_EQ(step1(*sp, r).out.at(0).tokens, Toks(plain.begin() + 1, plain.end())) << "all forced drafts accepted";
+        }
+        ASSERT_TRUE(qb->hidden_device) << "the verify kept its rows";
+        ASSERT_EQ(qb->hidden_device_rows, 3u) << "kept rows = the committed rows";
+        ASSERT_EQ(qb->mtp_queue_size(), 2u) << "queue = kept rows - 1";
+        const std::uint64_t flushed0 = dev.metrics().trunk_device_flush_rows;
+        SequenceState* pa[] = {qa.get()};
+        SequenceState* pb[] = {qb.get()};
+        host.flush_mtp(pa);
+        dev.flush_mtp(pb);
+        EXPECT_EQ(dev.metrics().trunk_device_flush_rows - flushed0, 2u) << "the queue read from the verify's device rows";
+        EXPECT_FALSE(qb->hidden_device) << "flush_mtp drops the buffer";
+        ASSERT_TRUE(qa->mtp_kv && qb->mtp_kv) << "both sequences keep their MTP KV";
+        EXPECT_TRUE(dump_kv(*qb->mtp_kv) == dump_kv(*qa->mtp_kv)) << "MTP KV rows, decode rows flushed from the device vs host";
     }
 }
 

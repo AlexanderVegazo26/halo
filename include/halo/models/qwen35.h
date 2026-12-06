@@ -138,8 +138,8 @@ struct SeqStep {
     /// Buffer of rows x n_embd fp32, row i at i * n_embd): one device copy recorded into the forward, no download,
     /// so the rows can feed an MtpStep::hidden_device directly. Independent of want_hidden (the host download). On
     /// the plain path the buffer is allocated per step (rows x n_embd x 4 bytes of VRAM: a long prompt's rows too),
-    /// so a caller short on memory keeps it to decode steps (the Speculator also asks for it on a prefill of at most
-    /// SpecConfig::mtp_flush_rows rows). Under Qwen35Options::replay_decode a kept trunk step
+    /// so a caller short on memory keeps it to decode steps (the Speculator also asks for it on a sequence's first
+    /// prefill chunk of at most kDeviceFlushChunks x SpecConfig::mtp_flush_rows rows). Under Qwen35Options::replay_decode a kept trunk step
     /// (one sequence or a batch) copies the rows into a fixed buffer of its recording per sequence instead, handed out
     /// here and written again by the next kept step of the same shape; it is part of the recording's key. A caller
     /// that still holds the shared_ptr then is never overwritten: that step gets a fresh buffer and re-records, and so

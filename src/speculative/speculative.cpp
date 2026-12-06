@@ -540,14 +540,22 @@ void Speculator::build_verify(std::span<const StepRequest> reqs, Tick& tick, Ver
         st.gdn = &r.seq->gdn;
         if (s.tree) st.tree_parents = s.parents;
         st.want_hidden = mtp_on(*model_, *r.seq);
-        // Only a step whose rows the next catch-up reads as one block keeps them on the device: a decode verify that
-        // drafted (commit() clears the queue), or a whole prompt in one greedy prefill (the queue was empty and stays
-        // below the flush threshold, so its rows = the queue + last_hidden afterwards). Not a chunk that leaves the
-        // prompt unfinished (the next chunk queues the previous last_hidden first), a longer prompt (flushed from the
-        // host rows right after the tick), nor one whose first decode tick cannot draft (non-greedy, gate closed).
-        const bool whole_prompt = !is_decode(r) && s.len0 == 0 && r.want_output && r.greedy && gate_.allow() &&
-                                  s.fed.size() <= std::max<std::size_t>(1, cfg_.mtp_flush_rows);
-        st.want_hidden_device = st.want_hidden && trunk_device() && (is_decode(r) ? s.k > 0 && s.mtp_flushed : whole_prompt);
+        // Only a step whose rows the next catch-up or flush reads as one block keeps them on the device: a decode
+        // verify that drafted (commit() clears the queue), a whole prompt in one greedy prefill (the queue was empty
+        // and stays below the flush threshold, so its rows = the queue + last_hidden afterwards), or a sequence's first
+        // prefill chunk whose queue reaches the threshold (step() flushes its rows 0..n-2 = the whole queue right after
+        // the tick: flush_mtp reads them from the device, greedy or not), up to kDeviceFlushChunks x the threshold
+        // rows (the buffer is rows x n_embd floats beside the forward's own; a longer chunk flushes from the host
+        // rows). Not a short chunk that leaves the prompt unfinished (the next chunk queues the previous last_hidden
+        // first, so no later chunk's rows are a block), nor a short prompt whose first decode tick cannot draft
+        // (non-greedy, gate closed).
+        const std::size_t flush_rows = std::max<std::size_t>(1, cfg_.mtp_flush_rows);
+        const bool first_chunk = !is_decode(r) && s.len0 == 0;
+        const bool whole_prompt = first_chunk && r.want_output && r.greedy && gate_.allow() && s.fed.size() <= flush_rows;
+        // queue = fed - 1 rows >= flush_rows; at most kDeviceFlushChunks x flush_rows rows of VRAM
+        const bool flushed_chunk = first_chunk && s.fed.size() > flush_rows && s.fed.size() <= kDeviceFlushChunks * flush_rows;
+        st.want_hidden_device = st.want_hidden && trunk_device() &&
+                                (is_decode(r) ? s.k > 0 && s.mtp_flushed : whole_prompt || flushed_chunk);
         s.keep_dev = st.want_hidden_device;
         std::vector<std::size_t>& rows = v.rows[i];
         if (is_decode(r)) {
@@ -709,8 +717,9 @@ void Speculator::commit(std::span<const StepRequest> reqs, Tick& tick, std::span
             const float* const hidden = s.hidden.data();
             for (std::size_t j = 1; j < nk; ++j) push_pair(seq, s.fed[j], hidden + (j - 1) * E, E);
             seq.last_hidden.assign(hidden + (nk - 1) * E, hidden + nk * E);
-            // The queue now holds rows 0..nk-2 of this verify (or of a whole-prompt prefill: nothing was queued
-            // before it) and last_hidden row nk-1, so the next catch-up reads the device copy's first nk rows. Not
+            // The queue now holds rows 0..nk-2 of this verify (or of a first prefill chunk: nothing was queued
+            // before it) and last_hidden row nk-1, so the next catch-up (or a long chunk's flush, rows 0..nk-2)
+            // reads the device copy's first rows. Not
             // after a kept runner-up: its rows are {0, leaf}, not a prefix. (An older buffer is gone already: every
             // draft phase, a prefill tick's too, takes it out of the sequence in build_depth_one.)
             if (s.keep_dev && s.hidden_dev && !s.alt_win) {
@@ -751,11 +760,24 @@ void Speculator::flush_mtp(std::span<state::SequenceState* const> seqs) {
     if (!model_->has_mtp()) return;
     std::vector<MtpStep> steps;
     std::vector<state::SequenceState*> at;
+    std::vector<std::size_t> dev_rows;
     for (state::SequenceState* s : seqs) {
         if (s == nullptr || !s->mtp_kv || s->mtp_queue_tokens.empty()) continue;
+        // The flushed rows leave the queue (and its device copy, if any) whether this flush succeeds or not.
+        const std::shared_ptr<const backend::Buffer> dev = std::exchange(s->hidden_device, nullptr);
+        // Kept device rows (a long first prefill chunk's, build_verify; or a short prompt's / a decode verify's when
+        // the engine flushes a retiring sequence) cover the queue + last_hidden: the queue is their first rows. Only
+        // while they still describe this sequence exactly, like the depth-1 catch-up's check.
+        const bool from_dev = trunk_device() && dev != nullptr && s->hidden_device_rows == s->mtp_queue_size() + 1 &&
+                              s->hidden_device_len == s->length() && s->hidden_device_mtp_len == s->mtp_kv->length();
         MtpStep m;
         m.tokens = s->mtp_queue_tokens;
-        m.hidden = s->mtp_queue_hidden;
+        if (from_dev) {
+            m.hidden_device = dev;
+        } else {
+            m.hidden = s->mtp_queue_hidden;
+        }
+        dev_rows.push_back(from_dev ? s->mtp_queue_size() : 0);
         m.kv = &*s->mtp_kv;
         m.first_position = static_cast<std::int32_t>(s->mtp_kv->length() + 1);
         m.logits = LogitsMode::None;
@@ -766,11 +788,12 @@ void Speculator::flush_mtp(std::span<state::SequenceState* const> seqs) {
     models::StepResult res;
     model_->mtp_forward(steps, res);
     add_cost(res);
-    for (state::SequenceState* s : at) {
+    for (std::size_t j = 0; j < at.size(); ++j) {
+        state::SequenceState* s = at[j];
         metrics_.mtp_flush_rows += s->mtp_queue_tokens.size();
+        metrics_.trunk_device_flush_rows += dev_rows[j];
         s->mtp_queue_tokens.clear();
         s->mtp_queue_hidden.clear();
-        s->hidden_device.reset();  // its rows are in the MTP KV now
     }
 }
 

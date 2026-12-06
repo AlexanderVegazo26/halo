@@ -632,13 +632,27 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     The engine's real prompts are mostly longer than 64 tokens: this helps short prompts only (To measure).
     VulkanSpec.TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows now covers the 4-row p1 prompt (device
     rows = prompt rows, read by the first tick) and the 150-row p0/p2 (none);
-    VulkanSpec.TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill: one chunk below / one row below / at the flush
+    VulkanSpec.TrunkDeviceHiddenKeepsAPrefillOnlyWhenItsRowsAreTheNextBlock (named ...KeepsOnlyAShortWholePromptPrefill then): one chunk below / one row below / at the flush
     threshold, two chunks, non-greedy, each in lockstep with the host-row Speculator bit for bit. Hand mutants 7/7
     killed (~/.cache/halo-loop/q65prefill/mutants.py). tok/s not measured (To measure).
+    **Done 2026-12-06, the Speculator side, part 3 (a long first prefill chunk flushes from the device):** a
+    sequence's first prefill chunk (`len0 == 0`, greedy or not, last chunk or not) whose MTP queue reaches
+    `mtp_flush_rows` keeps its rows on the device too, up to `kDeviceFlushChunks` (4) x `mtp_flush_rows` rows (VRAM
+    bound: 256 x n_embd floats by default, the engine's default `prefill_chunk`), and `flush_mtp` (step()'s flush
+    right after the tick) feeds the queue, the buffer's first rows, as a several-row `MtpStep::hidden_device`
+    instead of uploading `mtp_queue_hidden`. flush_mtp reads any kept buffer only while its rows / length / MTP KV
+    length still match (a decode verify's kept rows too, when the engine's `cache_retired` flushes a retiring
+    sequence) and drops it either way; `Metrics::trunk_device_flush_rows` counts the rows read. Later chunks (their
+    queue starts with the previous chunk's last_hidden) and longer chunks keep flushing from the host rows.
+    VulkanSpec.TrunkDeviceHiddenFlushesALongFirstPrefillChunkFromTheDeviceRows: one chunk over / at the threshold /
+    one row below it, non-greedy, two chunks (the second below or over the threshold), a first chunk of exactly the
+    threshold's rows, over and exactly at the VRAM cap, each in lockstep with the host-row Speculator (MTP KV after the
+    prefill, decode, final state bit for bit); a direct flush with each bookkeeping field stale reads the host rows;
+    a decode verify's kept rows flush from the device. Hand mutants 12/12 killed
+    (~/.cache/halo-loop/q65flush/mutants.py). tok/s not measured (To measure).
     **Next slice:** drop the host download where nothing needs it: carry `last_hidden` / the queue as device rows
     only, downloading for checkpoints and the engine's prefix cache on demand (engine.cpp's `c.last_hidden` copies).
-    Prompts over `mtp_flush_rows` could also flush their MTP queue from the prefill's device rows (mtp_forward
-    already takes several device rows), so long prompts skip that upload too. One more kept MTP slot with a fixed several-row device input would let the
+    One more kept MTP slot with a fixed several-row device input would let the
     catch-up replay under replay_decode (then nullopt could follow device_hidden there too). Also open: the
     device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says batched drafting is
     worth it.
@@ -839,6 +853,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   `HALO_REPLAY_DECODE` (with it nullopt keeps the host rows).
   Part 2, a short whole-prompt prefill keeps its rows on the device (2026-12-06): the same two variants on a prompt of
   at most 64 tokens (the story prompt is longer, so it shows nothing there): first-tick latency.
+  Part 3, a long first prefill chunk flushes its MTP queue from the device (2026-12-06): the same two variants on the
+  story prompt: TTFT (the prefill tick's flush skips a ~64-256-row upload).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their
