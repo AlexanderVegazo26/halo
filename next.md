@@ -520,8 +520,30 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     batch's second member frees it),
     red on the old code. Hand mutants: ~/.cache/halo-loop/q65batch/mutants.py. tok/s not
     measured (concurrent requests with `HALO_REPLAY_DECODE=1`, To measure).
-    **Next slice:** (3g-ii) batched MTP draft depths of several sequences (one-row drafts per sequence in one
-    mtp_forward), then (3g-iii) fused chain ticks of several sequences.
+    **Done 2026-12-06, slice 3g-ii, batched MTP draft steps replay (opt-in, `HALO_REPLAY_DECODE=1`):** the
+    per-depth Speculator's batched drafts (several sequences in one `mtp_forward`, each with host hidden rows in, no
+    device hidden out and the Argmax of one row: the depth-1 catch-up + draft and every deeper host-hidden depth) keep
+    one recording in two more MTP slots (`Impl::mtp_replay[3]`: every member one row, the deeper depths; `[4]`: some
+    member brings a catch-up of several rows, depth 1; code-review finding: one shared slot made a tick's depths evict
+    each other), beside the lone sequence's slots 0..2, so a tick whose batch shrinks to one sequence evicts neither. `Impl::MtpReplay` now keys per sequence (`MtpKey`: MTP SequenceKv,
+    pool storage id, block-table storage and size, rows, logit row, first_position - length, in batch order; the
+    device hidden buffer stays one per recording), and a replay rewrites every sequence's token, position, MTP KV
+    length and hidden-row words at its recorded r0, hands each sequence its argmax word and hidden slice and swaps
+    every sequence's attention share in `StepResult::cost`. `record_mtp`'s kept hidden rows land in one fixed buffer
+    (row r at r * E, sized before any download is recorded, as the trunk's). `drop_replays(kv)` frees every MTP slot
+    that binds that KV. A batch with a Full-logits member (tree drafts), a forced-draft flush (LogitsMode::None) or a
+    device hidden in or out (`HALO_MTP_DEVICE_HIDDEN`: one fixed buffer can't serve several sequences) takes the plain
+    path. Bit for bit the plain model: VulkanSpec.ReplayedBatchedMtpDraftsAreBitwiseThePlainMtpForward (72 batched
+    steps: the order, one member's row count, logit row and first_position - length and the batch size both ways
+    each change alone after a replayable step and re-record; want_hidden off replays; Full / device-hidden-out
+    members take the plain path; tokens, hidden rows, rollbacks and table growth every step; every member's argmax
+    bits, hidden rows, cost, final MTP KV of all three; then 16 ticks alternating a lone draft and the batch replay
+    their own recordings; drop_replays of the lone sequence keeps the batch's, of the batch's second member frees it),
+    red on the old code (106 failures). Hand mutants: ~/.cache/halo-loop/q65mtpbatch/mutants.py. tok/s not measured
+    (concurrent requests with `HALO_REPLAY_DECODE=1`, To measure).
+    **Next slice:** (3g-iii) fused chain ticks of several sequences (`mtp_draft_chain_verify` of a batch); then the
+    device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says batched drafting is
+    worth it.
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -708,6 +730,9 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   Slice 3g-i, batched trunk decode / verify steps replay (2026-12-06): `scripts/bench_decode.py` runs `--parallel 1`, so
   this needs concurrent requests (e.g. `halo serve --parallel 2` + two clients, or `load/`'s k6 smoke) with and without
   `HALO_REPLAY_DECODE=1`: aggregate tok/s and `EngineStats::replay_replayed` against `replay_recorded`.
+  Slice 3g-ii, batched MTP draft steps replay (2026-12-06): same concurrent-request run, per-depth MTP (not
+  `HALO_MTP_CHAIN`, not `HALO_MTP_DEVICE_HIDDEN`): `EngineStats::replay_mtp_replayed` against `replay_mtp_recorded`
+  and the host time per draft depth, with and without `HALO_REPLAY_DECODE=1`.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

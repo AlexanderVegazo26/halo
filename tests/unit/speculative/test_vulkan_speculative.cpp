@@ -1084,6 +1084,208 @@ TEST_F(VulkanSpec, ReplayedMtpDraftsAreBitwiseThePlainMtpForward) {
     }
 }
 
+// next.md step 4 slice 3g-ii at the forward level: the per-depth Speculator's batched MTP drafts (several sequences
+// in one mtp_forward, each with host hidden rows in and the Argmax of one row) keep one recording for the whole batch
+// (slot 3) and replay it while the same sequences come in the same order with the same keys. Each key field changes
+// alone after a replayable step (the batch order, one sequence's row count, its logit row, its first_position -
+// length, the batch size both ways); want_hidden is not in the key (always downloaded), so a member without it
+// replays and gets no hidden; a Full-logits member or a device hidden out takes the plain path. Tokens and hidden rows
+// change every step, the MTP KVs are rolled back by turns and their tables grow every 16 rows. Every member's argmax
+// token and logit bits, hidden rows, StepResult::cost and the final MTP KV rows must equal the plain model's. Then a
+// tick's three kinds of drafts cycle (a depth-1 batch with a catch-up of several rows, a one-row batch of the deeper
+// depths, a lone draft) and each replays its own recording: they keep separate slots (code-review finding: one shared
+// batch slot made a tick's depths evict each other every tick). drop_replays() of the batches' second member frees
+// both batch recordings.
+TEST_F(VulkanSpec, ReplayedBatchedMtpDraftsAreBitwiseThePlainMtpForward) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    ASSERT_TRUE(plain.model->has_mtp()) << "the tiny model needs its MTP block for this test";
+    constexpr std::size_t n_seq = 3;
+    std::array<std::unique_ptr<SequenceState>, n_seq> qp, qr;
+    for (std::size_t i = 0; i < n_seq; ++i) {
+        qp[i] = plain.seq();
+        qr[i] = rep.seq();
+    }
+    struct Drop {  // the kept recordings bind qr: drop them before they go, even on an early return
+        const hm::Qwen35& m;
+        ~Drop() { m.drop_replays(); }
+    } const drop{*rep.model};
+    const std::size_t E = plain.model->n_embd();
+    const auto vocab = static_cast<std::size_t>(plain.model->n_vocab());
+    struct Member {
+        std::size_t seq = 0, rows = 1, logit_row = 0;
+        std::int32_t off = 1;  // first_position - MTP KV length (the Speculator's + 1)
+        bool hidden = true, full = false, dev_out = false;
+        // The kept recording's key (want_hidden is not in it).
+        [[nodiscard]] bool same_key(const Member& o) const {
+            return seq == o.seq && rows == o.rows && logit_row == o.logit_row && off == o.off;
+        }
+    };
+    const auto same_batch_key = [](const std::vector<Member>& x, const std::vector<Member>& y) {
+        if (x.size() != y.size()) return false;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            if (!x[i].same_key(y[i])) return false;
+        }
+        return true;
+    };
+    const auto kept_shape = [](const std::vector<Member>& b) {
+        return b.size() > 1 && std::none_of(b.begin(), b.end(), [](const Member& m) { return m.full || m.dev_out; });
+    };
+    // Mostly [0: one-row draft with hidden, 1: one-row draft without]; per 24 steps each key field changes alone
+    // after steps that leave the recording replayable (a fresh re-record is not replayable yet: its new buffers are
+    // zero-filled), so a key check that missed it would replay the wrong recording.
+    constexpr std::size_t n_main = 72;
+    const Member a{.seq = 0}, b{.seq = 1, .hidden = false};
+    const auto batch_of = [&](std::size_t i) -> std::vector<Member> {
+        if (i >= n_main) {  // a tick's depths: a depth-1 catch-up batch, a one-row batch, then a lone draft
+            switch (i % 3) {
+                case 0: return {a, {.seq = 1, .rows = 2, .logit_row = 1}};
+                case 1: return {a, b};
+                default: return {{.seq = 2}};
+            }
+        }
+        switch (i % 24) {
+            case 4: return {b, a};  // the order alone
+            case 7:
+            case 8:
+            case 9: return {a, {.seq = 1, .rows = 2, .logit_row = 1}};  // sequence 1's row count (a catch-up)
+            case 10: return {a, {.seq = 1, .rows = 2, .logit_row = 0}};  // its logit row alone
+            case 13: return {{.seq = 0, .off = 0}, b};                   // sequence 0's first_position - length alone
+            case 15: return {{.seq = 0, .hidden = false}, b};            // want_hidden alone: replays, hands out none
+            case 16: return {a, {.seq = 1, .full = true}};               // a Full-logits member: the plain path
+            case 17: return {a, {.seq = 1, .dev_out = true}};            // a device hidden out: the plain path
+            case 19:
+            case 20:
+            case 21: return {a, b, {.seq = 2}};  // a third member for 3 steps (replays)
+            default: return {a, b};
+        }
+    };
+    const hm::ReplayStats before = rep.model->replay_stats();
+    constexpr std::size_t n_alt = 18, n_steps = n_main + n_alt;
+    std::size_t kept_steps = 0, hidden_off_replays = 0;
+    std::array<std::uint64_t, 3> alt_replayed{};  // per draft kind of the alternating ticks (i % 3)
+    // Per batch slot: every member one row (the deeper depths) / some member's catch-up of several rows (depth 1).
+    std::array<std::optional<std::vector<Member>>, 2> last_kept;
+    const auto slot_of = [](const std::vector<Member>& b) {
+        return std::all_of(b.begin(), b.end(), [](const Member& m) { return m.rows == 1; }) ? 0 : 1;
+    };
+    for (std::size_t i = 0; i < n_steps; ++i) {
+        const std::vector<Member> batch = batch_of(i);
+        std::string what = "MTP batch step " + std::to_string(i) + ":";
+        for (const Member& m : batch) {
+            what += " [seq " + std::to_string(m.seq) + " rows " + std::to_string(m.rows) + " logit row " +
+                    std::to_string(m.logit_row) + " off " + std::to_string(m.off) + (m.hidden ? " hidden" : "") +
+                    (m.full ? " full" : "") + (m.dev_out ? " dev-out" : "") + " at MTP length " +
+                    std::to_string(qp[m.seq]->mtp_kv->length()) + "]";
+        }
+        SCOPED_TRACE(what);
+        std::vector<Toks> toks(batch.size());
+        std::vector<std::vector<float>> hid(batch.size());
+        std::vector<std::array<std::size_t, 1>> lrow(batch.size());
+        std::vector<hm::MtpStep> sp(batch.size()), sr(batch.size());
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            const Member& m = batch[bi];
+            for (std::size_t j = 0; j < m.rows; ++j) {
+                toks[bi].push_back(static_cast<std::int32_t>((i * 37 + j * 11 + m.seq * 5 + 3) % vocab));
+            }
+            hid[bi].resize(m.rows * E);
+            for (std::size_t x = 0; x < hid[bi].size(); ++x) {
+                hid[bi][x] = std::sin(0.37F * static_cast<float>(x) + 1.3F * static_cast<float>(i) + 0.7F * static_cast<float>(m.seq));
+            }
+            lrow[bi] = {m.logit_row};
+            for (auto* v : {&sp, &sr}) {
+                hm::MtpStep& s = (*v)[bi];
+                s.tokens = toks[bi];
+                s.hidden = hid[bi];
+                s.logit_rows = lrow[bi];
+                s.logits = m.full ? hm::LogitsMode::Full : hm::LogitsMode::Argmax;
+                s.want_hidden = m.hidden;
+                s.want_hidden_device = m.dev_out;
+            }
+            sp[bi].kv = &*qp[m.seq]->mtp_kv;
+            sr[bi].kv = &*qr[m.seq]->mtp_kv;
+            sp[bi].first_position = static_cast<std::int32_t>(sp[bi].kv->length()) + m.off;
+            sr[bi].first_position = static_cast<std::int32_t>(sr[bi].kv->length()) + m.off;
+        }
+        hm::StepResult op, orr;
+        plain.model->mtp_forward(sp, op);
+        const hm::ReplayStats s0 = rep.model->replay_stats();
+        rep.model->mtp_forward(sr, orr);
+        const hm::ReplayStats s1 = rep.model->replay_stats();
+        if (batch.size() > 1 && !kept_shape(batch)) {
+            EXPECT_EQ(s1.mtp_recorded + s1.mtp_replayed, s0.mtp_recorded + s0.mtp_replayed)
+                << "a batch with a Full-logits member or a device hidden out must take the plain path";
+        } else {
+            ++kept_steps;
+            EXPECT_EQ(s1.mtp_recorded + s1.mtp_replayed, s0.mtp_recorded + s0.mtp_replayed + 1)
+                << "a kept-shape step must go through a kept recording";
+        }
+        if (i < n_main && kept_shape(batch)) {
+            const std::optional<std::vector<Member>>& lk = last_kept[slot_of(batch)];
+            if (lk && !same_batch_key(*lk, batch)) {
+                EXPECT_EQ(s1.mtp_recorded, s0.mtp_recorded + 1) << "a changed batch key must re-record, not replay";
+            }
+            if (!batch[0].hidden && s1.mtp_replayed == s0.mtp_replayed + 1) ++hidden_off_replays;
+            last_kept[slot_of(batch)] = batch;
+        }
+        if (i >= n_main) alt_replayed[i % 3] += s1.mtp_replayed - s0.mtp_replayed;
+        ASSERT_EQ(orr.seqs.size(), batch.size());
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            SCOPED_TRACE("sequence " + std::to_string(batch[bi].seq) + " at batch position " + std::to_string(bi));
+            ASSERT_EQ(orr.seqs[bi].argmax.size(), op.seqs.at(bi).argmax.size()) << "argmax rows";
+            const auto& x = op.seqs[bi].argmax.at(0);
+            const auto& y = orr.seqs[bi].argmax.at(0);
+            EXPECT_EQ(y.index, x.index) << "argmax token (fed " << str(toks[bi]) << ")";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(y.value), std::bit_cast<std::uint32_t>(x.value))
+                << "argmax logit bits, replay_decode " << y.value << " vs plain " << x.value;
+            EXPECT_EQ(orr.seqs[bi].hidden.size(), op.seqs[bi].hidden.size()) << "hidden rows";
+            EXPECT_TRUE(orr.seqs[bi].hidden == op.seqs[bi].hidden) << "the hidden rows differ from the plain model's";
+            EXPECT_TRUE(orr.seqs[bi].logits == op.seqs[bi].logits) << "Full logits differ";
+            EXPECT_EQ(orr.seqs[bi].hidden_device != nullptr, op.seqs[bi].hidden_device != nullptr) << "device hidden out";
+        }
+        EXPECT_EQ(orr.cost.kv_bytes, op.cost.kv_bytes) << "StepResult::cost.kv_bytes";
+        EXPECT_EQ(orr.cost.activation_bytes, op.cost.activation_bytes) << "StepResult::cost.activation_bytes";
+        EXPECT_EQ(orr.cost.total(), op.cost.total()) << "StepResult::cost.total()";
+        EXPECT_EQ(orr.cost.weight_passes, op.cost.weight_passes) << "StepResult::cost.weight_passes";
+        // A rejected draft: the Speculator rolls a member's MTP KV back (by turns, so the lengths drift apart).
+        for (std::size_t bi = 0; bi < batch.size(); ++bi) {
+            const Member& m = batch[bi];
+            ASSERT_EQ(qr[m.seq]->mtp_kv->length(), qp[m.seq]->mtp_kv->length()) << "MTP KV length";
+            if ((i + m.seq) % 3 == 2) {
+                for (SequenceState* q : {qp[m.seq].get(), qr[m.seq].get()}) q->mtp_kv->truncate(q->mtp_kv->length() - 1);
+            }
+        }
+    }
+    const hm::ReplayStats st = rep.model->replay_stats();
+    const std::uint64_t rec = st.mtp_recorded - before.mtp_recorded, played = st.mtp_replayed - before.mtp_replayed;
+    EXPECT_EQ(rec + played, kept_steps) << "every kept-shape MTP step goes through a kept recording";
+    // Per 24 steps 6 change the key and 4 step back, each recording twice at worst; the tables grow every ~16 steps.
+    EXPECT_GE(played, n_steps / 6) << "the repeated batch should replay between changes; recorded " << rec;
+    EXPECT_GT(hidden_off_replays, 0u) << "a batch whose first member wants no hidden should replay the recording";
+    // 18 ticks cycling a depth-1 catch-up batch, a one-row batch and a lone draft (6 each): each slot records twice
+    // at first, then a table growth now and then re-records one; each kind must replay its own recording.
+    const std::array<const char*, 3> kinds{"the depth-1 catch-up batch", "the one-row batch", "the lone draft"};
+    for (std::size_t k = 0; k < 3; ++k) {
+        EXPECT_GE(alt_replayed[k], 2u) << kinds[k] << " must replay between the other two kinds of a tick's drafts";
+    }
+    EXPECT_EQ(st.recorded + st.replayed, before.recorded + before.replayed) << "no trunk forward ran";
+    for (std::size_t i = 0; i < n_seq; ++i) {
+        SCOPED_TRACE("sequence " + std::to_string(i));
+        EXPECT_EQ(qr[i]->mtp_kv->length(), qp[i]->mtp_kv->length());
+        EXPECT_TRUE(dump_kv(*qr[i]->mtp_kv) == dump_kv(*qp[i]->mtp_kv)) << "MTP KV rows differ from the plain model's";
+    }
+    // The kept lone recording is sequence 2's, the kept batches [0, 1] (one row each) and [0, 1 with a catch-up].
+    EXPECT_TRUE(st.mtp_kept);
+    rep.model->drop_replays(&*qr[2]->mtp_kv);
+    EXPECT_TRUE(rep.model->replay_stats().mtp_kept) << "drop_replays(the lone sequence's MTP KV) must keep the batch's recording";
+    rep.model->drop_replays(&*qr[1]->mtp_kv);
+    EXPECT_FALSE(rep.model->replay_stats().mtp_kept)
+        << "drop_replays(the batches' second member) must free both batch recordings";
+}
+
 // next.md step 4 slice 3f at the forward level: HALO_MTP_DEVICE_HIDDEN draft ticks (depth 1: host hidden rows in,
 // the last row kept on the device; depths 2..k: the previous depth's device hidden in, one row) through the replaying
 // model's kept MTP recordings, against the plain model (fresh device buffers). Tokens and hidden rows change every

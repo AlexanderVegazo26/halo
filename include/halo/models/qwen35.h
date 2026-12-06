@@ -285,6 +285,13 @@ struct Qwen35Options {
     /// is not the model's current buffer (e.g. from a plain step) takes the plain path; when a host-hidden kept step
     /// would overwrite the buffer while a caller still holds it, the model takes a fresh one and the recordings
     /// that baked the old one re-record. drop_mtp_replays() / drop_replays() release the buffer with the slots.
+    /// Slice 3g-ii: a batch of several sequences in one mtp_forward() (the per-depth Speculator's batched drafts),
+    /// each with host hidden rows in, no device hidden out and the Argmax of one row, keeps two more recordings (one
+    /// for batches of one-row drafts, one for depth-1 batches with a catch-up of several rows, apart from the lone
+    /// sequence's, so neither a tick's depths nor lone and batched drafts evict each other). The next batch of the same sequences in the same
+    /// order, each with the key above, rewrites every sequence's words at its recorded rows and replays; any other
+    /// batch re-records it. A batch with a Full-logits member or a device hidden in or out takes the plain path.
+    /// drop_replays(kv) frees every MTP recording that binds that MTP KV.
     /// Slice 3e-ii: mtp_draft_chain_verify() keeps one more recording, its last fused tick of one sequence: one
     /// host-hidden chain step with k >= 1 drafts linked to a verify step of the kept trunk shape above (k + 1 linear
     /// rows, Argmax of every row, hidden optional). The next tick with the same trunk key, the same MTP SequenceKv
