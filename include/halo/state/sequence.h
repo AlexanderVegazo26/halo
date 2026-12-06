@@ -46,7 +46,7 @@ struct SequenceState {
     std::vector<std::int32_t> mtp_queue_tokens;
     std::vector<float> mtp_queue_hidden;
     /// Device copy of the rows the next MTP depth-1 catch-up reads (mtp_queue_hidden's rows, then last_hidden: row i
-    /// at i * n_embd), kept by the Speculator from the last verify's SeqStep::want_hidden_device output
+    /// at i * n_embd), kept by the Speculator from the last verify's (or whole-prompt prefill's) SeqStep::want_hidden_device output
     /// (SpecConfig::trunk_device_hidden) so that catch-up uploads nothing. A cache of the host rows, never the only
     /// copy: it is used only while hidden_device_rows == mtp_queue_size() + 1, length() == hidden_device_len and the
     /// MTP KV length == hidden_device_mtp_len, and the Speculator drops it once its draft phase has read it (a buffer

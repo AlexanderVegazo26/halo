@@ -171,6 +171,8 @@ struct SpecConfig {
     /// next.md step 4, the trunk hidden on the device: a decode verify that drafted also keeps its rows' trunk hidden
     /// on the device (SeqStep::want_hidden_device), and the next tick's MTP depth-1 catch-up reads them from there
     /// (MtpStep::hidden_device, several rows) instead of uploading SequenceState::mtp_queue_hidden + last_hidden.
+    /// A whole prompt prefilled in one greedy step does the same when its queue stays below mtp_flush_rows (the first
+    /// decode tick's catch-up reads the prompt's rows); chunked and longer prompts keep only the host rows.
     /// The host rows are still downloaded (checkpoints, the prefix cache and every fallback read them). Per-depth
     /// drafting only: chained drafting (mtp_draft_chain*) takes a one-row device hidden, so it never uses it.
     /// nullopt = HALO_MTP_TRUNK_DEVICE_HIDDEN ("0" off, else on; read once) when set, otherwise
@@ -267,6 +269,7 @@ struct Tick {
         /// sequence for the next tick's depth-1 catch-up.
         std::shared_ptr<backend::Buffer> hidden_dev;
         std::size_t dev_rows = 0;      ///< depth-1 rows this tick read from the sequence's device rows
+        bool keep_dev = false;         ///< build_verify asked for hidden_dev: commit() hands it to the sequence
     };
     std::vector<Seq> seqs;
     enum class Phase : std::uint8_t { Empty, Drafted, Verified, Committed } phase = Phase::Empty;

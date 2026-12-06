@@ -1819,6 +1819,9 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
     constexpr std::size_t n_tokens = 24;
     for (const char* p : {"p0", "p1", "p2"}) {
         const Toks pr = prompt(p);
+        // A prompt within mtp_flush_rows keeps its rows on the device for the first catch-up; a longer one is
+        // flushed from the host rows right after the prefill (p0 has 150 rows, p1 4).
+        const std::size_t pre_rows = pr.size() <= SpecConfig{}.mtp_flush_rows ? pr.size() : 0;
         auto off = vk.spec(GateMode::Off, false, false);
         auto so = vk.seq();
         const Toks plain = generate(off, *so, pr, n_tokens + 4, 0).tokens;
@@ -1839,9 +1842,14 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
                     Toks ta = step1(host, pre).out.at(0).tokens;
                     pre.seq = qb.get();
                     ASSERT_EQ(step1(dev, pre).out.at(0).tokens, ta) << "prefill token";
-                    EXPECT_FALSE(qb->hidden_device) << "a prefill keeps no device rows";
+                    ASSERT_EQ(qb->hidden_device != nullptr, pre_rows > 0) << "device rows after a " << pr.size() << "-row prefill";
+                    if (pre_rows > 0) {
+                        EXPECT_EQ(qb->hidden_device_rows, pre_rows) << "prefill device rows = the prompt's rows";
+                        EXPECT_EQ(qb->hidden_device_rows, qb->mtp_queue_size() + 1) << "prefill device rows = queue + last_hidden";
+                    }
+                    EXPECT_FALSE(qa->hidden_device) << "explicit false keeps no device rows after the prefill";
                     std::uint64_t expect_rows = 0;
-                    std::size_t prev_rows = 0;  // device rows the previous tick left (0: none)
+                    std::size_t prev_rows = pre_rows;  // device rows the previous tick left (0: none)
                     std::size_t ticks = 0;
                     while (ta.size() < n_tokens) {
                         StepRequest r;
@@ -1877,7 +1885,8 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
                     EXPECT_EQ(Toks(ta.begin(), ta.end()), Toks(plain.begin(), plain.begin() + static_cast<std::ptrdiff_t>(ta.size())))
                         << "MTP greedy must equal plain greedy";
                     EXPECT_EQ(dev.metrics().trunk_device_rows, expect_rows) << "device rows read over the run";
-                    EXPECT_GE(dev.metrics().trunk_device_rows, ticks - 1) << "every tick after the first reads device rows";
+                    EXPECT_GE(dev.metrics().trunk_device_rows, pre_rows + ticks - 1)
+                        << "the first tick reads a short prompt's device rows, every later one the previous verify's";
                     if (forced) EXPECT_GT(dev.metrics().trunk_device_rows, ticks) << "accepted drafts make several-row catch-ups";
                     EXPECT_EQ(host.metrics().trunk_device_rows, 0u) << "explicit false keeps the host rows";
                     expect_same_state(dev, *qb, host, *qa, "device-row catch-up vs host rows");
@@ -1887,6 +1896,112 @@ TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
                 }
             }
         }
+    }
+}
+
+// A prefill keeps its rows on the device only when they are exactly the next catch-up's and that catch-up can draft:
+// a whole prompt in one greedy step (nothing queued before it) whose queue stays below mtp_flush_rows. A chunk that
+// leaves the prompt unfinished keeps none (the next chunk queues its last_hidden first), nor does the chunk after it,
+// nor a non-greedy prefill; a prompt at the flush threshold would be flushed from the host rows right after the tick,
+// so it allocates none (prefill via draft_verify + commit: step() would flush and hide that). Lockstep against the host-row Speculator: the decode that follows must equal it bit for bit, and the first
+// decode tick reads exactly the kept rows.
+TEST_F(VulkanSpec, TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel vk(ctx, *nm_, /*reuse=*/false);
+    const auto make = [&](bool trunk, std::size_t flush) {
+        SpecConfig c;
+        c.max_draft = 2;
+        c.gate.mode = GateMode::Always;
+        c.device_hidden = false;
+        c.chain = false;
+        c.trunk_device_hidden = trunk;
+        c.mtp_flush_rows = flush;
+        return Speculator(*vk.model, c);
+    };
+    const Toks pr = prompt("p1");
+    ASSERT_GE(pr.size(), 4u) << "p1 must split into two chunks of at least 2 rows";
+    const std::size_t n = pr.size();
+    const std::size_t half = n / 2;
+    struct Case {
+        const char* name;
+        std::size_t flush;
+        std::size_t split;  // rows of the first chunk; n = one chunk
+        std::size_t kept;   // device rows expected after the last chunk (0 = none)
+        std::size_t first;  // device rows expected after the first chunk
+        bool greedy = true;
+    };
+    const Case cases[] = {
+        {"one chunk below the flush threshold", 64, n, n, n},
+        {"one chunk, queue one row below the threshold", n, n, n, n},
+        {"one chunk, queue at the threshold", n - 1, n, 0, 0},
+        {"two chunks", 64, half, 0, 0},
+        {"one chunk, non-greedy", 64, n, 0, 0, false},
+    };
+    constexpr std::size_t n_tokens = 12;
+    for (const Case& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto host = make(false, c.flush);
+        auto dev = make(true, c.flush);
+        auto qa = vk.seq();
+        auto qb = vk.seq();
+        const auto prefill = [&c](Speculator& sp, SequenceState& q, std::span<const std::int32_t> chunk, bool last) {
+            StepRequest r;
+            r.seq = &q;
+            r.greedy = c.greedy;
+            r.prefill = chunk;
+            r.want_output = last;
+            Tick t;
+            sp.draft_verify(std::span(&r, 1), t);
+            sp.commit(std::span(&r, 1), t);
+            return t;
+        };
+        const std::span<const std::int32_t> all(pr);
+        Tick ta = prefill(host, *qa, all.first(c.split), c.split == n);
+        Tick tb = prefill(dev, *qb, all.first(c.split), c.split == n);
+        EXPECT_EQ(qb->hidden_device != nullptr, c.first > 0) << "device rows after the first chunk";
+        if (qb->hidden_device) {
+            EXPECT_EQ(qb->hidden_device_rows, c.first) << "first chunk's device rows";
+            EXPECT_EQ(qb->hidden_device_rows, qb->mtp_queue_size() + 1) << "first chunk's rows = queue + last_hidden";
+        }
+        if (c.split < n) {
+            ta = prefill(host, *qa, all.subspan(c.split), true);
+            tb = prefill(dev, *qb, all.subspan(c.split), true);
+        }
+        EXPECT_FALSE(qa->hidden_device) << "the host-row speculator keeps no device rows";
+        EXPECT_EQ(qb->hidden_device != nullptr, c.kept > 0) << "device rows after the prompt";
+        if (qb->hidden_device) EXPECT_EQ(qb->hidden_device_rows, c.kept) << "prompt device rows";
+        Toks toks = ta.out.at(0).tokens;
+        ASSERT_EQ(tb.out.at(0).tokens, toks) << "prefill token";
+        if (!c.greedy) {  // a non-greedy prefill returns the last row's logits: continue greedily from their argmax
+            const std::vector<float>& la = ta.out[0].logits;
+            ASSERT_FALSE(la.empty()) << "non-greedy prefill logits";
+            ASSERT_TRUE(tb.out[0].logits == la) << "non-greedy prefill logits, device rows vs host rows";
+            toks = {static_cast<std::int32_t>(std::max_element(la.begin(), la.end()) - la.begin())};
+        }
+        std::size_t ticks = 0;
+        while (toks.size() < n_tokens) {
+            StepRequest r;
+            r.token = toks.back();
+            r.max_draft = 2;
+            r.max_emit = n_tokens - toks.size();
+            r.seq = qa.get();
+            const Tick a = step1(host, r);
+            r.seq = qb.get();
+            const std::uint64_t rows0 = dev.metrics().trunk_device_rows;
+            const Tick b = step1(dev, r);
+            SCOPED_TRACE("tick " + std::to_string(ticks));
+            ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the host speculator emitted no token";
+            EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, device rows vs host rows";
+            ASSERT_EQ(b.out[0].tokens, a.out[0].tokens)
+                << "emitted tokens, device rows " << str(b.out[0].tokens) << " vs host rows " << str(a.out[0].tokens);
+            if (ticks == 0) {
+                EXPECT_EQ(dev.metrics().trunk_device_rows - rows0, c.kept) << "the first catch-up reads the prompt's device rows";
+            }
+            toks.insert(toks.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+            ++ticks;
+        }
+        EXPECT_EQ(host.metrics().trunk_device_rows, 0u) << "explicit false keeps the host rows";
+        expect_same_state(dev, *qb, host, *qa, "prefill device rows vs host rows");
     }
 }
 

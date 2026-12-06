@@ -622,10 +622,23 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     steps still replay and the outputs equal the plain model's. Hand mutants 6/6 killed (never read, buffer held into
     the verify, stale length, host rows passed too, verify keeps none, rows = fed rows;
     ~/.cache/halo-loop/q65spec/mutants.py). tok/s not measured (To measure).
+    **Done 2026-12-06, the Speculator side, part 2 (a whole-prompt prefill keeps its rows on the device too):** a
+    greedy prefill of a whole prompt in one step (`len0 == 0`, `want_output`, the gate open) whose MTP queue stays
+    below `mtp_flush_rows` (rows <= 64 by default) sets `want_hidden_device`, and commit() hands the buffer to the
+    sequence (`Tick::Seq::keep_dev`: build_verify's decision, the one condition), so the first decode tick's depth-1
+    catch-up reads the prompt's rows from the device instead of uploading them. Chunked prompts (an unfinished chunk:
+    the next chunk queues its last_hidden first), longer prompts (flushed from the host rows right after the tick)
+    and non-greedy prefills keep only the host rows, so the VRAM cost is at most 64 x n_embd x 4 bytes per prompt.
+    The engine's real prompts are mostly longer than 64 tokens: this helps short prompts only (To measure).
+    VulkanSpec.TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows now covers the 4-row p1 prompt (device
+    rows = prompt rows, read by the first tick) and the 150-row p0/p2 (none);
+    VulkanSpec.TrunkDeviceHiddenKeepsOnlyAShortWholePromptPrefill: one chunk below / one row below / at the flush
+    threshold, two chunks, non-greedy, each in lockstep with the host-row Speculator bit for bit. Hand mutants 7/7
+    killed (~/.cache/halo-loop/q65prefill/mutants.py). tok/s not measured (To measure).
     **Next slice:** drop the host download where nothing needs it: carry `last_hidden` / the queue as device rows
-    only, downloading for checkpoints and the engine's prefix cache on demand (engine.cpp's `c.last_hidden` copies),
-    and set `want_hidden_device` on prefill steps too (the queue after a prefill is also a prefix of its rows; VRAM:
-    rows x n_embd x 4 bytes per prompt). One more kept MTP slot with a fixed several-row device input would let the
+    only, downloading for checkpoints and the engine's prefix cache on demand (engine.cpp's `c.last_hidden` copies).
+    Prompts over `mtp_flush_rows` could also flush their MTP queue from the prefill's device rows (mtp_forward
+    already takes several device rows), so long prompts skip that upload too. One more kept MTP slot with a fixed several-row device input would let the
     catch-up replay under replay_decode (then nullopt could follow device_hidden there too). Also open: the
     device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says batched drafting is
     worth it.
@@ -824,6 +837,8 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   Trunk hidden on the device, Speculator side part 1 (2026-12-06): `--variants mtp-device-hidden,mtp-device-hidden-host-trunk`
   (the second keeps the depth-1 upload: `HALO_MTP_TRUNK_DEVICE_HIDDEN=0`): tok/s and host time per tick, without
   `HALO_REPLAY_DECODE` (with it nullopt keeps the host rows).
+  Part 2, a short whole-prompt prefill keeps its rows on the device (2026-12-06): the same two variants on a prompt of
+  at most 64 tokens (the story prompt is longer, so it shows nothing there): first-tick latency.
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

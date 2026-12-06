@@ -199,9 +199,10 @@ struct Speculator::DepthOne {
     std::vector<std::vector<std::int32_t>> toks;
     std::vector<std::vector<float>> hid;
     std::vector<std::size_t> last_row;
-    /// Per sequence: the previous verify's device hidden rows (SequenceState::hidden_device) when they cover exactly
-    /// this catch-up; null = the host rows in `hid`. Filled only when trunk_device() holds, i.e. never on the chained
-    /// path (whose draft_verify keeps this struct alive into the verify); draft() drops it before its verify.
+    /// Per sequence: the previous verify's (or whole-prompt prefill's) device hidden rows
+    /// (SequenceState::hidden_device) when they cover exactly this catch-up; null = the host rows in `hid`. Filled
+    /// only when trunk_device() holds, i.e. never on the chained path (whose draft_verify keeps this struct alive
+    /// into the verify); draft() drops it before its verify.
     std::vector<std::shared_ptr<const backend::Buffer>> dev;
     std::vector<MtpStep> steps;
 };
@@ -539,8 +540,15 @@ void Speculator::build_verify(std::span<const StepRequest> reqs, Tick& tick, Ver
         st.gdn = &r.seq->gdn;
         if (s.tree) st.tree_parents = s.parents;
         st.want_hidden = mtp_on(*model_, *r.seq);
-        // Only a verify that drafted leaves rows the next catch-up reads as one block (commit() clears the queue).
-        st.want_hidden_device = st.want_hidden && is_decode(r) && s.k > 0 && s.mtp_flushed && trunk_device();
+        // Only a step whose rows the next catch-up reads as one block keeps them on the device: a decode verify that
+        // drafted (commit() clears the queue), or a whole prompt in one greedy prefill (the queue was empty and stays
+        // below the flush threshold, so its rows = the queue + last_hidden afterwards). Not a chunk that leaves the
+        // prompt unfinished (the next chunk queues the previous last_hidden first), a longer prompt (flushed from the
+        // host rows right after the tick), nor one whose first decode tick cannot draft (non-greedy, gate closed).
+        const bool whole_prompt = !is_decode(r) && s.len0 == 0 && r.want_output && r.greedy && gate_.allow() &&
+                                  s.fed.size() <= std::max<std::size_t>(1, cfg_.mtp_flush_rows);
+        st.want_hidden_device = st.want_hidden && trunk_device() && (is_decode(r) ? s.k > 0 && s.mtp_flushed : whole_prompt);
+        s.keep_dev = st.want_hidden_device;
         std::vector<std::size_t>& rows = v.rows[i];
         if (is_decode(r)) {
             rows.resize(r.greedy ? s.fed.size() : 1);
@@ -701,9 +709,11 @@ void Speculator::commit(std::span<const StepRequest> reqs, Tick& tick, std::span
             const float* const hidden = s.hidden.data();
             for (std::size_t j = 1; j < nk; ++j) push_pair(seq, s.fed[j], hidden + (j - 1) * E, E);
             seq.last_hidden.assign(hidden + (nk - 1) * E, hidden + nk * E);
-            // The queue now holds rows 0..nk-2 of this verify and last_hidden row nk-1, so the next catch-up reads
-            // the device copy's first nk rows. Not after a kept runner-up: its rows are {0, leaf}, not a prefix.
-            if (s.mtp_flushed && s.hidden_dev && !s.alt_win) {
+            // The queue now holds rows 0..nk-2 of this verify (or of a whole-prompt prefill: nothing was queued
+            // before it) and last_hidden row nk-1, so the next catch-up reads the device copy's first nk rows. Not
+            // after a kept runner-up: its rows are {0, leaf}, not a prefix. (An older buffer is gone already: every
+            // draft phase, a prefill tick's too, takes it out of the sequence in build_depth_one.)
+            if (s.keep_dev && s.hidden_dev && !s.alt_win) {
                 seq.hidden_device = std::move(s.hidden_dev);
                 seq.hidden_device_rows = nk;
                 seq.hidden_device_len = seq.length();
