@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -44,6 +45,16 @@ struct SequenceState {
     /// trunk hidden h_{p-1} (row-major, n_embd floats per pair).
     std::vector<std::int32_t> mtp_queue_tokens;
     std::vector<float> mtp_queue_hidden;
+    /// Device copy of the rows the next MTP depth-1 catch-up reads (mtp_queue_hidden's rows, then last_hidden: row i
+    /// at i * n_embd), kept by the Speculator from the last verify's SeqStep::want_hidden_device output
+    /// (SpecConfig::trunk_device_hidden) so that catch-up uploads nothing. A cache of the host rows, never the only
+    /// copy: it is used only while hidden_device_rows == mtp_queue_size() + 1, length() == hidden_device_len and the
+    /// MTP KV length == hidden_device_mtp_len, and the Speculator drops it once its draft phase has read it (a buffer
+    /// still held would make Qwen35Options::replay_decode re-record the next verify).
+    std::shared_ptr<backend::Buffer> hidden_device;
+    std::size_t hidden_device_rows = 0;
+    std::size_t hidden_device_len = 0;
+    std::size_t hidden_device_mtp_len = 0;
 
     [[nodiscard]] std::size_t length() const noexcept { return kv.length(); }
     [[nodiscard]] std::size_t mtp_queue_size() const noexcept { return mtp_queue_tokens.size(); }
@@ -56,6 +67,10 @@ struct SequenceState {
         last_hidden.clear();
         mtp_queue_tokens.clear();
         mtp_queue_hidden.clear();
+        hidden_device.reset();
+        hidden_device_rows = 0;
+        hidden_device_len = 0;
+        hidden_device_mtp_len = 0;
     }
 };
 

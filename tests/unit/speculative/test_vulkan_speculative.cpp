@@ -1793,6 +1793,170 @@ TEST_F(VulkanSpec, ReplayDecodeKeepsTheTrunkDeviceHiddenRowsInAFixedBufferPerSeq
     EXPECT_TRUE(dump_kv(db->kv) == dump_kv(hb->kv)) << "batch sequence 1: trunk KV rows differ";
 }
 
+// next.md step 4, the trunk hidden on the device, Speculator side (SpecConfig::trunk_device_hidden): a decode verify
+// that drafted keeps its rows' trunk hidden on the device, and the next tick's MTP depth-1 catch-up reads its first
+// n_keep rows from there (MtpStep::hidden_device) instead of uploading the queue + last_hidden. Lockstep against the
+// host-row Speculator: every tick's drafts and tokens, then the trunk KV, GDN state, carried hidden and MTP KV must be
+// bit for bit equal. Forced drafts that equal plain greedy are all accepted, so the catch-up reads up to k + 1 device
+// rows (a wrong row offset changes the MTP KV rows); real drafts on the tiny model are rejected (one row). The
+// Speculator must count exactly the rows the previous verify left whenever the next tick drafts.
+TEST_F(VulkanSpec, TrunkDeviceHiddenFeedsTheNextCatchUpBitwiseLikeTheHostRows) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel vk(ctx, *nm_, /*reuse=*/false);
+    ASSERT_FALSE(vk.model->replay_decode());
+    const auto make = [&](bool device_hidden, std::optional<bool> trunk) {
+        SpecConfig c;
+        c.max_draft = 3;
+        c.gate.mode = GateMode::Always;
+        c.device_hidden = device_hidden;
+        c.chain = false;
+        c.trunk_device_hidden = trunk;
+        return Speculator(*vk.model, c);
+    };
+    // nullopt follows device_hidden on a model that does not replay decode steps; chained drafting never uses it.
+    EXPECT_EQ(make(true, std::nullopt).config().trunk_device_hidden, std::optional<bool>(true)) << "nullopt + device_hidden, no replay_decode";
+    EXPECT_EQ(make(false, std::nullopt).config().trunk_device_hidden, std::optional<bool>(false)) << "nullopt without device_hidden";
+    constexpr std::size_t n_tokens = 24;
+    for (const char* p : {"p0", "p1", "p2"}) {
+        const Toks pr = prompt(p);
+        auto off = vk.spec(GateMode::Off, false, false);
+        auto so = vk.seq();
+        const Toks plain = generate(off, *so, pr, n_tokens + 4, 0).tokens;
+        ASSERT_EQ(plain.size(), n_tokens + 4);
+        for (const bool forced : {false, true}) {
+            for (const bool dh : {false, true}) {
+                for (const std::size_t k : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+                    SCOPED_TRACE(std::string(p) + (forced ? " forced" : " real") + (dh ? " +device_hidden" : "") +
+                                 " k=" + std::to_string(k));
+                    auto host = make(false, false);
+                    auto dev = make(dh, true);
+                    ASSERT_EQ(dev.config().trunk_device_hidden, std::optional<bool>(true));
+                    auto qa = vk.seq();
+                    auto qb = vk.seq();
+                    StepRequest pre;
+                    pre.prefill = pr;
+                    pre.seq = qa.get();
+                    Toks ta = step1(host, pre).out.at(0).tokens;
+                    pre.seq = qb.get();
+                    ASSERT_EQ(step1(dev, pre).out.at(0).tokens, ta) << "prefill token";
+                    EXPECT_FALSE(qb->hidden_device) << "a prefill keeps no device rows";
+                    std::uint64_t expect_rows = 0;
+                    std::size_t prev_rows = 0;  // device rows the previous tick left (0: none)
+                    std::size_t ticks = 0;
+                    while (ta.size() < n_tokens) {
+                        StepRequest r;
+                        r.token = ta.back();
+                        r.max_draft = k;
+                        r.max_emit = n_tokens - ta.size();
+                        const std::size_t pos = ta.size() - 1;  // r.token = plain[pos]; draft j = plain[pos + j]
+                        const std::size_t nf = forced ? std::min(k, r.max_emit - 1) : 0;
+                        if (nf > 0) r.forced_drafts = std::span(plain).subspan(pos + 1, nf);
+                        r.seq = qa.get();
+                        const Tick a = step1(host, r);
+                        r.seq = qb.get();
+                        const std::uint64_t rows0 = dev.metrics().trunk_device_rows;
+                        const Tick b = step1(dev, r);
+                        SCOPED_TRACE("tick " + std::to_string(ticks) + " at length " + std::to_string(qa->length()));
+                        ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the host speculator emitted no token";
+                        EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, device rows vs host rows";
+                        ASSERT_EQ(b.out[0].tokens, a.out[0].tokens)
+                            << "emitted tokens, device rows " << str(b.out[0].tokens) << " vs host rows " << str(a.out[0].tokens);
+                        const bool drafted = b.seqs.at(0).mtp_flushed;
+                        if (drafted) expect_rows += prev_rows;
+                        EXPECT_EQ(dev.metrics().trunk_device_rows - rows0, drafted ? prev_rows : 0)
+                            << "depth-1 rows read from the previous verify's device hidden";
+                        prev_rows = b.seqs[0].k > 0 && b.seqs[0].mtp_flushed && !b.seqs[0].alt_win ? b.out[0].n_keep : 0;
+                        EXPECT_EQ(qb->hidden_device != nullptr, prev_rows > 0) << "device rows kept for the next tick";
+                        if (prev_rows > 0) {
+                            EXPECT_EQ(qb->hidden_device_rows, prev_rows) << "kept rows = the committed rows";
+                            EXPECT_EQ(qb->hidden_device_rows, qb->mtp_queue_size() + 1) << "kept rows = queue + last_hidden";
+                        }
+                        ta.insert(ta.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+                        ++ticks;
+                    }
+                    EXPECT_EQ(Toks(ta.begin(), ta.end()), Toks(plain.begin(), plain.begin() + static_cast<std::ptrdiff_t>(ta.size())))
+                        << "MTP greedy must equal plain greedy";
+                    EXPECT_EQ(dev.metrics().trunk_device_rows, expect_rows) << "device rows read over the run";
+                    EXPECT_GE(dev.metrics().trunk_device_rows, ticks - 1) << "every tick after the first reads device rows";
+                    if (forced) EXPECT_GT(dev.metrics().trunk_device_rows, ticks) << "accepted drafts make several-row catch-ups";
+                    EXPECT_EQ(host.metrics().trunk_device_rows, 0u) << "explicit false keeps the host rows";
+                    expect_same_state(dev, *qb, host, *qa, "device-row catch-up vs host rows");
+                    // flush_mtp moved every queued row into the MTP KV: only a one-row buffer (= last_hidden, the
+                    // queue was empty and not flushed) may stay; a longer one would cover rows that are gone.
+                    if (qb->hidden_device) EXPECT_EQ(qb->hidden_device_rows, 1u) << "device rows kept past flush_mtp";
+                }
+            }
+        }
+    }
+}
+
+// The same under replay_decode, forced on: the catch-up reads the device rows (mtp_forward's plain path) and drops
+// them before the verify, so the kept trunk recording still replays most verify steps (a buffer the Speculator still
+// held would make every one re-record). nullopt resolves to off there.
+TEST_F(VulkanSpec, TrunkDeviceHiddenUnderReplayDecodeStillReplaysTheVerify) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const VkModel plain(ctx, *nm_, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0});
+    const VkModel rep(ctx, *nm_,
+                      hm::Qwen35Options{
+                          .reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .replay_form = true, .replay_decode = true});
+    const auto make = [](const VkModel& m, std::optional<bool> trunk) {
+        SpecConfig c;
+        c.max_draft = 3;
+        c.gate.mode = GateMode::Always;
+        c.device_hidden = true;
+        c.chain = false;
+        c.trunk_device_hidden = trunk;
+        return Speculator(*m.model, c);
+    };
+    EXPECT_EQ(make(rep, std::nullopt).config().trunk_device_hidden, std::optional<bool>(false)) << "nullopt under replay_decode";
+    constexpr std::size_t n_tokens = 40;
+    for (const char* p : {"p0", "p1"}) {
+        for (const std::size_t k : {std::size_t{1}, std::size_t{3}}) {
+            SCOPED_TRACE(std::string(p) + " k=" + std::to_string(k));
+            auto sa = make(plain, false);
+            auto sb = make(rep, true);
+            auto qa = plain.seq();
+            auto qb = rep.seq();
+            struct Drop {  // the kept recordings bind qb: drop them before qb goes, even on an early return
+                const hm::Qwen35& m;
+                ~Drop() { m.drop_replays(); }
+            } const drop{*rep.model};
+            const hm::ReplayStats before = rep.model->replay_stats();
+            const Toks pr = prompt(p);
+            StepRequest pre;
+            pre.prefill = pr;
+            pre.seq = qa.get();
+            Toks ta = step1(sa, pre).out.at(0).tokens;
+            pre.seq = qb.get();
+            ASSERT_EQ(step1(sb, pre).out.at(0).tokens, ta) << "prefill token";
+            std::size_t ticks = 0;
+            while (ta.size() < n_tokens) {
+                StepRequest r;
+                r.token = ta.back();
+                r.max_draft = k;
+                r.max_emit = n_tokens - ta.size();
+                r.seq = qa.get();
+                const Tick a = step1(sa, r);
+                r.seq = qb.get();
+                const Tick b = step1(sb, r);
+                SCOPED_TRACE("tick " + std::to_string(ticks));
+                ASSERT_FALSE(a.out.at(0).tokens.empty()) << "the plain speculator emitted no token";
+                EXPECT_EQ(b.out.at(0).drafts, a.out[0].drafts) << "drafts, replay + device rows vs plain host rows";
+                ASSERT_EQ(b.out[0].tokens, a.out[0].tokens) << "emitted tokens";
+                ta.insert(ta.end(), a.out[0].tokens.begin(), a.out[0].tokens.end());
+                ++ticks;
+            }
+            const hm::ReplayStats st = rep.model->replay_stats();
+            const std::uint64_t rec = st.recorded - before.recorded, played = st.replayed - before.replayed;
+            EXPECT_EQ(rec + played, ticks) << "every verify goes through the kept recording";
+            EXPECT_GE(played * 2, ticks) << "most verify steps should replay with the device rows dropped in time: " << played
+                                          << " of " << ticks << " (recorded " << rec << ")";
+            EXPECT_GE(sb.metrics().trunk_device_rows, ticks - 1) << "every tick after the first reads device rows";
+            expect_same_state(sb, *qb, sa, *qa, "replay + device rows vs plain host rows");
+        }
+    }
+}
+
 // next.md step 4 slice 3e-ii at the forward level: fused draft + verify ticks (mtp_draft_chain_verify of one
 // sequence, host hidden) through the replaying model's kept chain recording, against the plain model's fused tick.
 // The tokens, hidden rows and lengths change every tick (a replay must re-read every word), the trunk and MTP KVs are

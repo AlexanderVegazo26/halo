@@ -168,6 +168,18 @@ struct SpecConfig {
     /// config() reports what runs. Set them to test every path in one process.
     std::optional<bool> device_hidden = std::nullopt;  ///< MTP hidden stays on the device between draft depths
     std::optional<bool> chain = std::nullopt;          ///< all draft depths in one submit (needs Limits::lm_head_ids)
+    /// next.md step 4, the trunk hidden on the device: a decode verify that drafted also keeps its rows' trunk hidden
+    /// on the device (SeqStep::want_hidden_device), and the next tick's MTP depth-1 catch-up reads them from there
+    /// (MtpStep::hidden_device, several rows) instead of uploading SequenceState::mtp_queue_hidden + last_hidden.
+    /// The host rows are still downloaded (checkpoints, the prefix cache and every fallback read them). Per-depth
+    /// drafting only: chained drafting (mtp_draft_chain*) takes a one-row device hidden, so it never uses it.
+    /// nullopt = HALO_MTP_TRUNK_DEVICE_HIDDEN ("0" off, else on; read once) when set, otherwise
+    /// device_hidden && !model.replay_decode(): a several-row device input takes mtp_forward's plain path, so under
+    /// replay_decode it would cost the depth-1 step its kept MTP recording. Forced on there, a sequence that sits out
+    /// a tick still holds its kept trunk recording's buffer, so the next step of that shape re-records. Costs one VRAM
+    /// buffer of (k + 1) x n_embd floats per drafting sequence per verify on the plain path; an allocation failure
+    /// there is a verify Error(Memory) like any other (the engine evicts, then drops MTP).
+    std::optional<bool> trunk_device_hidden = std::nullopt;
 };
 
 /// True when the environment variable HALO_MTP_TREE is set to something other than "" / "0"
@@ -227,6 +239,8 @@ struct Metrics {
     std::uint64_t trunk_passes = 0;        ///< cumulative trunk weight passes
     std::uint64_t weight_passes = 0;       ///< cumulative trunk + MTP weight passes
     std::uint64_t fused_ticks = 0;         ///< ticks whose draft chain + verify ran in one submit (draft_verify)
+    /// MTP depth-1 rows read from the previous verify's device hidden instead of uploaded (trunk_device_hidden)
+    std::uint64_t trunk_device_rows = 0;
 };
 
 /// Per-tick working state (one entry per StepRequest, same order).
@@ -249,6 +263,10 @@ struct Tick {
         std::int32_t alt = -1;         ///< the second-best depth-1 candidate d1' (a sibling of d1)
         std::vector<std::int32_t> parents;  ///< SeqStep::tree_parents storage (must outlive the forward)
         bool alt_win = false;          ///< verify: d1 rejected, d1' == argmax(row 0), and 2 rows are kept
+        /// The verify rows' trunk hidden on the device (SpecConfig::trunk_device_hidden); commit() hands it to the
+        /// sequence for the next tick's depth-1 catch-up.
+        std::shared_ptr<backend::Buffer> hidden_dev;
+        std::size_t dev_rows = 0;      ///< depth-1 rows this tick read from the sequence's device rows
     };
     std::vector<Seq> seqs;
     enum class Phase : std::uint8_t { Empty, Drafted, Verified, Committed } phase = Phase::Empty;
@@ -298,6 +316,9 @@ private:
         std::vector<std::vector<std::size_t>> rows;
     };
     [[nodiscard]] bool chained() const;
+    /// The verify keeps device hidden rows and the next depth-1 catch-up reads them (SpecConfig::trunk_device_hidden,
+    /// per-depth drafting only).
+    [[nodiscard]] bool trunk_device() const;
     void begin_draft(std::span<const StepRequest> reqs, Tick& tick);
     void build_depth_one(std::span<const StepRequest> reqs, const Tick& tick, DepthOne& d) const;
     [[nodiscard]] static std::vector<std::size_t> chain_ks(std::span<const StepRequest> reqs, const Tick& tick,

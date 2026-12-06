@@ -19,11 +19,10 @@ using models::SeqStep;
 
 namespace {
 /// HALO_MTP_DEVICE_HIDDEN=1 (default off): chain the MTP hidden between draft depths on the device
-/// (MtpStep::hidden_device / want_hidden_device) instead of a download + upload per depth. The trunk
-/// hidden still round-trips through the host here: the model can keep it on the device
-/// (SeqStep::want_hidden_device feeding a several-row MtpStep::hidden_device), but the Speculator keeps
-/// SequenceState::last_hidden / mtp_queue_hidden and the checkpoints on the host, and a trunk step that
-/// keeps a device hidden takes the plain (non-replay) path (next.md step 4).
+/// (MtpStep::hidden_device / want_hidden_device) instead of a download + upload per depth. It also turns on
+/// SpecConfig::trunk_device_hidden unless the model replays decode steps: the verify's trunk hidden rows stay on
+/// the device for the next depth-1 catch-up (no upload). The host rows are still downloaded: the Speculator keeps
+/// SequenceState::last_hidden / mtp_queue_hidden and the checkpoints on the host (next.md step 4).
 bool device_hidden_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("HALO_MTP_DEVICE_HIDDEN");
@@ -38,6 +37,17 @@ bool device_hidden_enabled() {
 /// HALO_MTP_DEVICE_HIDDEN is moot in this mode). Needs a backend with Limits::lm_head_ids (CPU, Vulkan);
 /// otherwise the per-depth path runs. Speculator::step() records the trunk verify into the same submit
 /// (draft_verify -> Qwen35::mtp_draft_chain_verify): one fence wait per tick.
+/// HALO_MTP_TRUNK_DEVICE_HIDDEN (SpecConfig::trunk_device_hidden when nullopt): "0" off, any other non-empty value
+/// on; unset or empty = nullopt, i.e. follow device_hidden unless the model replays decode steps.
+std::optional<bool> trunk_device_hidden_env() {
+    static const std::optional<bool> v = []() -> std::optional<bool> {
+        const char* e = std::getenv("HALO_MTP_TRUNK_DEVICE_HIDDEN");
+        if (e == nullptr || *e == '\0') return std::nullopt;
+        return std::string_view(e) != "0";
+    }();
+    return v;
+}
+
 bool chain_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("HALO_MTP_CHAIN");
@@ -140,6 +150,8 @@ Speculator::Speculator(const models::Qwen35& model, SpecConfig cfg)
     : model_(&model), cfg_(cfg), cost_(CostModel::from(model)), gate_(cfg.gate, cost_.plain_step()) {
     if (!cfg_.device_hidden) cfg_.device_hidden = device_hidden_enabled();
     if (!cfg_.chain) cfg_.chain = chain_enabled();
+    if (!cfg_.trunk_device_hidden) cfg_.trunk_device_hidden = trunk_device_hidden_env();
+    if (!cfg_.trunk_device_hidden) cfg_.trunk_device_hidden = *cfg_.device_hidden && !model.replay_decode();
 }
 
 std::size_t usable_drafts(std::span<const std::int32_t> drafts) noexcept {
@@ -187,12 +199,18 @@ struct Speculator::DepthOne {
     std::vector<std::vector<std::int32_t>> toks;
     std::vector<std::vector<float>> hid;
     std::vector<std::size_t> last_row;
+    /// Per sequence: the previous verify's device hidden rows (SequenceState::hidden_device) when they cover exactly
+    /// this catch-up; null = the host rows in `hid`. Filled only when trunk_device() holds, i.e. never on the chained
+    /// path (whose draft_verify keeps this struct alive into the verify); draft() drops it before its verify.
+    std::vector<std::shared_ptr<const backend::Buffer>> dev;
     std::vector<MtpStep> steps;
 };
 
 bool Speculator::chained() const {
     return cfg_.chain.value_or(false) && model_->backend().limits().lm_head_ids;
 }
+
+bool Speculator::trunk_device() const { return cfg_.trunk_device_hidden.value_or(false) && !chained(); }
 
 void Speculator::begin_draft(std::span<const StepRequest> reqs, Tick& tick) {
     const std::size_t n = reqs.size();
@@ -215,17 +233,28 @@ void Speculator::begin_draft(std::span<const StepRequest> reqs, Tick& tick) {
 }
 
 void Speculator::build_depth_one(std::span<const StepRequest> reqs, const Tick& tick, DepthOne& d) const {
+    const bool trunk_dev = trunk_device();
     for (std::size_t i = 0; i < reqs.size(); ++i) {
         const StepRequest& r = reqs[i];
-        if (tick.seqs[i].k == 0 || !mtp_on(*model_, *r.seq) || r.seq->length() == 0) continue;
+        state::SequenceState& seq = *r.seq;
+        // Every sequence's device rows leave its state here: read by this catch-up or dropped, never held into the
+        // verify (a held buffer makes a replay_decode model re-record it).
+        std::shared_ptr<const backend::Buffer> dev = std::exchange(seq.hidden_device, nullptr);
+        if (tick.seqs[i].k == 0 || !mtp_on(*model_, seq) || seq.length() == 0) continue;
         d.idx.push_back(i);
-        std::vector<std::int32_t> t(r.seq->mtp_queue_tokens);
+        std::vector<std::int32_t> t(seq.mtp_queue_tokens);
         t.push_back(r.token);
-        std::vector<float> h(r.seq->mtp_queue_hidden);
-        h.insert(h.end(), r.seq->last_hidden.begin(), r.seq->last_hidden.end());
+        const bool from_dev = trunk_dev && dev != nullptr && seq.hidden_device_rows == t.size() &&
+                              seq.hidden_device_len == seq.length() && seq.hidden_device_mtp_len == mtp_kv_of(seq).length();
+        std::vector<float> h;
+        if (!from_dev) {
+            h = seq.mtp_queue_hidden;
+            h.insert(h.end(), seq.last_hidden.begin(), seq.last_hidden.end());
+        }
         d.last_row.push_back(t.size() - 1);
         d.toks.push_back(std::move(t));
         d.hid.push_back(std::move(h));
+        d.dev.push_back(from_dev ? std::move(dev) : nullptr);
     }
     const bool dev_hidden = cfg_.device_hidden.value_or(false);
     d.steps.resize(d.idx.size());
@@ -235,6 +264,7 @@ void Speculator::build_depth_one(std::span<const StepRequest> reqs, const Tick& 
         MtpStep& m = d.steps[j];
         m.tokens = d.toks[j];
         m.hidden = d.hid[j];
+        m.hidden_device = d.dev[j];
         m.kv = &mtp_kv_of(*r.seq);
         m.first_position = static_cast<std::int32_t>(tick.seqs[d.idx[j]].mtp_len0 + 1);
         m.logit_rows = std::span(&d.last_row[j], forced ? 0 : 1);
@@ -302,6 +332,7 @@ void Speculator::run_draft(std::span<const StepRequest> reqs, Tick& tick, DepthO
             for (std::size_t j = 0; j < d.idx.size(); ++j) {
                 Tick::Seq& s = tick.seqs[d.idx[j]];
                 s.mtp_flushed = true;
+                if (d.dev[j]) s.dev_rows = d.toks[j].size();  // counted at commit (an aborted tick counts none)
                 if (!reqs[d.idx[j]].forced_drafts.empty()) continue;
                 if (chain) {
                     tick.out[d.idx[j]].drafts = chain_drafts(res.seqs[j].argmax);
@@ -508,6 +539,8 @@ void Speculator::build_verify(std::span<const StepRequest> reqs, Tick& tick, Ver
         st.gdn = &r.seq->gdn;
         if (s.tree) st.tree_parents = s.parents;
         st.want_hidden = mtp_on(*model_, *r.seq);
+        // Only a verify that drafted leaves rows the next catch-up reads as one block (commit() clears the queue).
+        st.want_hidden_device = st.want_hidden && is_decode(r) && s.k > 0 && s.mtp_flushed && trunk_device();
         std::vector<std::size_t>& rows = v.rows[i];
         if (is_decode(r)) {
             rows.resize(r.greedy ? s.fed.size() : 1);
@@ -536,6 +569,7 @@ void Speculator::finish_verify(std::span<const StepRequest> reqs, Tick& tick, mo
         StepOutput& o = tick.out[i];
         models::SeqOutput& so = res.seqs[i];
         s.hidden = std::move(so.hidden);
+        s.hidden_dev = std::move(so.hidden_device);
         if (!r.greedy) {
             o.logits = std::move(so.logits);
             o.n_keep = is_decode(r) ? 1 : s.fed.size();
@@ -652,6 +686,7 @@ void Speculator::commit(std::span<const StepRequest> reqs, Tick& tick, std::span
         }
         if (mtp_on(*model_, seq)) {
             if (s.mtp_flushed) {
+                metrics_.trunk_device_rows += s.dev_rows;
                 // Keep the teacher-forced rows (queue + (x, h_{L-1})) = positions 1..L; drop
                 // the draft-chain rows, which were computed from MTP hiddens.
                 mtp_kv_of(seq).truncate(s.len0);
@@ -666,7 +701,16 @@ void Speculator::commit(std::span<const StepRequest> reqs, Tick& tick, std::span
             const float* const hidden = s.hidden.data();
             for (std::size_t j = 1; j < nk; ++j) push_pair(seq, s.fed[j], hidden + (j - 1) * E, E);
             seq.last_hidden.assign(hidden + (nk - 1) * E, hidden + nk * E);
+            // The queue now holds rows 0..nk-2 of this verify and last_hidden row nk-1, so the next catch-up reads
+            // the device copy's first nk rows. Not after a kept runner-up: its rows are {0, leaf}, not a prefix.
+            if (s.mtp_flushed && s.hidden_dev && !s.alt_win) {
+                seq.hidden_device = std::move(s.hidden_dev);
+                seq.hidden_device_rows = nk;
+                seq.hidden_device_len = seq.length();
+                seq.hidden_device_mtp_len = mtp_kv_of(seq).length();
+            }
         }
+        s.hidden_dev.reset();
         // ---- metrics + gate (decode only) -----------------------------------------------
         if (!is_decode(r)) continue;
         ++metrics_.decode_steps;
@@ -716,6 +760,7 @@ void Speculator::flush_mtp(std::span<state::SequenceState* const> seqs) {
         metrics_.mtp_flush_rows += s->mtp_queue_tokens.size();
         s->mtp_queue_tokens.clear();
         s->mtp_queue_hidden.clear();
+        s->hidden_device.reset();  // its rows are in the MTP KV now
     }
 }
 
