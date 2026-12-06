@@ -68,6 +68,15 @@ struct TickInfo {
     /// below predicted_bytes.
     std::uint64_t measured_weight_bytes = 0;
     bool mtp_fallback = false;           ///< retried with k = 0 after MTP-KV exhaustion
+    /// Additive (next.md step 4 slice 3g): this tick's forwards through the kept recordings under
+    /// CpuEngineOptions::replay_decode (its share of EngineStats::replay_*; zeros when off): trunk decode /
+    /// verify steps, MTP draft steps and fused draft + verify ticks, each recorded or replayed.
+    std::uint32_t replay_recorded = 0;
+    std::uint32_t replay_replayed = 0;
+    std::uint32_t replay_mtp_recorded = 0;
+    std::uint32_t replay_mtp_replayed = 0;
+    std::uint32_t replay_chain_recorded = 0;
+    std::uint32_t replay_chain_replayed = 0;
 };
 
 /// Failure injection for tests (review R-5(a)). Each hook runs on the worker thread and
@@ -120,6 +129,9 @@ struct CpuEngineOptions {
     /// nullopt = the HALO_MTP_TREE env flag (read once, default off). Needs an fp32 KV cache:
     /// with HALO_KV_FP16 / HALO_KV_TYPE=f16|q8 engine creation fails with Error(Config).
     std::optional<bool> mtp_tree;
+    /// Every draft depth of a tick in one submit, fused with the verify (SpecConfig::chain, next.md step 4).
+    /// nullopt = the HALO_MTP_CHAIN env flag (read once, default off).
+    std::optional<bool> mtp_chain;
     /// Keep and replay the plain decode step's recording (next.md step 4 slice 3c; Qwen35Options::replay_form +
     /// replay_decode): a greedy decode or verify tick (one sequence or the same batch of several, slice 3g-i)
     /// rewrites the recording's token / position / ring words and replays it instead of recording the forward

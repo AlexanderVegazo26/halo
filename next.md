@@ -561,8 +561,23 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     the CPU Spec.ReplayDecodeKeepsTheFusedTickOfOneOrSeveralSequencesAndMatchesThePlainModel, red on the old code (94
     GPU + 2 CPU failures). Hand mutants: 24, 22 killed; 2 survive: an equivalent guard (the forms check of members after the first, false only past int32 KV capacity) and the error-path truncation of every member (needs an exception mid-replay) (~/.cache/loop-tmp/q65chainbatch/mutants.py). tok/s not measured
     (concurrent requests with `HALO_MTP_CHAIN=1` + `HALO_REPLAY_DECODE=1`, To measure).
+    **Done 2026-12-06, the batched replays through the engine:** the forward-level tests above drive batches
+    directly, so nothing showed that the engine's real batched ticks reach the kept batch recordings. `TickInfo` now
+    reports each tick's share of the replay counters (`replay_recorded` / `replay_replayed`, `replay_mtp_*`,
+    `replay_chain_*`), and `CpuEngineOptions::mtp_chain` sets `SpecConfig::chain` per engine (nullopt = HALO_MTP_CHAIN).
+    VulkanEngine.ReplayDecodeReplaysTheBatchedTicksOfTwoOverlappingRequests submits request B (24 tokens) from request
+    A's (96 tokens) first token callback, for plain decode, per-depth MTP k = 2 and HALO_MTP_CHAIN k = 2: both outputs
+    bit for bit the plain engine's, every decode tick (lone or batched) goes through the kept recordings (one trunk step
+    and max_draft MTP steps, or one fused tick), and at least half of the batched ticks' forwards replay (on RADV when
+    written: 19 of 23 trunk, 41 of 46 MTP, 15 of 23 fused). Hand mutants (each kind's batches sent down the plain path,
+    the option ignored, the tick counters unreported) all fail it (~/.cache/halo-loop/q65overlap/mutants.py). The fused
+    tick records twice per 16 tokens even alone (trunk and MTP block tables grow on different ticks, and the
+    re-record after a key change allocates zero-filled buffers, so the next tick records once more): 8 of the 23
+    batched fused ticks recorded (To measure: whether that host time matters).
     **Next slice:** the device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says
-    batched drafting is worth it; otherwise the next unchecked code step of steps 4-6 above.
+    batched drafting is worth it; otherwise the next unchecked code step of steps 4-6 above. Code steps of 4-6 still
+    open: keeping the trunk's hidden on the device for the MTP (step 4, a small win per the 2026-11-17 check, needs
+    `SequenceState::last_hidden` / the MTP queue / checkpoints on the device).
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.

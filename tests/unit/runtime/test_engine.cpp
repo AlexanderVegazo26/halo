@@ -1117,6 +1117,148 @@ TEST_F(VulkanEngine, ReplayDecodeWithMtpDraftsIsBitwiseThePlainEngineAndDropsThe
 #endif
 }
 
+// next.md step 4 slices 3g-i..iii through the engine: the forward-level VulkanSpec tests drive batched replays
+// directly, so nothing showed that the engine's real batched ticks (two requests decoding side by side) reach the
+// kept batch recordings. Request B is submitted from request A's first token callback, so it joins while A still
+// has most of its tokens to decode and runs start to end beside A (A >> B). Each lone decode tick can replay at most
+// once per forward it runs, so replays beyond the lone ticks' share can only come from batched ticks.
+
+#if defined(HALO_TEST_VULKAN)
+namespace {
+
+struct TickLog {
+    std::mutex mu;
+    std::vector<TickInfo> ticks;
+};
+
+/// Vulkan engine for the overlap test: MTP drafting k (0 = off; gate Always), HALO_MTP_CHAIN as `chain`.
+std::unique_ptr<Engine> make_overlap(std::size_t k, bool chain, bool replay, TickLog* log) {
+    EngineConfig c = base_cfg();
+    c.backend = "vulkan";
+    c.mtp_enabled = k > 0;
+    c.mtp_max_draft = k;
+    CpuEngineOptions o;
+    o.replay_decode = replay;
+    o.gate_mode = GateMode::Always;  // the tiny model's drafts are mostly rejected: Auto would stop drafting
+    o.mtp_chain = chain;
+    if (log != nullptr) {
+        o.on_tick = [log](const TickInfo& t) {
+            const std::lock_guard lk(log->mu);
+            log->ticks.push_back(t);
+        };
+    }
+    return make(o, c);
+}
+
+/// Runs A (na tokens) and submits B (nb tokens) from A's first token callback; returns both outputs.
+std::pair<Toks, Toks> overlap(Engine& e, const Toks& pa, std::size_t na, const Toks& pb, std::size_t nb) {
+    std::future<Toks> fb;
+    const Toks a = e.generate(greedy(pa, na), [&](const TokenEvent&) {
+                        if (!fb.valid()) fb = std::async(std::launch::async, [&] { return run(e, greedy(pb, nb)).tokens; });
+                        return true;
+                    }).tokens;
+    return {a, fb.get()};
+}
+
+}  // namespace
+#endif  // HALO_TEST_VULKAN
+
+TEST_F(VulkanEngine, ReplayDecodeReplaysTheBatchedTicksOfTwoOverlappingRequests) {
+#if defined(HALO_TEST_VULKAN)
+    struct Case {
+        const char* label;
+        std::size_t k;
+        bool chain;
+    };
+    const Toks pa = prompt("p0");
+    const Toks pb = prompt("p1");
+    constexpr std::size_t na = 96;
+    constexpr std::size_t nb = 24;
+    for (const Case& cs : {Case{"plain decode (MTP off)", 0, false}, Case{"per-depth MTP k=2", 2, false},
+                           Case{"HALO_MTP_CHAIN k=2", 2, true}}) {
+        SCOPED_TRACE(cs.label);
+        std::unique_ptr<Engine> plain;
+        std::unique_ptr<Engine> rep;
+        TickLog log;
+        try {
+            plain = make_overlap(cs.k, cs.chain, false, nullptr);
+            rep = make_overlap(cs.k, cs.chain, true, &log);
+        } catch (const halo::Error& x) {
+            if (x.code() == halo::ErrorCode::Device || x.code() == halo::ErrorCode::Unsupported) {
+                GTEST_SKIP() << "no Vulkan device in this environment: " << x.what();
+            }
+            throw;
+        }
+        const Toks wa = run(*plain, greedy(pa, na)).tokens;
+        const Toks wb = run(*plain, greedy(pb, nb)).tokens;
+        ASSERT_EQ(wa.size(), na) << "the plain engine must generate " << na << " tokens for A";
+        ASSERT_EQ(wb.size(), nb) << "the plain engine must generate " << nb << " tokens for B";
+        const auto [ga, gb] = overlap(*rep, pa, na, pb, nb);
+        EXPECT_EQ(ga, wa) << "A decoded beside B with replay on must be bit for bit A alone on the plain engine";
+        EXPECT_EQ(gb, wb) << "B decoded beside A with replay on must be bit for bit B alone on the plain engine";
+
+        // Per tick: kind (P = has prefill rows, B = both sequences decode, L = one decodes) and the forwards it ran
+        // through the kept recordings as recorded/replayed for trunk, MTP and fused ticks.
+        std::string trace;
+        std::size_t batched = 0;
+        std::size_t batched_replayed = 0;  // the batched ticks' replayed forwards of the case's kind
+        std::size_t batched_kept = 0;      // ... recorded or replayed
+        for (const TickInfo& t : log.ticks) {
+            trace += t.prefill_rows != 0 ? 'P' : t.sequences == 2 ? 'B' : 'L';
+            trace += std::to_string(t.replay_recorded) + "/" + std::to_string(t.replay_replayed) + "," +
+                     std::to_string(t.replay_mtp_recorded) + "/" + std::to_string(t.replay_mtp_replayed) + "," +
+                     std::to_string(t.replay_chain_recorded) + "/" + std::to_string(t.replay_chain_replayed) + " ";
+            if (t.prefill_rows != 0 || t.sequences != 2) continue;
+            ++batched;
+            if (cs.chain) {
+                batched_replayed += t.replay_chain_replayed;
+                batched_kept += t.replay_chain_recorded + t.replay_chain_replayed;
+            } else if (cs.k > 0) {
+                batched_replayed += t.replay_mtp_replayed;
+                batched_kept += t.replay_mtp_recorded + t.replay_mtp_replayed;
+            } else {
+                batched_replayed += t.replay_replayed;
+                batched_kept += t.replay_recorded + t.replay_replayed;
+            }
+        }
+        // A's na - 1 decode steps leave B (submitted at A's first token) far more than its nb - 1 decode steps.
+        ASSERT_GE(batched, nb / 2) << "B must decode beside A (at most a few of its " << nb - 1
+                                   << " decode ticks alone), ticks: " << trace;
+        for (std::size_t i = 0; i < log.ticks.size(); ++i) {
+            const TickInfo& t = log.ticks[i];
+            if (t.prefill_rows != 0) continue;  // a prefilling member sends the trunk step down the plain path
+            const std::uint32_t trunk = t.replay_recorded + t.replay_replayed;
+            const std::uint32_t mtp = t.replay_mtp_recorded + t.replay_mtp_replayed;
+            const std::uint32_t chain = t.replay_chain_recorded + t.replay_chain_replayed;
+            const std::string where = "decode tick " + std::to_string(i) + " of " + std::to_string(t.sequences) +
+                                      " sequence(s), ticks: " + trace;
+            if (cs.chain) {
+                EXPECT_EQ(chain, 1u) << "every fused tick must go through the kept chain recording, " << where;
+                EXPECT_EQ(trunk + mtp, 0u) << "a fused tick runs no separate verify or draft forward, " << where;
+            } else {
+                EXPECT_EQ(trunk, 1u) << "every decode / verify step must go through the kept trunk recording, " << where;
+                EXPECT_EQ(mtp, t.max_draft) << "every per-depth draft step must go through a kept MTP recording, " << where;
+                EXPECT_EQ(chain, 0u) << where;
+            }
+        }
+        // Every batched tick took a kept batch recording; only the first one and those after a block-table growth
+        // (of either member's trunk or MTP KV) or B's join record: most of them must replay.
+        const std::size_t depths = cs.chain || cs.k == 0 ? 1 : cs.k;
+        EXPECT_EQ(batched_kept, batched * depths) << "ticks: " << trace;
+        EXPECT_GE(2 * batched_replayed, batched_kept)
+            << "at least half of the batched ticks' forwards must replay, replayed " << batched_replayed << " of "
+            << batched_kept << ", ticks: " << trace;
+        const auto s = rep->stats();
+        EXPECT_FALSE(s.replay_kept || s.replay_mtp_kept || s.replay_chain_kept)
+            << "both requests retired: every kept recording must be dropped";
+        std::printf("[%s] %zu ticks, %zu batched: %zu of %zu batched forwards replayed\n", cs.label, log.ticks.size(),
+                    batched, batched_replayed, batched_kept);
+    }
+#else
+    GTEST_SKIP() << "built without the Vulkan backend";
+#endif
+}
+
 TEST_F(EngineTest, ReplayDecodeOnTheCpuRecordsEveryDecodeStepAndMatchesThePlainEngine) {
     const auto plain = make_replay("cpu", false);
     const auto rep = make_replay("cpu", true);

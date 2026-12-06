@@ -660,6 +660,7 @@ CpuEngine::CpuEngine(const EngineConfig& cfg, const CpuEngineOptions& opts) : cf
     speculative::SpecConfig sc;
     sc.max_draft = max_draft_;
     sc.tree = tree_extra_ != 0;
+    sc.chain = opts.mtp_chain;  // nullopt: the Speculator reads HALO_MTP_CHAIN
     sc.gate.mode = mtp ? opts.gate_mode : speculative::GateMode::Off;
     sc.gate.window = opts.gate_window;
     sc.gate.probe_interval = opts.gate_probe_interval;
@@ -1264,6 +1265,7 @@ void CpuEngine::tick() {
     bool fallback = false;
     std::vector<bool> lost_mtp;  // per request: its MTP was dropped by the fallback
     const std::uint64_t trunk0 = spec_->metrics().trunk_passes, passes0 = spec_->metrics().weight_passes;
+    const models::ReplayStats replay0 = model_->replay_stats();  // lock-free, like stats()
     for (;;) {
         try {
             if (opts_.faults.before_step) opts_.faults.before_step(reqs);
@@ -1311,6 +1313,16 @@ void CpuEngine::tick() {
     info.weight_passes = static_cast<std::uint32_t>(mt.weight_passes - passes0);
     info.trunk_passes = static_cast<std::uint32_t>(mt.trunk_passes - trunk0);
     info.measured_weight_bytes = mt.last_cost.weight_bytes;
+    {
+        const models::ReplayStats r = model_->replay_stats();
+        const auto d = [](std::uint64_t now, std::uint64_t before) { return static_cast<std::uint32_t>(now - before); };
+        info.replay_recorded = d(r.recorded, replay0.recorded);
+        info.replay_replayed = d(r.replayed, replay0.replayed);
+        info.replay_mtp_recorded = d(r.mtp_recorded, replay0.mtp_recorded);
+        info.replay_mtp_replayed = d(r.mtp_replayed, replay0.mtp_replayed);
+        info.replay_chain_recorded = d(r.chain_recorded, replay0.chain_recorded);
+        info.replay_chain_replayed = d(r.chain_replayed, replay0.chain_replayed);
+    }
     for (std::size_t i = 0; i < n; ++i) {
         Active& a = *who[i];
         const speculative::StepOutput& o = t.out[i];
