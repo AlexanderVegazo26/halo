@@ -163,8 +163,9 @@ struct MtpStep {
     /// Device-resident hidden: a Buffer of >= rows x n_embd fp32 (row i at i * n_embd) on this same backend, e.g.
     /// the SeqOutput::hidden_device an earlier mtp_forward (one row) or trunk forward (SeqStep::want_hidden_device,
     /// every row of that step) returned. When set, `hidden` must be empty and nothing is uploaded (the rows are
-    /// copied device-side, in stream order). Several rows: mtp_forward only (mtp_draft_chain* take one row), and
-    /// never through a Qwen35Options::replay_decode recording (the plain path).
+    /// copied device-side, in stream order). Several rows: mtp_forward only (mtp_draft_chain* take one row); under
+    /// Qwen35Options::replay_decode a lone Argmax step reading any buffer but the model's own keeps its own recording
+    /// (slice 3h), which a replay reads at the buffer's current contents.
     /// Additive: null (the default) is the host path, unchanged; the CPU backend accepts it too.
     /// Under Qwen35Options::replay_decode, passing back the model's own buffer (a kept step's
     /// SeqOutput::hidden_device) to a kept one-row step overwrites it in place with that step's hidden:
@@ -312,6 +313,13 @@ struct Qwen35Options {
     /// order, each with the key above, rewrites every sequence's words at its recorded rows and replays; any other
     /// batch re-records it. A batch with a Full-logits member or a device hidden in or out takes the plain path.
     /// drop_replays(kv) frees every MTP recording that binds that MTP KV.
+    /// Slice 3h: a lone step (Argmax of one row) whose MtpStep::hidden_device is any buffer but the model's own fixed
+    /// one (one row or several: SpecConfig::trunk_device_hidden's depth-1 catch-up reading the kept trunk recording's
+    /// SeqOutput::hidden_device, which that recording rewrites in place every verify) keeps a sixth recording, keyed
+    /// like slot 1 plus that buffer. The key holds the buffer weakly (a strong hold would make the trunk recording
+    /// see its buffer as held and re-record every verify): the next step reading the same live buffer with the same
+    /// key replays over its current contents; another buffer, or one at the address of a freed one, re-records.
+    /// want_hidden_device out writes the model's fixed buffer as the other slots do.
     /// Slice 3e-ii: mtp_draft_chain_verify() keeps one more recording, its last fused tick of one sequence: one
     /// host-hidden chain step with k >= 1 drafts linked to a verify step of the kept trunk shape above (k + 1 linear
     /// rows, Argmax of every row, hidden optional). The next tick with the same trunk key, the same MTP SequenceKv

@@ -185,11 +185,13 @@ struct SpecConfig {
     /// The host rows are still downloaded (checkpoints, the prefix cache and every fallback read them). Per-depth
     /// drafting only: chained drafting (mtp_draft_chain*) takes a one-row device hidden, so it never uses it.
     /// nullopt = HALO_MTP_TRUNK_DEVICE_HIDDEN ("0" off, else on; read once) when set, otherwise
-    /// device_hidden && !model.replay_decode(): a several-row device input takes mtp_forward's plain path, so under
-    /// replay_decode it would cost the depth-1 step its kept MTP recording. Forced on there, a sequence that sits out
-    /// a tick still holds its kept trunk recording's buffer, so the next step of that shape re-records. Costs one VRAM
-    /// buffer of (k + 1) x n_embd floats per drafting sequence per verify on the plain path; an allocation failure
-    /// there is a verify Error(Memory) like any other (the engine evicts, then drops MTP).
+    /// device_hidden, under replay_decode too (since 2026-12-06): there only a tick of ONE sequence keeps the rows,
+    /// and its depth-1 catch-up replays through its own kept MTP recording (Qwen35Options::replay_decode slice 3h),
+    /// while batched ticks keep host rows only, so their depth-1 drafts still replay through the batch recording (a
+    /// batch member with device rows takes the plain path: the first batched tick after a lone one pays that once).
+    /// Costs one VRAM buffer of (k + 1) x n_embd floats per drafting sequence per verify (under replay_decode the
+    /// kept trunk recording's own buffer, reused); an allocation failure there is a verify Error(Memory) like any
+    /// other (the engine evicts, then drops MTP).
     std::optional<bool> trunk_device_hidden = std::nullopt;
 };
 

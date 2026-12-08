@@ -20,7 +20,7 @@ using models::SeqStep;
 namespace {
 /// HALO_MTP_DEVICE_HIDDEN=1 (default off): chain the MTP hidden between draft depths on the device
 /// (MtpStep::hidden_device / want_hidden_device) instead of a download + upload per depth. It also turns on
-/// SpecConfig::trunk_device_hidden unless the model replays decode steps: the verify's trunk hidden rows stay on
+/// SpecConfig::trunk_device_hidden (replaying models too, since slice 3h): the verify's trunk hidden rows stay on
 /// the device for the next depth-1 catch-up (no upload). The host rows are still downloaded: the Speculator keeps
 /// SequenceState::last_hidden / mtp_queue_hidden and the checkpoints on the host (next.md step 4).
 bool device_hidden_enabled() {
@@ -38,7 +38,7 @@ bool device_hidden_enabled() {
 /// otherwise the per-depth path runs. Speculator::step() records the trunk verify into the same submit
 /// (draft_verify -> Qwen35::mtp_draft_chain_verify): one fence wait per tick.
 /// HALO_MTP_TRUNK_DEVICE_HIDDEN (SpecConfig::trunk_device_hidden when nullopt): "0" off, any other non-empty value
-/// on; unset or empty = nullopt, i.e. follow device_hidden unless the model replays decode steps.
+/// on; unset or empty = nullopt, i.e. follow device_hidden.
 std::optional<bool> trunk_device_hidden_env() {
     static const std::optional<bool> v = []() -> std::optional<bool> {
         const char* e = std::getenv("HALO_MTP_TRUNK_DEVICE_HIDDEN");
@@ -151,7 +151,7 @@ Speculator::Speculator(const models::Qwen35& model, SpecConfig cfg)
     if (!cfg_.device_hidden) cfg_.device_hidden = device_hidden_enabled();
     if (!cfg_.chain) cfg_.chain = chain_enabled();
     if (!cfg_.trunk_device_hidden) cfg_.trunk_device_hidden = trunk_device_hidden_env();
-    if (!cfg_.trunk_device_hidden) cfg_.trunk_device_hidden = *cfg_.device_hidden && !model.replay_decode();
+    if (!cfg_.trunk_device_hidden) cfg_.trunk_device_hidden = cfg_.device_hidden;  // resolved above: has a value
 }
 
 std::size_t usable_drafts(std::span<const std::int32_t> drafts) noexcept {
@@ -548,13 +548,15 @@ void Speculator::build_verify(std::span<const StepRequest> reqs, Tick& tick, Ver
         // rows (the buffer is rows x n_embd floats beside the forward's own; a longer chunk flushes from the host
         // rows). Not a short chunk that leaves the prompt unfinished (the next chunk queues the previous last_hidden
         // first, so no later chunk's rows are a block), nor a short prompt whose first decode tick cannot draft
-        // (non-greedy, gate closed).
+        // (non-greedy, gate closed). Under replay_decode only a tick of one sequence keeps them: the lone catch-up
+        // replays through its own kept MTP recording (slot 5), but a batched depth-1 draft with any device rows takes
+        // mtp_forward's plain path, where host rows replay through the batch recording.
         const std::size_t flush_rows = std::max<std::size_t>(1, cfg_.mtp_flush_rows);
         const bool first_chunk = !is_decode(r) && s.len0 == 0;
         const bool whole_prompt = first_chunk && r.want_output && r.greedy && gate_.allow() && s.fed.size() <= flush_rows;
         // queue = fed - 1 rows >= flush_rows; at most kDeviceFlushChunks x flush_rows rows of VRAM
         const bool flushed_chunk = first_chunk && s.fed.size() > flush_rows && s.fed.size() <= kDeviceFlushChunks * flush_rows;
-        st.want_hidden_device = st.want_hidden && trunk_device() &&
+        st.want_hidden_device = st.want_hidden && trunk_device() && (n == 1 || !model_->replay_decode()) &&
                                 (is_decode(r) ? s.k > 0 && s.mtp_flushed : whole_prompt || flushed_chunk);
         s.keep_dev = st.want_hidden_device;
         std::vector<std::size_t>& rows = v.rows[i];

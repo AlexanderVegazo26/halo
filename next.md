@@ -650,12 +650,29 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
     prefill, decode, final state bit for bit); a direct flush with each bookkeeping field stale reads the host rows;
     a decode verify's kept rows flush from the device. Hand mutants 12/12 killed
     (~/.cache/halo-loop/q65flush/mutants.py). tok/s not measured (To measure).
+    **Done 2026-12-06, slice 3h (the device-row catch-up replays under replay_decode):** a lone MTP step (Argmax of one
+    row) whose `MtpStep::hidden_device` is any buffer but the model's own fixed one, one row or several (the
+    depth-1 catch-up reading the kept trunk recording's rows, which that recording rewrites in place every verify),
+    keeps a sixth MTP recording (slot 5), keyed like slot 1 plus that buffer, held weakly: a strong hold would make
+    the trunk recording see its buffer as held and re-record every verify. The same live buffer with the same key
+    replays over its current contents; another buffer, or one at a freed one's address (the allocator does hand the
+    next same-size buffer out there), re-records. An older fixed MTP buffer that a recording still bakes in keeps the
+    plain path, so it cannot evict the catch-up's recording. `SpecConfig::trunk_device_hidden`'s nullopt now follows
+    `device_hidden` under replay_decode too, but there only a tick of one sequence keeps device rows: a batched
+    depth-1 draft with device rows would take the plain path instead of slot 4's batch recording.
+    VulkanSpec.ReplayedForeignDeviceRowsAreKeyedOnTheirLiveBuffer (replay / re-record per key change, bitwise the
+    plain model fed the host rows; the old-baked-buffer case), VulkanSpec.TrunkDeviceHiddenUnderReplayDecodeStillReplaysTheVerify
+    (nullopt on; every draft depth through a kept recording, most k = 1 catch-ups replay, most verifies still
+    replay), VulkanSpec.TrunkDeviceHiddenUnderReplayDecodeKeepsHostRowsInBatchedTicks (no device rows after the
+    first batched tick, batched depth-1 drafts replay, bitwise the host-row Speculator); the two older tests that
+    pinned the plain path now pin slot 5. Hand mutants 8/8 killed (~/.cache/halo-loop/q65s3h/mutants.py).
+    `scripts/bench_decode.py` gains `replay-mtp-device-hidden-host-trunk`. tok/s not measured (To measure).
     **Next slice:** drop the host download where nothing needs it: carry `last_hidden` / the queue as device rows
     only, downloading for checkpoints and the engine's prefix cache on demand (engine.cpp's `c.last_hidden` copies).
-    One more kept MTP slot with a fixed several-row device input would let the
-    catch-up replay under replay_decode (then nullopt could follow device_hidden there too). Also open: the
-    device-hidden depths of a batch (one fixed buffer per batch row) if 3g-ii's measurement says batched drafting is
-    worth it.
+    The download is a recorded copy plus a ~20 KiB memcpy per row with no extra fence (checked 2026-11-17), while
+    every fallback that then needs the host rows would pay a staged download with its own transfer fence: measure
+    the To-measure entries above before coding it. Also open: the device-hidden depths of a batch (one fixed buffer
+    per batch row) if 3g-ii's measurement says batched drafting is worth it.
 ### 5. More tokens per tick
 - Once step 1 makes R=4-8 nearly free, try `--mtp-draft 3` and measure. The profit gate already exists in `speculative.cpp`.
 - **Tree verification** (implemented, `HALO_MTP_TREE=1`): the top-2 at draft depth 1 verified as a small tree in one forward, through `attention_tree.comp` and a GDN leaf slot. Correctness is GPU-verified (status table); First idle-GPU sweep (2026-11-17, below): 67.6% of drafts accepted vs 61.4%, but 13.92 vs 15.91 tok/s (-12.5%) on the story prompt.
@@ -850,11 +867,14 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   `HALO_REPLAY_DECODE=1`.
   Trunk hidden on the device, Speculator side part 1 (2026-12-06): `--variants mtp-device-hidden,mtp-device-hidden-host-trunk`
   (the second keeps the depth-1 upload: `HALO_MTP_TRUNK_DEVICE_HIDDEN=0`): tok/s and host time per tick, without
-  `HALO_REPLAY_DECODE` (with it nullopt keeps the host rows).
+  `HALO_REPLAY_DECODE` (with it nullopt kept the host rows until slice 3h).
   Part 2, a short whole-prompt prefill keeps its rows on the device (2026-12-06): the same two variants on a prompt of
   at most 64 tokens (the story prompt is longer, so it shows nothing there): first-tick latency.
   Part 3, a long first prefill chunk flushes its MTP queue from the device (2026-12-06): the same two variants on the
   story prompt: TTFT (the prefill tick's flush skips a ~64-256-row upload).
+  Slice 3h, the device-row catch-up replays under replay_decode (2026-12-06):
+  `--variants replay-mtp-device-hidden,replay-mtp-device-hidden-host-trunk`, `--repeat 3`: tok/s and host time per
+  tick (`EngineStats::replay_mtp_replayed` against `replay_mtp_recorded`).
 - Step 2, gathered draft head (2026-12-04): build the list with `halo tokenize <model> --file <corpus>... --rank --top 32768
   > ids.txt`, then `--draft-ids ids.txt --variants draft-vocab-32k,draft-ids`: acceptance rate and tok/s.
 - Still open from the 11-17 sweep: `--repeat 3` on subgroup-reduce, draft-vocab-32k, gdn-reg (now the default: gdn-ref), repack and their

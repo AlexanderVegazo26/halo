@@ -212,6 +212,10 @@ VARIANTS = (
     Variant("replay-mtp-chain", "4", {"HALO_REPLAY_DECODE": "1", "HALO_MTP_CHAIN": "1"}),
     # Device-hidden draft depths replaying their kept recordings (slice 3f): compare with "mtp-device-hidden".
     Variant("replay-mtp-device-hidden", "4", {"HALO_REPLAY_DECODE": "1", "HALO_MTP_DEVICE_HIDDEN": "1"}),
+    # The same with the trunk rows uploaded for the depth-1 catch-up: the difference to "replay-mtp-device-hidden" is
+    # the trunk device rows under replay (slice 3h: that catch-up replays through its own kept MTP recording).
+    Variant("replay-mtp-device-hidden-host-trunk", "4",
+            {"HALO_REPLAY_DECODE": "1", "HALO_MTP_DEVICE_HIDDEN": "1", "HALO_MTP_TRUNK_DEVICE_HIDDEN": "0"}),
     Variant("mtp-tree", "5", {"HALO_MTP_TREE": "1"}),
     Variant("fuse-gemv", "6", {"HALO_FUSE_GEMV": "all"}),
     Variant("coopmat", "7", {"HALO_COOPMAT": "1"}, bitwise=False),

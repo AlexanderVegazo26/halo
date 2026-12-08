@@ -234,12 +234,13 @@ bool fuse_norm = false;
     // every tick: slot 0 keeps one-row host-hidden drafts (depth >= 2, or a depth-1 step with an empty catch-up
     // queue), slot 1 the depth-1 catch-up + draft of several rows, slot 2 one-row drafts whose hidden comes from the
     // device (HALO_MTP_DEVICE_HIDDEN depths >= 2, slice 3f), slots 3 and 4 a batch of several sequences' host-hidden
-    // drafts (slice 3g-ii: every member one row / some member's catch-up of several), so the depths of one tick
-    // don't evict each other. Their own mutex, so a trunk forward on another
+    // drafts (slice 3g-ii: every member one row / some member's catch-up of several), and slot 5 the depth-1 catch-up
+    // of one sequence that reads a device hidden other than mtp_dev_hidden (SpecConfig::trunk_device_hidden: the trunk
+    // verify's rows, one or several), so the depths of one tick don't evict each other. Their own mutex, so a trunk forward on another
     // thread never makes them fall back.
     struct MtpReplay;  // defined after MtpRec
     mutable std::mutex mtp_replay_mu;  // mtp_forward() only try_locks it: a busy cache means the plain path
-    mutable std::array<std::shared_ptr<MtpReplay>, 5> mtp_replay;
+    mutable std::array<std::shared_ptr<MtpReplay>, 6> mtp_replay;
     // Slice 3f: the one fixed device buffer (n_embd floats) every kept MTP recording copies its last hidden row into,
     // and slot 2 reads its hidden from, so a device-hidden draft depth needs no fresh buffer per step (a recording
     // bakes its address in). Handed out as SeqOutput::hidden_device; replaced by a fresh one (re-recording the
@@ -2775,6 +2776,15 @@ struct Qwen35::Impl::MtpReplay {
     // Held, so a buffer the Impl replaced stays alive while a recording bakes it in, and is not mistaken for a new
     // one at its address. Null for host-only recordings (and every batch).
     std::shared_ptr<Buffer> dev;
+    // Slot 5: the device hidden rows the recording reads (MtpStep::hidden_device, e.g. a kept trunk recording's
+    // buffer, which that recording rewrites in place before every catch-up). Weak, so the recording never makes the
+    // trunk's buffer look held (DecodeReplay::hidden_dev_free would re-record every verify into a fresh one); once
+    // it expires the address may be reused by another buffer, which the key then refuses (the recording re-records).
+    // A freed input leaves the idle recording referring to a destroyed buffer, which Vulkan allows as long as the
+    // command buffer is only reset or freed afterwards, never submitted: the key refuses an expired input, a replay
+    // always waits before mtp_forward returns, and while it runs the caller's MtpStep holds the input strongly.
+    std::weak_ptr<const Buffer> dev_in;
+    bool reads_dev_in = false;  // recorded with such an input (slot 5), expired or not
 
     explicit MtpReplay(const Impl& I) : st(I, cost) {}
     MtpReplay(const MtpReplay&) = delete;
@@ -2783,12 +2793,16 @@ struct Qwen35::Impl::MtpReplay {
     /// The same device hidden buffer and the same sequences in the same order, each with its recorded key?
     [[nodiscard]] bool same_key(std::span<const MtpStep> steps, const Buffer* dev_now) const noexcept {
         if (dev.get() != dev_now || keys.size() != steps.size()) return false;
+        const Buffer* in = input_of(steps, dev_now);
+        if (reads_dev_in != (in != nullptr) || (in != nullptr && dev_in.lock().get() != in)) return false;
         for (std::size_t si = 0; si < steps.size(); ++si) {
             if (!keys[si].same_key(steps[si])) return false;
         }
         return true;
     }
     void set_key(std::span<const MtpStep> steps, std::shared_ptr<Buffer> dev_now) {
+        reads_dev_in = input_of(steps, dev_now.get()) != nullptr;
+        dev_in = reads_dev_in ? std::weak_ptr<const Buffer>(steps[0].hidden_device) : std::weak_ptr<const Buffer>();
         dev = std::move(dev_now);
         keys.resize(steps.size());
         len_rec.resize(steps.size());
@@ -2801,6 +2815,12 @@ struct Qwen35::Impl::MtpReplay {
     [[nodiscard]] bool binds(const kv_cache::SequenceKv* kv) const noexcept {
         return std::any_of(keys.begin(), keys.end(), [kv](const MtpKey& k) { return k.kv == kv; });
     }
+    /// The device hidden a lone step reads that is not the recording's own fixed buffer (slot 2 reads `dev` itself,
+    /// which is in the key already), or null.
+    [[nodiscard]] static const Buffer* input_of(std::span<const MtpStep> steps, const Buffer* dev_now) noexcept {
+        if (steps.size() != 1 || !steps[0].hidden_device || steps[0].hidden_device.get() == dev_now) return nullptr;
+        return steps[0].hidden_device.get();
+    }
 };
 
 namespace {
@@ -2808,7 +2828,8 @@ namespace {
 /// The kept MTP slot of this validated step under Qwen35Options::replay_decode, or -1: one sequence, the argmax of
 /// one row (a per-depth draft: the depth-1 catch-up + draft, or a deeper one-row draft), optionally its host and/or
 /// device hidden out. Host hidden rows in: slot 0 (one row) or 1 (several); a device hidden in of one row:
-/// slot 2 (several device rows: the plain path), which mtp_forward takes only when that buffer is the model's own Impl::mtp_dev_hidden.
+/// slot 2, which mtp_forward takes only when that buffer is the model's own Impl::mtp_dev_hidden (any other buffer,
+/// e.g. a kept trunk recording's rows for SpecConfig::trunk_device_hidden: slot 5, as are several device rows).
 /// Slice 3g-ii: a batch of several sequences, each with host hidden rows in, no device hidden out and the argmax of
 /// one row (the per-depth Speculator's batched drafts): slot 3 when every member has one row (depths >= 2), 4 when
 /// some member brings a catch-up of several (depth 1), so a tick's depths don't evict each other (one fixed device
@@ -2826,9 +2847,9 @@ int mtp_replay_slot(const Impl& I, std::span<const MtpStep> steps) {
     }
     const MtpStep& s = steps[0];
     if (s.logits != LogitsMode::Argmax || s.logit_rows.size() != 1 || s.first_position < 0) return -1;
-    // Several device rows: the plain path (explicit; mtp_dev_hidden_for would refuse them too, since the model's own
-    // buffer holds one row).
-    if (s.hidden_device) return s.tokens.size() == 1 ? 2 : -1;
+    // Several device rows: slot 5 (the model's own buffer holds one row; mtp_forward moves a one-row step reading any
+    // other buffer from slot 2 to 5 under mtp_replay_mu, where Impl::mtp_dev_hidden may be read).
+    if (s.hidden_device) return s.tokens.size() == 1 ? 2 : 5;
     return s.tokens.size() == 1 ? 0 : 1;
 }
 
@@ -2921,7 +2942,8 @@ void mtp_forward_replay(const Impl& I, std::shared_ptr<Impl::MtpReplay>& slot, s
         // Every sequence's host hidden rows in batch order (row r at r * E, as validate_mtp laid the rows out).
         c.mr.hidden.clear();
         for (const MtpStep& s : steps) c.mr.hidden.insert(c.mr.hidden.end(), s.hidden.begin(), s.hidden.end());
-        // A device hidden in (slot 2, one step) is `dev` itself: record_mtp copies it on the device, a fixed address.
+        // A device hidden in (one step) is `dev` itself (slot 2) or the buffer in the key (slot 5): record_mtp copies
+        // it on the device from a fixed address, so a replay reads its current contents.
         c.mr.import_hidden = !steps[0].hidden_device;
         c.mr.hidden_out = dev.get();  // null: a host-only recording (every batch) copies nothing to the device
         c.cost = {};
@@ -2970,14 +2992,23 @@ void Qwen35::mtp_forward(std::span<const MtpStep> steps, StepResult& out) const 
     out.gdn_paths.clear();
     if (steps.empty()) return;
     for (const MtpStep& s : steps) s.kv->reserve(s.tokens.size());
-    if (const int slot = mtp_replay_slot(I, steps); slot >= 0) {
+    if (int slot = mtp_replay_slot(I, steps); slot >= 0) {
         std::unique_lock<std::mutex> lk(I.mtp_replay_mu, std::try_to_lock);
         if (lk.owns_lock()) {  // else another thread holds the kept recording: the plain path below
+            // One device row that is not the model's own buffer (a trunk verify's kept rows): slot 5, keyed on it. An
+            // older fixed buffer a recording still bakes in (the model replaced it while a caller held it) takes the
+            // plain path, as before, so a stale depth never evicts the depth-1 catch-up's slot-5 recording.
+            if (slot == 2 && steps[0].hidden_device.get() != I.mtp_dev_hidden.get()) {
+                const Buffer* in = steps[0].hidden_device.get();
+                const bool baked = std::any_of(I.mtp_replay.begin(), I.mtp_replay.end(),
+                                               [in](const auto& r) { return r && r->dev.get() == in; });
+                slot = baked ? -1 : 5;
+            }
             // Only a step with a device hidden in or out touches the fixed buffer (a host-only recording binds none:
             // its key holds a null buffer, so it never pays the copy).
             const bool uses_dev = slot == 2 || steps[0].want_hidden_device;
-            const std::shared_ptr<Buffer> dev = uses_dev ? mtp_dev_hidden_for(I, slot, steps[0]) : nullptr;
-            if (!uses_dev || dev) {
+            const std::shared_ptr<Buffer> dev = slot >= 0 && uses_dev ? mtp_dev_hidden_for(I, slot, steps[0]) : nullptr;
+            if (slot >= 0 && (!uses_dev || dev)) {
                 mtp_forward_replay(I, I.mtp_replay[static_cast<std::size_t>(slot)], steps, mr, dev, out);
                 for (const MtpStep& s : steps) s.kv->commit(s.tokens.size());
                 return;
