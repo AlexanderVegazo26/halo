@@ -334,6 +334,13 @@ struct Qwen35Options {
     /// member, one key field of one member) re-records it, and a chain_of that is not the identity takes the plain
     /// path. drop_replays(kv) frees it when it binds that trunk or MTP KV of any member.
     bool replay_decode = false;
+    /// next.md step 10: one-row forwards (R == 1) skip the post-attention rms_norm and let the FFN gate / up gemvs
+    /// normalize their raw input row themselves (GemvArgs::norm_w), in every layer whose gate and up are unfused,
+    /// non-repacked Q4_K / Q5_K / Q6_K / IQ4_XS Mats (the MTP block too). Bit for bit the unfused norm + gemv, so it
+    /// is used only where the backend guarantees that (Limits::max_fused_norm_cols > 0: Vulkan with the tree
+    /// reduction at reduce_workgroup 256); elsewhere it is off whatever this says. nullopt = the HALO_FUSE_NORM env
+    /// var (default off).
+    std::optional<bool> fuse_norm = std::nullopt;
 };
 
 /// Counters of Qwen35Options::replay_decode (Qwen35::replay_stats()).
@@ -411,6 +418,9 @@ public:
     /// Weight matrices loaded in the repacked layout (Qwen35Options::repack, else HALO_REPACK); 0 when off,
     /// on a non-Vulkan backend, or when the model has no Q5_K / Q6_K / IQ4_XS gemv weights.
     [[nodiscard]] std::size_t repacked_mats() const noexcept;
+    /// Layers (trunk + the MTP block) whose R == 1 FFN takes the fused-norm gate / up gemvs (Qwen35Options::fuse_norm,
+    /// else HALO_FUSE_NORM); 0 when off, when the backend cannot fuse bitwise, or when no layer's gate / up qualify.
+    [[nodiscard]] std::size_t norm_fused_layers() const noexcept;
 
     [[nodiscard]] const model::Qwen35HParams& hparams() const noexcept;
     [[nodiscard]] const model::NormalizedModel& model() const noexcept { return *model_; }

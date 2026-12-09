@@ -204,7 +204,8 @@ struct Qwen35::Impl {
     static constexpr std::size_t kMaxPooledStreams = 4;
     bool reuse_streams = false;
     bool replay_form = false;  ///< Qwen35Options::replay_form
-// HALO_FUSE_NORM=1 (default off, read once in the constructor; only where Limits::max_fused_norm_cols > 0):
+// Qwen35Options::fuse_norm, else HALO_FUSE_NORM=1 (default off, read once in the constructor; only where
+// Limits::max_fused_norm_cols > 0):
 // the post-attention add + rms_norm feeding the FFN gate/up gemvs becomes a plain add, and those
 // gemvs (R == 1, unfused non-repacked Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
 // themselves in their prologue (GemvArgs::norm_w). Each gemv recomputes the row RMS with the
@@ -213,6 +214,7 @@ struct Qwen35::Impl {
 // reduce_workgroup 256 and up to Limits::max_fused_norm_cols, so R == 1 decode stays bitwise the
 // R > 1 verify forward.
 bool fuse_norm = false;
+std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_layers)
     mutable std::mutex stream_mu;
     mutable std::vector<std::unique_ptr<backend::Stream>> stream_pool;
 
@@ -628,6 +630,12 @@ bool fuse_norm = false;
                w.cols <= limits.max_fused_norm_cols;
     }
 
+    /// Does this layer's R == 1 FFN take the fused-norm gate / up gemvs (fuse_norm on, both Mats fusable)?
+    [[nodiscard]] bool ffn_norm_fused(const LayerW& l) const {
+        return fuse_norm && l.ffn.gate.present() && !l.ffn.gu.present() && norm_fusable(l.ffn.gate) &&
+               norm_fusable(l.ffn.up);
+    }
+
     /// Scratch activations of one call, sized for R rows and reused by every layer (stream
     /// order makes the reuse safe on any backend).
     struct Acts {
@@ -964,8 +972,7 @@ bool fuse_norm = false;
     void decoder_layer(Step& st, const Acts& a, const LayerW& l, std::size_t R, Mixer&& mixer, const Vec& next_norm,
                        TensorRef next_out) const {
         mixer();
-        if (fuse_norm && R == 1 && l.ffn.gate.present() && !l.ffn.gu.present() && norm_fusable(l.ffn.gate) &&
-            norm_fusable(l.ffn.up)) {
+        if (R == 1 && ffn_norm_fused(l)) {
             // x += y only; the FFN gate/up gemvs normalize x in their prologue (no xn write / norm dispatch).
             be->add(*st.s, backend::EltwiseArgs{a.x, a.y, a.x, u32(R), u32(E), {}});
             st.cost.activation_bytes += cpu::traffic_binary(R * E).total();
@@ -1138,8 +1145,12 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
     }
     // Only where the fused gemv is bitwise the separate norm + gemv (Limits::max_fused_norm_cols): otherwise an
     // R == 1 decode would round differently from the R > 1 verify forward and MTP could change greedy output.
-    if (const char* e = std::getenv("HALO_FUSE_NORM"))
-        I.fuse_norm = *e != 0 && std::string_view(e) != "0" && I.limits.max_fused_norm_cols > 0;
+    if (options.fuse_norm) {
+        I.fuse_norm = *options.fuse_norm;
+    } else if (const char* e = std::getenv("HALO_FUSE_NORM")) {
+        I.fuse_norm = *e != '\0' && std::string_view(e) != "0";
+    }
+    I.fuse_norm = I.fuse_norm && I.limits.max_fused_norm_cols > 0;
     // Before the layers load: both pick the weight layout.
     if (options.repack) {
         I.repack = *options.repack;
@@ -1200,6 +1211,7 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
         const std::size_t idx = lw.kind == LayerKind::FullAttention ? n_attn++ : n_gdn++;
         I.layers.push_back(I.load_layer(lw, idx));
         I.note_forms(I.layers.back());
+        if (I.ffn_norm_fused(I.layers.back())) ++I.n_norm_fused;
         I.trunk_bytes += I.layers.back().bytes;
     }
     I.output_norm = I.make_vec(m.output_norm(), I.E);
@@ -1243,6 +1255,7 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
             I.draft_head = gather_draft_head(I, t.lm_head.ref, std::move(draft_ids));
             I.draft_vocab = 0;  // the list replaces the prefix
         }
+        if (I.ffn_norm_fused(t.block)) ++I.n_norm_fused;
         I.mtp = std::move(t);
         I.note_forms(I.mtp->block);
     }
@@ -1261,6 +1274,7 @@ FusedProjections Qwen35::fused_projections() const noexcept {
             .ffn_swiglu = impl_->has_fused_ffn && !impl_->has_plain_ffn && !impl_->has_unfit_swiglu_ffn};
 }
 std::size_t Qwen35::repacked_mats() const noexcept { return impl_->n_repacked; }
+std::size_t Qwen35::norm_fused_layers() const noexcept { return impl_->n_norm_fused; }
 std::size_t Qwen35::mtp_draft_vocab() const noexcept {
     if (!impl_->mtp) return 0;
     if (impl_->draft_head) return impl_->draft_head->ids.size();
