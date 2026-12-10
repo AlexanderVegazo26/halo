@@ -37,6 +37,14 @@ find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME test_agent_report
            COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/agent)
+  # Every test the GPU gate selects must hold RESOURCE_LOCK gpu (a binary missing the GPU flag
+  # above runs its Vulkan cases beside other GPU processes). CPU-only builds skip those cases, so
+  # the check only runs where a GPU backend is built.
+  if(TARGET halo_backend_vulkan OR TARGET halo_backend_hip_adapter)
+    add_test(NAME gpu_resource_lock
+             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/check_gpu_lock.py
+                     --build-dir ${PROJECT_BINARY_DIR} --ctest ${CMAKE_CTEST_COMMAND})
+  endif()
 endif()
 
 file(GLOB _test_dirs LIST_DIRECTORIES true ${CMAKE_CURRENT_SOURCE_DIR}/unit/*)
