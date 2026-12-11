@@ -45,8 +45,8 @@ target_link_libraries(halo_minja INTERFACE nlohmann_json::nlohmann_json)
 # HTTP/1.1 + SSE server (MIT) — header-only.
 if(HALO_BUILD_SERVER)
   FetchContent_Declare(httplib
-    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.68.0.tar.gz
-    URL_HASH SHA256=637eb1e976c613b035bfa36f158bb4710eb48127da6947c20cda24c19d43f4d8
+    URL https://github.com/yhirose/cpp-httplib/archive/refs/tags/v0.69.0.tar.gz
+    URL_HASH SHA256=b3c60c5bc4c86dfa5b84281229d31c5ac975bc1b99707104fa912f9982e342f1
     SOURCE_SUBDIR ${HALO_HEADER_ONLY_SUBDIR})
   FetchContent_MakeAvailable(httplib)
   add_library(halo_httplib INTERFACE)
