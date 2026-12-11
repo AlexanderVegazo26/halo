@@ -131,6 +131,14 @@ public:
     /// HALO_COOPMAT=1 was set AND the device offers f16 x f16 -> f32 16x16x16 subgroup matrices.
     /// False by default (device creation is then unchanged); gates the matmul_cm_* prefill GEMMs.
     [[nodiscard]] bool coopmat_enabled() const noexcept { return coopmat_enabled_; }
+    /// VkPhysicalDeviceVulkan13Features::maintenance4 was enabled (always: every embedded shader's
+    /// LocalSizeId needs it; scan_device_needs).
+    [[nodiscard]] bool maintenance4_enabled() const noexcept { return maintenance4_enabled_; }
+    /// vulkanMemoryModelDeviceScope was enabled, with coopmat_enabled()'s vulkanMemoryModel: once
+    /// that is on, every shader's Device-scope atomics need it (scan_device_needs).
+    [[nodiscard]] bool memory_model_device_scope_enabled() const noexcept {
+        return memory_model_device_scope_enabled_;
+    }
     /// VK_KHR_push_descriptor was enabled on this device (ContextOptions::push_descriptors). Kernels
     /// created on this context then have push-descriptor set layouts and streams never allocate
     /// descriptor sets. False by default.
@@ -220,6 +228,8 @@ private:
     bool force_staging_ = false;
     bool coopmat_enabled_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_fn_ = nullptr;
+    bool maintenance4_enabled_ = false;
+    bool memory_model_device_scope_enabled_ = false;
     std::atomic<bool> hung_{false};
 
     std::mutex queue_mutex_;

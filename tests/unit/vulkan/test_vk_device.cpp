@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +60,50 @@ TEST(VkDevice, DescribeReportsDriverPolicyAndMemoryHonestly) {
     EXPECT_EQ(dd["available"], true);
     EXPECT_EQ(dd["devices"].size(), j["devices"].size());
     EXPECT_EQ(dd["selected"], j["selected"]);
+}
+
+namespace {
+
+// Every embedded shader this context may load gets the device features its SPIR-V needs
+// (VUID-RuntimeSpirv-LocalSizeId-06434 / -vulkanMemoryModel-06265: undefined behaviour otherwise).
+void expect_shader_needs_enabled(const hv::Context& ctx, std::string_view label) {
+    for (const hv::EmbeddedShader* s : hv::embedded_shaders()) {
+        if (s->name.starts_with("matmul_cm_") && !ctx.coopmat_enabled()) continue;  // never loaded then
+        const hv::ShaderDeviceNeeds n = hv::scan_device_needs(s->spirv);
+        if (n.maintenance4) {
+            EXPECT_TRUE(ctx.maintenance4_enabled())
+                << label << ": " << s->name << " uses LocalSizeId but maintenance4 is not enabled";
+        }
+        if (n.vulkan_memory_model) {
+            EXPECT_TRUE(ctx.coopmat_enabled())
+                << label << ": " << s->name << " uses the Vulkan memory model, enabled only with coopmat";
+        }
+        if (n.device_scope && ctx.coopmat_enabled()) {  // coopmat turns vulkanMemoryModel on device-wide
+            EXPECT_TRUE(ctx.memory_model_device_scope_enabled())
+                << label << ": " << s->name
+                << " uses Device scope with vulkanMemoryModel on, but vulkanMemoryModelDeviceScope is not enabled";
+        }
+    }
+}
+
+}  // namespace
+
+TEST(VkContext, EnablesTheDeviceFeaturesEveryEmbeddedShaderNeeds) {
+    hv::ContextOptions plain;
+    plain.coopmat = false;
+    HALO_VK_CONTEXT_OR_SKIP(ctx, plain);
+    EXPECT_TRUE(ctx->maintenance4_enabled()) << "every embedded shader uses LocalSizeId";
+    EXPECT_FALSE(ctx->memory_model_device_scope_enabled()) << "nothing beyond maintenance4 without coopmat";
+    expect_shader_needs_enabled(*ctx, "default context");
+
+    hv::ContextOptions cm;
+    cm.coopmat = true;
+    const std::shared_ptr<hv::Context> cm_ctx = hv::Context::create(cm);
+    std::cout << "[vk-features] coopmat_enabled=" << cm_ctx->coopmat_enabled()
+              << " device_scope=" << cm_ctx->memory_model_device_scope_enabled() << "\n";
+    EXPECT_EQ(cm_ctx->memory_model_device_scope_enabled(), cm_ctx->coopmat_enabled())
+        << "vulkanMemoryModelDeviceScope goes with the coopmat feature chain";
+    expect_shader_needs_enabled(*cm_ctx, "coopmat context");
 }
 
 TEST(VkBuffer, DirectRoundTripAllUsages) {

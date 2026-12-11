@@ -34,6 +34,24 @@ struct EmbeddedShader {
 /// whenever any shader's SPIR-V changes; used to key persisted pipeline caches.
 [[nodiscard]] std::string shader_set_hash();
 
+/// Device features a SPIR-V module needs beyond what Vulkan 1.3 enables by default (the
+/// VUID-RuntimeSpirv-* rules the validation layer checks at vkCreateShaderModule).
+struct ShaderDeviceNeeds {
+    /// OpExecutionModeId LocalSizeId (glslc emits it for every local_size_*_id shader at
+    /// --target-env vulkan1.3): needs VkPhysicalDeviceVulkan13Features::maintenance4.
+    bool maintenance4 = false;
+    /// OpMemoryModel Vulkan: needs VkPhysicalDeviceVulkan12Features::vulkanMemoryModel.
+    bool vulkan_memory_model = false;
+    /// A Device memory/execution scope (atomics, barriers, MakePointerAvailable/Visible loads
+    /// and stores; GLSL's atomicOr defaults to it). Needs vulkanMemoryModelDeviceScope on any
+    /// device that enables vulkanMemoryModel, whatever this module's own memory model.
+    bool device_scope = false;
+};
+
+/// Scans `spirv` for the needs above. Never throws: a truncated or malformed module yields
+/// whatever was found before the damage.
+[[nodiscard]] ShaderDeviceNeeds scan_device_needs(std::span<const std::uint32_t> spirv) noexcept;
+
 /// Lowercase hex SHA-256 of `bytes` (FIPS 180-4). Exposed for tests and cache keys.
 [[nodiscard]] std::string sha256_hex(std::span<const std::byte> bytes);
 

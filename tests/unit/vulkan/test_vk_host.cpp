@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <set>
@@ -79,6 +81,105 @@ TEST(VkShaders, AllExpectedShadersEmbeddedWithValidHashes) {
     EXPECT_EQ(seen, expected);
     EXPECT_EQ(hv::shader_set_hash().size(), 64u);
     std::cout << "[vk-shader] set sha256=" << hv::shader_set_hash() << "\n";
+}
+
+namespace {
+
+// A minimal SPIR-V module for scan_device_needs: header, OpMemoryModel <model>, the constants
+// %10 = 1 (Device scope) and %11 = 2 (Workgroup scope), then `body`.
+std::vector<std::uint32_t> spirv_module(std::uint32_t memory_model, std::vector<std::uint32_t> body) {
+    std::vector<std::uint32_t> m{0x07230203u, 0x00010600u, 0u, 100u, 0u};
+    m.insert(m.end(), {(3u << 16) | 14u, 0u, memory_model});         // OpMemoryModel Logical <model>
+    m.insert(m.end(), {(4u << 16) | 43u, 2u, 10u, 1u});               // %10 = OpConstant %uint 1
+    m.insert(m.end(), {(4u << 16) | 43u, 2u, 11u, 2u});               // %11 = OpConstant %uint 2
+    m.insert(m.end(), body.begin(), body.end());
+    return m;
+}
+constexpr std::uint32_t kVulkanModel = 3, kGlsl450Model = 1;
+// %r = OpAtomicOr %uint %ptr <scope> %sem %value
+std::vector<std::uint32_t> atomic_or(std::uint32_t scope) { return {(7u << 16) | 241u, 2u, 20u, 21u, scope, 11u, 10u}; }
+
+}  // namespace
+
+TEST(VkShaders, ScanDeviceNeedsFindsLocalSizeIdAndTheVulkanMemoryModel) {
+    const auto none = hv::scan_device_needs(spirv_module(kGlsl450Model, {}));
+    EXPECT_FALSE(none.maintenance4) << "no LocalSizeId in the module";
+    EXPECT_FALSE(none.vulkan_memory_model) << "GLSL450 memory model";
+    // OpExecutionModeId %main LocalSizeId %10 %10 %10
+    const auto lsid = hv::scan_device_needs(spirv_module(kVulkanModel, {(6u << 16) | 331u, 1u, 38u, 10u, 10u, 10u}));
+    EXPECT_TRUE(lsid.maintenance4) << "OpExecutionModeId LocalSizeId needs maintenance4";
+    EXPECT_TRUE(lsid.vulkan_memory_model) << "OpMemoryModel Vulkan";
+    EXPECT_FALSE(lsid.device_scope) << "no Device scope used";
+    // OpExecutionMode %main LocalSize 64 1 1 is the plain form: no maintenance4.
+    EXPECT_FALSE(hv::scan_device_needs(spirv_module(kVulkanModel, {(6u << 16) | 16u, 1u, 17u, 64u, 1u, 1u})).maintenance4);
+}
+
+TEST(VkShaders, ScanDeviceNeedsFindsDeviceScopeUnderEitherMemoryModel) {
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kVulkanModel, atomic_or(10u))).device_scope)
+        << "OpAtomicOr with Device scope";
+    EXPECT_FALSE(hv::scan_device_needs(spirv_module(kVulkanModel, atomic_or(11u))).device_scope)
+        << "OpAtomicOr with Workgroup scope";
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kGlsl450Model, atomic_or(10u))).device_scope)
+        << "VUID-RuntimeSpirv-vulkanMemoryModel-06265 keys on the device feature, not the module's memory model";
+    // OpControlBarrier <exec> <mem> %sem: either scope counts.
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kVulkanModel, {(4u << 16) | 224u, 10u, 11u, 11u}))
+                    .device_scope)
+        << "OpControlBarrier with Device execution scope";
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kVulkanModel, {(4u << 16) | 224u, 11u, 10u, 11u}))
+                    .device_scope)
+        << "OpControlBarrier with Device memory scope";
+    // OpAtomicStore %ptr <scope> %sem %value: the scope is word 2, not word 4.
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kVulkanModel, {(5u << 16) | 228u, 21u, 10u, 11u, 11u}))
+                    .device_scope)
+        << "OpAtomicStore with Device scope";
+    EXPECT_FALSE(hv::scan_device_needs(spirv_module(kVulkanModel, {(5u << 16) | 228u, 21u, 11u, 11u, 10u}))
+                     .device_scope)
+        << "OpAtomicStore with Workgroup scope (a Device-valued id elsewhere is not a scope)";
+}
+
+TEST(VkShaders, ScanDeviceNeedsReadsMemoryOperandScopesAfterTheAlignedLiteral) {
+    // %r = OpLoad %uint %ptr Aligned|MakePointerVisible <align> <scope>
+    const auto load = [](std::uint32_t align, std::uint32_t scope) {
+        return spirv_module(kVulkanModel, {(7u << 16) | 61u, 2u, 20u, 21u, 0x2u | 0x10u, align, scope});
+    };
+    EXPECT_TRUE(hv::scan_device_needs(load(4u, 10u)).device_scope)
+        << "MakePointerVisible with Device scope";
+    EXPECT_FALSE(hv::scan_device_needs(load(10u, 11u)).device_scope)
+        << "the Aligned literal (here 10, the Device constant's id) is not a scope operand";
+    // OpStore %ptr %obj MakePointerAvailable <scope>
+    EXPECT_TRUE(hv::scan_device_needs(spirv_module(kVulkanModel, {(5u << 16) | 62u, 21u, 20u, 0x8u, 10u}))
+                    .device_scope)
+        << "MakePointerAvailable with Device scope";
+}
+
+TEST(VkShaders, ScanDeviceNeedsSurvivesTruncatedModules) {
+    EXPECT_FALSE(hv::scan_device_needs({}).maintenance4);
+    std::vector<std::uint32_t> m = spirv_module(kVulkanModel, {(6u << 16) | 331u, 1u, 38u, 10u, 10u, 10u});
+    std::vector<std::uint32_t> overrun = m;
+    overrun.push_back((9u << 16) | 241u);  // claims 9 words, only 1 present
+    EXPECT_TRUE(hv::scan_device_needs(overrun).maintenance4) << "needs found before the damage are kept";
+    std::vector<std::uint32_t> zero = m;
+    zero.insert(zero.end(), {0u, (7u << 16) | 241u, 2u, 20u, 21u, 10u, 11u, 10u});  // a zero word count stops the scan
+    const auto z = hv::scan_device_needs(zero);
+    EXPECT_TRUE(z.maintenance4) << "needs found before the zero-count word are kept";
+    EXPECT_FALSE(z.device_scope) << "nothing after a zero word count is read";
+}
+
+TEST(VkShaders, OnlyTheCoopmatShadersUseTheVulkanMemoryModel) {
+    // Context enables vulkanMemoryModel only with cooperative matrices, so any other shader on
+    // the Vulkan memory model would be undefined behaviour on a default context.
+    std::size_t device_scope = 0;
+    for (const hv::EmbeddedShader* s : hv::embedded_shaders()) {
+        const hv::ShaderDeviceNeeds n = hv::scan_device_needs(s->spirv);
+        if (n.vulkan_memory_model) {
+            EXPECT_TRUE(s->name.starts_with("matmul_cm_"))
+                << s->name << " uses the Vulkan memory model, enabled only with coopmat";
+        }
+        if (n.device_scope) ++device_scope;
+    }
+    // The shared error-flag atomicOr is Device-scope in many shaders (the validation layer's
+    // 06265 finding on coopmat contexts); a scanner that sees none of them is broken.
+    EXPECT_GT(device_scope, 0u) << "scan_device_needs found no Device scope in any embedded shader";
 }
 
 TEST(VkShaders, VerifyDetectsTampering) {

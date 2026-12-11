@@ -72,7 +72,9 @@ bool device_extension_available(VkPhysicalDevice pd, const char* name) {
 // need, all at once: VK_KHR_cooperative_matrix with the feature bit and compute-stage support,
 // an f16 x f16 -> f32 16x16x16 subgroup-scope matrix shape, shaderFloat16 (OpCapability
 // Float16) and vulkanMemoryModel (OpCapability VulkanMemoryModel, implied by
-// GL_KHR_memory_scope_semantics), and subgroupSize >= 32 (the shader's shared-memory slices).
+// GL_KHR_memory_scope_semantics) with vulkanMemoryModelDeviceScope (the other shaders' Device-scope
+// atomics need it once vulkanMemoryModel is on),
+// and subgroupSize >= 32 (the shader's shared-memory slices).
 // Never throws: any failed query means "not supported".
 bool coopmat_supported(VkInstance instance, VkPhysicalDevice pd, const DeviceInfo& info) {
     if (info.subgroup_size < 32) return false;
@@ -87,7 +89,10 @@ bool coopmat_supported(VkInstance instance, VkPhysicalDevice pd, const DeviceInf
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &f12;
     vkGetPhysicalDeviceFeatures2(pd, &f2);
-    if (cm.cooperativeMatrix != VK_TRUE || f12.shaderFloat16 != VK_TRUE || f12.vulkanMemoryModel != VK_TRUE)
+    // vulkanMemoryModelDeviceScope: enabling vulkanMemoryModel makes every shader's Device scope
+    // (the error-flag atomicOr, scan_device_needs) need it (VUID-RuntimeSpirv-vulkanMemoryModel-06265).
+    if (cm.cooperativeMatrix != VK_TRUE || f12.shaderFloat16 != VK_TRUE || f12.vulkanMemoryModel != VK_TRUE ||
+        f12.vulkanMemoryModelDeviceScope != VK_TRUE)
         return false;
 
     VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{};
@@ -279,8 +284,28 @@ std::shared_ptr<Context> Context::create(const ContextOptions& options) {
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    // maintenance4, always: glslc --target-env vulkan1.3 gives every local_size_*_id shader
+    // OpExecutionModeId LocalSizeId, which is undefined behaviour without it
+    // (VUID-RuntimeSpirv-LocalSizeId-06434). Vulkan 1.3 makes it mandatory, so a device without
+    // it is not a conformant 1.3 device.
+    {
+        VkPhysicalDeviceVulkan13Features q13{};
+        q13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceFeatures2 q2{};
+        q2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        q2.pNext = &q13;
+        vkGetPhysicalDeviceFeatures2(ctx->physical_, &q2);
+        HALO_CHECK(q13.maintenance4 == VK_TRUE, ErrorCode::Device,
+                   "Vulkan device '{}' lacks maintenance4 (mandatory in Vulkan 1.3; the shaders need it)",
+                   ctx->info_.name);
+    }
+    VkPhysicalDeviceVulkan13Features v13{};
+    v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    v13.maintenance4 = VK_TRUE;
+    dci.pNext = &v13;
+    ctx->maintenance4_enabled_ = true;
     // Opt-in cooperative matrices (HALO_COOPMAT=1; prefill GEMMs matmul_cm_*). Without the env
-    // var, or on a device that cannot do it, nothing is chained: device creation is unchanged.
+    // var, or on a device that cannot do it, nothing more is chained.
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_features{};
     cm_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     cm_features.cooperativeMatrix = VK_TRUE;
@@ -289,6 +314,7 @@ std::shared_ptr<Context> Context::create(const ContextOptions& options) {
     cm_v12.pNext = &cm_features;
     cm_v12.shaderFloat16 = VK_TRUE;
     cm_v12.vulkanMemoryModel = VK_TRUE;
+    cm_v12.vulkanMemoryModelDeviceScope = VK_TRUE;
     std::vector<const char*> device_extensions;
     const bool want_coopmat = options.coopmat.has_value() ? *options.coopmat : [] {
         const auto cm_env = detail::getenv_str("HALO_COOPMAT");
@@ -296,9 +322,10 @@ std::shared_ptr<Context> Context::create(const ContextOptions& options) {
     }();
     if (want_coopmat) {
         if (coopmat_supported(ctx->instance_->handle(), ctx->physical_, ctx->info_)) {
-            dci.pNext = &cm_v12;
+            v13.pNext = &cm_v12;
             device_extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
             ctx->coopmat_enabled_ = true;
+            ctx->memory_model_device_scope_enabled_ = true;
             HALO_INFO("vulkan", "cooperative matrices (HALO_COOPMAT / ContextOptions::coopmat): "
                                 "VK_KHR_cooperative_matrix enabled (fp16 tiles, fp32 accumulate)");
         } else {
