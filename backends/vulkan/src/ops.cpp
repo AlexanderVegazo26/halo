@@ -231,13 +231,12 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // The repacked layout (halo/tensor/repack.h) keeps the row footprint of the GGUF layout, so
     // row_bytes and every extent check below are unchanged; only the shader differs ("_rp").
     const bool normed = !a.norm_w.empty();
-    HALO_CHECK(!normed || (!repacked && a.n_vec == 1 &&
+    HALO_CHECK(!normed || (!repacked &&
                            (a.wtype == DType::F32 || a.wtype == DType::Q8_0 || a.wtype == DType::Q4_K ||
                             a.wtype == DType::Q5_K || a.wtype == DType::Q6_K || a.wtype == DType::IQ4_XS)),
                ErrorCode::Unsupported,
-               "{}: fused norm needs a non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS weight and n_vec == 1 (got type "
-               "id {}, n_vec {})",
-               op, static_cast<std::uint32_t>(a.wtype), a.n_vec);
+               "{}: fused norm needs a non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS weight (got type id {})", op,
+               static_cast<std::uint32_t>(a.wtype));
     HALO_CHECK(!repacked || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K || a.wtype == DType::IQ4_XS,
                ErrorCode::Unsupported, "{}: no repacked matvec for weight type id {} (Q5_K, Q6_K, IQ4_XS)", op,
                static_cast<std::uint32_t>(a.wtype));
@@ -308,7 +307,8 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     const bool swar_main = a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K ||
                            a.wtype == DType::IQ4_XS || a.wtype == DType::IQ4_NL || a.wtype == DType::Q3_K ||
                            a.wtype == DType::IQ3_S;
-    if (a.allow_gemm && !repacked && !swiglu && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() && swar_main) {
+    // (Never with a fused norm either: the GEMM has no norm prologue; those run the batched _normed matvec.)
+    if (a.allow_gemm && !repacked && !swiglu && !normed && a.n_vec > k_gemv_max_vec && ctx_->coopmat_enabled() && swar_main) {
         using CmPush = GemvPushCore;  // matmul_cm_main.glsl's push block is matvec_push_core.glsl alone
         constexpr std::uint32_t cm_wg = 64;  // matmul_cm_main.glsl WG (constant_id 0)
         constexpr std::uint32_t cm_tile = 32;  // TM = TN in matmul_cm_main.glsl: one tile per subgroup
@@ -334,8 +334,9 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
                              : swar_main                ? 64
                                                         : options_.reduce_workgroup;
     if (normed) {
-        // Fused rms_norm + decode matvec (n_vec == 1): x is the raw row; the shader computes the row's
-        // inv_rms once per workgroup and the main reads (x * inv_rms) * norm_w element by element (HALO_X).
+        // Fused rms_norm + matvec: x holds the raw rows; the shader computes each vector's inv_rms once per
+        // workgroup and the main reads (x * inv_rms) * norm_w element by element (HALO_X). Batches split into
+        // k_gemv_max_vec chunks like the plain path, on the BATCHED pipeline (spec constant 1) when n_vec > 1.
         const Operand onw = operand(a.norm_w, 1, std::uint64_t{a.cols} * k_f32, Access::Floats, align, op, "norm_w");
         require_disjoint(oy, "y", {{&onw, "norm_w"}}, op);
         struct NPush {  // = the HALO_FUSE_NORM push block of shaders/common/matvec_io.glsl (SWAR types) and
@@ -347,14 +348,21 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
         static_assert(sizeof(NPush) == 12 * 4 && offsetof(NPush, eps) == 11 * 4,
                       "NPush must match matvec_push_core.glsl + the HALO_FUSE_NORM tail of matvec_io.glsl and "
                       "matvec_quant_main.glsl");
-        const Kernel& kn = kernel(shader + "_normed", 4, sizeof(NPush), {{0, wg}, {1, 0u}}, {wg, 1, 1});
+        const Kernel& kn =
+            kernel(shader + "_normed", 4, sizeof(NPush), {{0, wg}, {1, a.n_vec == 1 ? 0u : 1u}}, {wg, 1, 1});
         const std::array nbindings{ow.binding, ox.binding, oy.binding, onw.binding};
         const DeviceInfo& ninfo = ctx_->info();
-        // x_off = 0: the main's x indices are element indices of the row; the raw view remainder is xr_off.
-        const NPush npush{
-            {a.rows, a.cols, 1, ow.off, ow.stride, 0, 0, oy.off, oy.stride}, ox.off, onw.off, a.norm_eps};
-        stream.dispatch(kn, nbindings, npush, grid_1d(a.rows, ninfo.max_workgroup_count[0], ninfo.max_workgroup_count[1]),
-                        0b100);  // y written
+        const GroupCount ngroups = grid_1d(a.rows, ninfo.max_workgroup_count[0], ninfo.max_workgroup_count[1]);
+        // x_off = 0: the main's x indices are t * x_stride + c from the chunk's first raw row, whose view
+        // remainder is xr_off.
+        for (std::uint32_t t0 = 0; t0 < a.n_vec; t0 += k_gemv_max_vec) {
+            const std::uint32_t n = std::min(k_gemv_max_vec, a.n_vec - t0);
+            const NPush npush{{a.rows, a.cols, n, ow.off, ow.stride, 0, ox.stride, oy.off + t0 * oy.stride, oy.stride},
+                              ox.off + t0 * ox.stride,
+                              onw.off,
+                              a.norm_eps};
+            stream.dispatch(kn, nbindings, npush, ngroups, 0b100);  // y written
+        }
         return;
     }
     // The trailing gate_* words exist only in the _gates shaders' push block (GemvArgs::gate_n_v).

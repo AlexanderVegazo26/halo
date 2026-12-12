@@ -7,7 +7,7 @@
 // FAST reads the (4-aligned) weight words directly; SLOW handles arbitrary byte offsets
 // (VkViews arena gate) via HALO_DEFINE_BYTE_READERS with identical integer content, so
 // both produce bitwise-identical results.
-// NORMED variant matvec_q4_k_normed (opt-in HALO_FUSE_NORM=1, decode n_vec == 1 only): this file
+// NORMED variant matvec_q4_k_normed (opt-in HALO_FUSE_NORM=1, any n_vec): this file
 // compiled with -DHALO_FUSE_NORM (backends/vulkan/CMakeLists.txt): y = W * (rms_norm(x) * nw), the
 // per-type main's input reads go through HALO_X; prologue in common/matvec_normed.glsl.
 // SUBGROUP variant matvec_q4_k_sg (opt-in HALO_SUBGROUP_REDUCE=1; the host then runs it for EVERY

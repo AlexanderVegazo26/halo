@@ -730,13 +730,15 @@ namespace {
 /// One fused-norm case: `n_vec` raw rows x (lead `x_lead` floats, row stride cols + 7), norm weight nw
 /// (lead `nw_lead` floats). Returns {fused per row, rms_norm then the batched tree gemv}: the unfused
 /// forward a model runs at R == n_vec, whose rows the fused R == 1 decode must reproduce bit for bit.
+/// `batched`: one fused gemv over all n_vec rows (the MTP-verify form; `allow_gemm` set too, which a fused
+/// norm must ignore) instead of n_vec fused decode calls.
 struct NormedRun {
     std::vector<float> fused, separate;
 };
 
 NormedRun normed_case(const std::shared_ptr<hv::Context>& ctx, hv::Ops& ops, hv::Ops& tree, ref::WType t,
                       std::uint32_t rows, std::uint32_t cols, std::uint32_t n_vec, std::uint32_t x_lead,
-                      std::uint32_t nw_lead, std::mt19937& rng) {
+                      std::uint32_t nw_lead, std::mt19937& rng, bool batched = false) {
     const halo::DType dt = ref::dtype(t);
     const ref::Weights w = ref::random_weights(t, rows, cols, rng, 14);
     const std::uint32_t xs = cols + 7;
@@ -764,7 +766,15 @@ NormedRun normed_case(const std::shared_ptr<hv::Context>& ctx, hv::Ops& ops, hv:
     tree.rms_norm(s, hv::BufferView(bx, std::uint64_t{x_lead} * 4, 0, std::uint64_t{xs} * 4), nwv,
                   hv::BufferView(bxn, 0, 0, std::uint64_t{cols} * 4), n_vec, cols, eps);
     tree.gemv(s, hv::GemvArgs{dt, bw, bxn, ysep, rows, cols, n_vec});
-    for (std::uint32_t v = 0; v < n_vec; ++v) {
+    if (batched) {
+        hv::GemvArgs g{dt, bw, hv::BufferView(bx, std::uint64_t{x_lead} * 4, 0, std::uint64_t{xs} * 4), yfused, rows,
+                       cols, n_vec};
+        g.norm_w = nwv;
+        g.norm_eps = eps;
+        g.allow_gemm = true;
+        ops.gemv(s, g);
+    }
+    for (std::uint32_t v = 0; v < n_vec && !batched; ++v) {
         hv::GemvArgs g{dt, bw, hv::BufferView(bx, (x_lead + std::uint64_t{v} * xs) * 4, std::uint64_t{cols} * 4),
                        hv::BufferView(yfused, std::uint64_t{v} * rows * 4, std::uint64_t{rows} * 4), rows, cols, 1};
         g.norm_w = nwv;
@@ -821,6 +831,33 @@ TEST(VkHead, GemvFusedNormIsBitwiseRmsNormThenTheBatchedGemv) {
     }
 }
 
+TEST(VkHead, GemvFusedNormBatchedIsBitwiseRmsNormThenTheBatchedGemv) {
+    // The MTP-verify form (R > 1) of the fused norm: one matvec_<type>_normed call over n_vec raw rows, each
+    // normalized by its own RMS (the prologue runs one rms_norm tree per vector, HALO_SET_VEC picks the vector's
+    // inv_rms and norm-weight index). Every row must be bit for bit rms_norm over the batch + the batched gemv,
+    // so a fused R > 1 verify agrees with the fused R == 1 decode. n_vec 9 spans two dispatches (8 + 1: the
+    // second chunk's raw rows start at x_stride * 8, its y at y_stride * 8); row magnitudes 1e-3 .. 1e2 alternate
+    // so a vector read with another vector's inv_rms or norm-weight offset cannot pass. allow_gemm is set (the
+    // coopmat GEMM itself: VkHead.CoopmatNeverRunsAFusedNormGemv).
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Ops tree(ctx, hv::OpsOptions{.subgroup_reduce = false});
+    for (const ref::WType t : {ref::WType::F32, ref::WType::Q8_0, ref::WType::Q4_K, ref::WType::Q5_K,
+                               ref::WType::Q6_K, ref::WType::IQ4_XS}) {
+        for (const std::uint32_t n_vec : {2u, 4u, 8u, 9u}) {
+            for (const auto [cols, x_lead, nw_lead] : {std::tuple{256u, 0u, 0u}, std::tuple{5120u, 3u, 5u}}) {
+                const std::string what = std::string(tname(t)) + " n_vec " + std::to_string(n_vec) + " cols " +
+                                         std::to_string(cols) + " x lead " + std::to_string(x_lead) +
+                                         " norm_w lead " + std::to_string(nw_lead);
+                SCOPED_TRACE(what);
+                std::mt19937 rng(static_cast<unsigned>(t) * 104729 + n_vec * 31 + cols);
+                const NormedRun r = normed_case(ctx, tree, tree, t, 29, cols, n_vec, x_lead, nw_lead, rng, true);
+                EXPECT_EQ(first_diff(r.fused, r.separate, 29), "") << what;
+                for (const float y : r.fused) ASSERT_TRUE(std::isfinite(y)) << what << ": non-finite fused output";
+            }
+        }
+    }
+}
+
 TEST(VkHead, GemvFusedNormKeepsTheTreeReductionAndSplitsIntoRowSlabs) {
     // The _normed shaders have no subgroupAdd form: with subgroup_reduce on they still give the tree result
     // (so a model must not fuse there: Limits::max_fused_norm_cols is 0, VulkanBackend test). A W larger than one
@@ -839,6 +876,9 @@ TEST(VkHead, GemvFusedNormKeepsTheTreeReductionAndSplitsIntoRowSlabs) {
             std::mt19937 rng(4242);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
             const NormedRun r = normed_case(ctx, *ops, tree, t, 53, 768, 3, 3, 5, rng);
             EXPECT_EQ(first_diff(r.fused, r.separate, 53), "") << what;
+            std::mt19937 rngb(4243);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
+            const NormedRun rb = normed_case(ctx, *ops, tree, t, 53, 768, 3, 3, 5, rngb, true);
+            EXPECT_EQ(first_diff(rb.fused, rb.separate, 53), "") << what << " (one batched call)";
         }
     }
 }
@@ -864,11 +904,10 @@ TEST(VkHead, GemvFusedNormRejectsWhatItCannotFuse) {
         return g;
     };
     EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q4_K, cols, 1))) << "cols " << cols << ": no width cap";
-    EXPECT_THROW(ops.gemv(s, args(halo::DType::Q4_K, 256, 2)), halo::Error) << "n_vec 2: the fused form is decode only";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q4_K, 256, 2))) << "n_vec 2: the batched _normed form";
     EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::F32, 256, 1))) << "F32 runs matvec_f32_normed";
     EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 1))) << "Q8_0 runs matvec_q8_0_normed";
-    EXPECT_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 2)), halo::Error)
-        << "Q8_0 n_vec 2: the shared body's _normed build has no batched form";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 2))) << "Q8_0 n_vec 2: the shared body's batched _normed form";
     EXPECT_THROW(ops.gemv(s, args(halo::DType::IQ4_NL, 256, 1)), halo::Error) << "IQ4_NL has no _normed shader";
     EXPECT_THROW(ops.gemv_repacked(s, args(halo::DType::Q5_K, 256, 1)), halo::Error) << "repacked rows are not GGUF blocks";
     s.submit_and_wait();
@@ -1317,6 +1356,26 @@ TEST(VkHead, CoopmatGemmIsTheFp16RoundedProductWithFp32Accumulation) {
                 }
             }
         }
+    }
+}
+
+TEST(VkHead, CoopmatNeverRunsAFusedNormGemv) {
+    // The coopmat GEMM has no norm prologue: a fused-norm gemv over more than 8 vectors with allow_gemm set
+    // must still run the batched matvec_<type>_normed on a context with cooperative matrices enabled (where a
+    // plain gemv of that shape takes matmul_cm_<type>), or it would multiply the raw, un-normalized rows.
+    // Bit for bit rms_norm + the batched tree gemv, which the fp16 GEMM never is.
+    if (auto why = hv::test::no_device_reason()) GTEST_SKIP() << "Vulkan unavailable: " << *why;
+    const auto ctx = coopmat_context(true);
+    if (!ctx->coopmat_enabled()) {
+        GTEST_SKIP() << "device '" << ctx->info().name
+                     << "' lacks f16 x f16 -> f32 16x16x16 cooperative matrices: matmul_cm_* never runs there";
+    }
+    hv::Ops tree(ctx, hv::OpsOptions{.subgroup_reduce = false});
+    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q6_K, ref::WType::IQ4_XS}) {
+        const std::string what = std::string(tname(t)) + " n_vec 12, coopmat context, allow_gemm";
+        std::mt19937 rng(static_cast<unsigned>(t) * 613 + 12);
+        const NormedRun r = normed_case(ctx, tree, tree, t, 33, 512, 12, 3, 5, rng, true);
+        EXPECT_EQ(first_diff(r.fused, r.separate, 33), "") << what;
     }
 }
 

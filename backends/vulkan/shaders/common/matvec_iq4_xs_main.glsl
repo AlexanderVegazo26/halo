@@ -27,6 +27,11 @@
 #ifndef HALO_X
 #define HALO_X(i) x[i]
 #endif
+// Called with t before the batched form reads vector t (xb + t * x_stride): the _normed build selects that
+// vector's inv_rms and norm-weight index (common/matvec_normed.glsl); empty otherwise.
+#ifndef HALO_SET_VEC
+#define HALO_SET_VEC(t)
+#endif
 
 #define IQ4_PASTE2(a, b) a##b
 #define IQ4_PASTE(a, b) IQ4_PASTE2(a, b)
@@ -97,7 +102,10 @@ void IQ4_PASTE(iq4_, IQ4_FN)(const uint row, const uint row_off) {
         const QI4Block b = IQ4_PASTE(iq4_dequant_, IQ4_FN)(row_off + blk * 136u, ib32);
         const uint xb = pc.x_off + blk * 256u + 32u * ib32;
         for (uint t = 0u; t < MAX_VEC; ++t)
-            if (t < pc.n_vec) acc[t] = IQ4_PASTE(iq4_apply_, IQ4_FN)(b, xb + t * pc.x_stride, acc[t]);
+            if (t < pc.n_vec) {
+                HALO_SET_VEC(t);
+                acc[t] = IQ4_PASTE(iq4_apply_, IQ4_FN)(b, xb + t * pc.x_stride, acc[t]);
+            }
     }
     for (uint t = 0u; t < MAX_VEC; ++t)
         if (t < pc.n_vec) redb[t * WG + tid] = acc[t];

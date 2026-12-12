@@ -27,6 +27,11 @@
 #ifndef HALO_X
 #define HALO_X(i) x[i]
 #endif
+// Called with t before the batched form reads vector t (xb + t * x_stride): the _normed build selects that
+// vector's inv_rms and norm-weight index (common/matvec_normed.glsl); empty otherwise.
+#ifndef HALO_SET_VEC
+#define HALO_SET_VEC(t)
+#endif
 
 #define Q6K_PASTE2(a, b) a##b
 #define Q6K_PASTE(a, b) Q6K_PASTE2(a, b)
@@ -115,7 +120,10 @@ void Q6K_PASTE(q6k_, Q6K_FN)(const uint row, const uint row_off) {
         const Q6KBlock b = Q6K_PASTE(q6k_dequant_, Q6K_FN)(row_off + blk * 210u, ql_off, qh_off, v_im, is);
         const uint xb = pc.x_off + blk * 256u + y_off;
         for (uint t = 0u; t < MAX_VEC; ++t)
-            if (t < pc.n_vec) acc[t] = Q6K_PASTE(q6k_apply_, Q6K_FN)(b, xb + t * pc.x_stride, acc[t]);
+            if (t < pc.n_vec) {
+                HALO_SET_VEC(t);
+                acc[t] = Q6K_PASTE(q6k_apply_, Q6K_FN)(b, xb + t * pc.x_stride, acc[t]);
+            }
     }
     for (uint t = 0u; t < MAX_VEC; ++t)
         if (t < pc.n_vec) redb[t * WG + tid] = acc[t];

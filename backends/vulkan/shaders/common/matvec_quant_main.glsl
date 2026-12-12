@@ -7,10 +7,11 @@
 // and batched paths; F32 keeps the element-per-thread stride. Either way each thread's
 // accumulation order and the fixed shared-memory tree are the same for every n_vec, so vector t
 // of a batch is bitwise identical to the n_vec = 1 matvec.
-// NORMED variant matvec_{f32,q8_0}_normed (opt-in HALO_FUSE_NORM=1, decode n_vec == 1 only; the .comp built
+// NORMED variant matvec_{f32,q8_0}_normed (opt-in HALO_FUSE_NORM=1, any n_vec; the .comp built
 // with -DHALO_FUSE_NORM): y = W * (rms_norm(x) * nw). x is then the raw row xr (binding 1) plus the norm
 // weight nw (binding 3), the push block gains the matvec_io.glsl NPush tail (xr_off, nw_off, eps), the
-// decode form reads its input through HALO_X (common/matvec_normed.glsl) and the batched form is not built.
+// decode and batched forms read their input through HALO_X (common/matvec_normed.glsl; HALO_SET_VEC picks the
+// batched vector's inv_rms and norm-weight index).
 #ifndef HALO_MATVEC_QUANT_MAIN_GLSL
 #define HALO_MATVEC_QUANT_MAIN_GLSL
 
@@ -42,12 +43,19 @@ layout(push_constant) uniform Push {
 #endif
 } pc;
 
+// Specialization constant 1 (host: 0 when n_vec == 1). The decode pipeline variant is compiled
+// without the batched body: the unrolled MAX_VEC accumulator loop triples register pressure,
+// and sharing one kernel cost decode ~45%. The per-vector arithmetic is identical in both
+// variants (VkHead bitwise gate). Declared before matvec_normed.glsl, which reads it.
+layout(constant_id = 1) const uint BATCHED = 1;
+
 // Input element c of the decode form's vector: the x buffer, or (HALO_FUSE_NORM) the raw row normalized as it
 // is read, bit for bit rms_norm.comp's output (common/matvec_normed.glsl; the host then sends x_off = 0).
 #ifdef HALO_FUSE_NORM
 #include "matvec_normed.glsl"
 #else
 #define HALO_X(c) x[pc.x_off + (c)]
+#define HALO_SET_VEC(t)
 #endif
 
 // GDN gates epilogue (matvec_<type>_gates: matvec_<type>.comp built with -DHALO_GDN_GATES; next.md
@@ -70,12 +78,6 @@ float halo_gemv_out(uint row, float v) {
 #else
 float halo_gemv_out(uint row, float v) { return v; }
 #endif
-
-// Specialization constant 1 (host: 0 when n_vec == 1). The decode pipeline variant is compiled
-// without the batched body: the unrolled MAX_VEC accumulator loop triples register pressure,
-// and sharing one kernel cost decode ~45%. The per-vector arithmetic is identical in both
-// variants (VkHead bitwise gate).
-layout(constant_id = 1) const uint BATCHED = 1;
 
 // tree_finish1() / tree_finish() store halo_gemv_out(row, sum): GDN gates epilogue, else identity.
 #define HALO_TREE_OUT(row, v) halo_gemv_out(row, v)
@@ -126,7 +128,6 @@ void halo_mv_row(const uint row) {
 #endif
         tree_finish1(tid, row, acc1);
     }
-#ifndef HALO_FUSE_NORM
     else {
         // (an else, not an early return: inlined into main(), a return would add a switch wrapper).
         // Batched / prefill / MTP-verify form: each thread dequantizes its elements ONCE and
@@ -143,21 +144,26 @@ void halo_mv_row(const uint row) {
                 // Constant trip count (unrolled, register accumulators; the runtime-bound form
                 // spills acc[] to scratch). Uniform predicate: t >= n_vec lanes are inert.
                 for (uint t = 0u; t < MAX_VEC; ++t)
-                    if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c0 + j];
+                    if (t < pc.n_vec) {
+                        HALO_SET_VEC(t);
+                        acc[t] += w * HALO_X(t * pc.x_stride + c0 + j);
+                    }
             }
         }
 #else
         for (uint c = tid; c < pc.cols; c += WG) {
             const float w = halo_dequant(row_off, c);
             for (uint t = 0u; t < MAX_VEC; ++t)
-                if (t < pc.n_vec) acc[t] += w * x[pc.x_off + t * pc.x_stride + c];
+                if (t < pc.n_vec) {
+                    HALO_SET_VEC(t);
+                    acc[t] += w * HALO_X(t * pc.x_stride + c);
+                }
         }
 #endif
         for (uint t = 0u; t < MAX_VEC; ++t)
             if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
         tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
     }
-#endif
 }
 
 void main() {
