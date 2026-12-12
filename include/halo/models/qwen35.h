@@ -336,7 +336,9 @@ struct Qwen35Options {
     bool replay_decode = false;
     /// next.md step 10: one-row forwards (R == 1) skip the post-attention rms_norm and let the FFN gate / up gemvs
     /// normalize their raw input row themselves (GemvArgs::norm_w), in every layer whose gate and up are unfused,
-    /// non-repacked Q4_K / Q5_K / Q6_K / IQ4_XS Mats (the MTP block too). Bit for bit the unfused norm + gemv, so it
+    /// non-repacked F32 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_XS Mats (the MTP block too). Likewise the mixer's input norm
+    /// (attn_norm) in every layer whose attention q / k / v or GDN qkv / gate / beta / alpha all qualify: the previous
+    /// layer's last add + norm becomes a plain add (layer 0 and the MTP block skip their rms_norm). Bit for bit the unfused norm + gemv, so it
     /// is used only where the backend guarantees that (Limits::max_fused_norm_cols > 0: Vulkan with the tree
     /// reduction at reduce_workgroup 256); elsewhere it is off whatever this says. nullopt = the HALO_FUSE_NORM env
     /// var (default off).
@@ -421,6 +423,9 @@ public:
     /// Layers (trunk + the MTP block) whose R == 1 FFN takes the fused-norm gate / up gemvs (Qwen35Options::fuse_norm,
     /// else HALO_FUSE_NORM); 0 when off, when the backend cannot fuse bitwise, or when no layer's gate / up qualify.
     [[nodiscard]] std::size_t norm_fused_layers() const noexcept;
+    /// Layers (trunk + the MTP block) whose R == 1 mixer takes the fused-norm input gemvs (same option); 0 when off,
+    /// when the backend cannot fuse bitwise, or when no layer's mixer input Mats all qualify.
+    [[nodiscard]] std::size_t mixer_norm_fused_layers() const noexcept;
 
     [[nodiscard]] const model::Qwen35HParams& hparams() const noexcept;
     [[nodiscard]] const model::NormalizedModel& model() const noexcept { return *model_; }

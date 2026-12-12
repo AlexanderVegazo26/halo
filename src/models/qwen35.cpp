@@ -207,14 +207,17 @@ struct Qwen35::Impl {
 // Qwen35Options::fuse_norm, else HALO_FUSE_NORM=1 (default off, read once in the constructor; only where
 // Limits::max_fused_norm_cols > 0):
 // the post-attention add + rms_norm feeding the FFN gate/up gemvs becomes a plain add, and those
-// gemvs (R == 1, unfused non-repacked Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
-// themselves in their prologue (GemvArgs::norm_w). Each gemv recomputes the row RMS with the
+// gemvs (R == 1, unfused non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
+// themselves in their prologue (GemvArgs::norm_w). The same for the mixer's input norm (attn_norm): where every
+// input gemv of a layer's attention (q, k, v) or GDN (qkv, gate, beta, alpha) qualifies, the previous layer's last
+// add + rms_norm (or layer 0's / the MTP block's rms_norm) is skipped or becomes a plain add. Each gemv recomputes the row RMS with the
 // separate kernel's tree; the result is bit for bit rms_norm + the unfused gemv (GPU-verified,
 // VkHead.GemvFusedNorm*), which the backend guarantees only with the tree reduction at
 // reduce_workgroup 256 and up to Limits::max_fused_norm_cols, so R == 1 decode stays bitwise the
 // R > 1 verify forward.
 bool fuse_norm = false;
-std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_layers)
+std::size_t n_norm_fused = 0;        // layers whose FFN takes it (Qwen35::norm_fused_layers)
+std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mixer_norm_fused_layers)
     mutable std::mutex stream_mu;
     mutable std::vector<std::unique_ptr<backend::Stream>> stream_pool;
 
@@ -626,7 +629,8 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
     /// Can `w` run the fused-norm gemv (see fuse_norm)? Not for repacked or row-fused Mats.
     [[nodiscard]] bool norm_fusable(const Mat& w) const {
         return w.present() && w.variant == 0 && w.stride == 0 &&
-               (w.type == DType::Q4_K || w.type == DType::Q5_K || w.type == DType::Q6_K || w.type == DType::IQ4_XS) &&
+               (w.type == DType::F32 || w.type == DType::Q8_0 || w.type == DType::Q4_K || w.type == DType::Q5_K ||
+                w.type == DType::Q6_K || w.type == DType::IQ4_XS) &&
                w.cols <= limits.max_fused_norm_cols;
     }
 
@@ -636,12 +640,34 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
                norm_fusable(l.ffn.up);
     }
 
+    /// Does this layer's R == 1 mixer take its input norm (attn_norm) in the gemv prologue (fuse_norm on, every input
+    /// gemv an unfused fusable Mat)? Row-fused q|k|v or beta|alpha Mats (HALO_FUSE_GEMV) keep the separate norm, so the
+    /// GDN gates epilogue (gates_in_gemv, fused beta|alpha only) never meets a fused norm.
+    [[nodiscard]] bool mixer_norm_fused(const LayerW& l) const {
+        if (!fuse_norm) return false;
+        if (l.attn) {
+            const AttnW& w = *l.attn;
+            return !w.qkv.present() && norm_fusable(w.q) && norm_fusable(w.k) && norm_fusable(w.v);
+        }
+        if (l.gdn) {
+            const GdnW& w = *l.gdn;
+            return !w.ba.present() && norm_fusable(w.qkv) && norm_fusable(w.gate) && norm_fusable(w.beta) &&
+                   norm_fusable(w.alpha);
+        }
+        return false;
+    }
+
     /// Scratch activations of one call, sized for R rows and reused by every layer (stream
     /// order makes the reuse safe on any backend).
     struct Acts {
         TensorRef x, xn, y;
         // Set (by decoder_layer) when xn was NOT computed: the FFN gemvs read x and apply this norm.
         const Vec* fnorm = nullptr;
+        // Set (by the forward, mixer_norm_fused at R == 1) when the layer's input xn was NOT computed: the mixer's input
+        // gemvs read x and apply this norm (the layer's attn_norm).
+        const Vec* mnorm = nullptr;
+        /// The mixer's input row and the norm its gemvs apply (nullptr: xn is already normed).
+        [[nodiscard]] TensorRef mixer_in() const { return mnorm != nullptr ? x : xn; }
         // attention
         TensorRef qg, q, k, kn, v, att, gated;
         // GDN
@@ -716,7 +742,8 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
         cost.activation_bytes += t.total() - kv;
     }
 
-    /// Full-attention mixer (D-004): y[R, E] from normed input xn[R, E]. Writes the K/V
+    /// Full-attention mixer (D-004): y[R, E] from normed input xn[R, E] (or, a.mnorm set, raw x[R, E] that the q / k / v
+    /// gemvs normalize themselves; xn is then stale and must not be read: use a.mixer_in()). Writes the K/V
     /// rows of every sequence into its KV cache at rows [kv.length(), + n) of kv_layer.
     /// `replay_positions` > 0: RoPE in its replay form (RopeArgs::replay_positions).
     void attention(Step& st, const Acts& a, const AttnW& w, std::size_t kv_layer, std::size_t R, std::span<const SeqRows> seqs,
@@ -730,7 +757,7 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
         // and the KV write cannot express, so the three row ranges of the fused matrix are used.
         TensorRef qg = a.qg, k = a.k, v = a.v;
         if (w.qkv.present() && R == 1) {
-            gemv(st, a.xn, R, w.qkv, a.qkvf);
+            gemv(st, a.xn, R, w.qkv, a.qkvf);  // row-fused: never mixer_norm_fused
             qg = a.qkvf;
             k = a.qkvf.shifted(2 * qd * kF32);
             v = a.qkvf.shifted((2 * qd + kvd) * kF32);
@@ -739,9 +766,9 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
             gemv_rows(st, a.xn, R, w.qkv, 2 * qd, kvd, k);
             gemv_rows(st, a.xn, R, w.qkv, 2 * qd + kvd, kvd, v);
         } else {
-            gemv(st, a.xn, R, w.q, qg);
-            gemv(st, a.xn, R, w.k, k);
-            gemv(st, a.xn, R, w.v, v);
+            gemv(st, a.mixer_in(), R, w.q, qg, a.mnorm);
+            gemv(st, a.mixer_in(), R, w.k, k, a.mnorm);
+            gemv(st, a.mixer_in(), R, w.v, v, a.mnorm);
         }
         // Per-head q norm straight out of the interleaved [Q_h | gate_h] rows (head stride
         // 2 * hd) into a dense q: row r of [R * nh, hd] is token r / nh, head r % nh.
@@ -814,8 +841,8 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
         StepCost& cost = st.cost;
         const std::size_t nv = n_v;
         const std::size_t dv = d_v;
-        gemv(st, a.xn, R, w.qkv, a.qkv);
-        gemv(st, a.xn, R, w.gate, a.z);
+        gemv(st, a.mixer_in(), R, w.qkv, a.qkv, a.mnorm);
+        gemv(st, a.mixer_in(), R, w.gate, a.z, a.mnorm);
         // beta / alpha: two small latency-bound gemvs, or (HALO_FUSE_GEMV=ba) one over the beta|alpha
         // rows; the fused [R, 2 n_v] output is read as two strided [R, n_v] views.
         // beta = sigmoid(beta); g = ssm_a * softplus(alpha + dt_bias), ssm_a = -exp(A_log) (GGUF): a separate
@@ -824,19 +851,19 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
         TensorRef bs_rows = a.bs, g_rows = a.g;
         std::size_t gb_cols = nv;
         if (gates_in_gemv(w)) {
-            gemv(st, a.xn, R, w.ba, a.ba, nullptr, &w);
+            gemv(st, a.xn, R, w.ba, a.ba, nullptr, &w);  // row-fused: never mixer_norm_fused
             gb_cols = 2 * nv;
             bs_rows = a.ba;
             g_rows = a.ba.shifted(nv * kF32);
         } else {
             TensorRef beta = a.beta, alpha = a.alpha;
             if (w.ba.present()) {
-                gemv(st, a.xn, R, w.ba, a.ba);
+                gemv(st, a.xn, R, w.ba, a.ba);  // row-fused: never mixer_norm_fused
                 beta = a.ba.with_stride(2 * nv * kF32);
                 alpha = a.ba.shifted(nv * kF32).with_stride(2 * nv * kF32);
             } else {
-                gemv(st, a.xn, R, w.beta, beta);
-                gemv(st, a.xn, R, w.alpha, alpha);
+                gemv(st, a.mixer_in(), R, w.beta, beta, a.mnorm);
+                gemv(st, a.mixer_in(), R, w.alpha, alpha, a.mnorm);
             }
             be->gdn_gates(*st.s, backend::GdnGateArgs{alpha, beta, w.dt_bias.ref(), w.a.ref(), a.g, a.bs, u32(R), u32(nv), {}});
             cost.activation_bytes += 4 * cpu::traffic_unary(R * nv).total();
@@ -965,12 +992,13 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
     }
 
     /// One decoder layer on a.x whose input norm a.xn = rms_norm(x) * attn_norm is already
-    /// computed: x += mixer(xn); xn = post_norm(x); x += ffn(xn); then the next norm
+    /// computed (or, a.mnorm set, left to the mixer's input gemvs): x += mixer(xn); xn = post_norm(x); x += ffn(xn); then the next norm
     /// (the following layer's attn_norm or the output norm) fused with the last add into
-    /// `next_out`.
+    /// `next_out`. `next_mixer_fused` (the next layer's mixer applies next_norm itself, mixer_norm_fused): the last
+    /// add is a plain x += y and next_out is not written.
     template <class Mixer>
     void decoder_layer(Step& st, const Acts& a, const LayerW& l, std::size_t R, Mixer&& mixer, const Vec& next_norm,
-                       TensorRef next_out) const {
+                       TensorRef next_out, bool next_mixer_fused = false) const {
         mixer();
         if (R == 1 && ffn_norm_fused(l)) {
             // x += y only; the FFN gate/up gemvs normalize x in their prologue (no xn write / norm dispatch).
@@ -983,7 +1011,12 @@ std::size_t n_norm_fused = 0;  // layers whose FFN takes it (Qwen35::norm_fused_
             add_rms_norm(st, a.x, a.y, R, l.post_norm, a.xn);
             ffn(st, a, l.ffn, R);
         }
-        add_rms_norm(st, a.x, a.y, R, next_norm, next_out);
+        if (next_mixer_fused) {
+            be->add(*st.s, backend::EltwiseArgs{a.x, a.y, a.x, u32(R), u32(E), {}});
+            st.cost.activation_bytes += cpu::traffic_binary(R * E).total();
+        } else {
+            add_rms_norm(st, a.x, a.y, R, next_norm, next_out);
+        }
     }
 
     struct HeadReq {
@@ -1212,6 +1245,7 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
         I.layers.push_back(I.load_layer(lw, idx));
         I.note_forms(I.layers.back());
         if (I.ffn_norm_fused(I.layers.back())) ++I.n_norm_fused;
+        if (I.mixer_norm_fused(I.layers.back())) ++I.n_mixer_norm_fused;
         I.trunk_bytes += I.layers.back().bytes;
     }
     I.output_norm = I.make_vec(m.output_norm(), I.E);
@@ -1256,6 +1290,7 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
             I.draft_vocab = 0;  // the list replaces the prefix
         }
         if (I.ffn_norm_fused(t.block)) ++I.n_norm_fused;
+        if (I.mixer_norm_fused(t.block)) ++I.n_mixer_norm_fused;
         I.mtp = std::move(t);
         I.note_forms(I.mtp->block);
     }
@@ -1275,6 +1310,7 @@ FusedProjections Qwen35::fused_projections() const noexcept {
 }
 std::size_t Qwen35::repacked_mats() const noexcept { return impl_->n_repacked; }
 std::size_t Qwen35::norm_fused_layers() const noexcept { return impl_->n_norm_fused; }
+std::size_t Qwen35::mixer_norm_fused_layers() const noexcept { return impl_->n_mixer_norm_fused; }
 std::size_t Qwen35::mtp_draft_vocab() const noexcept {
     if (!impl_->mtp) return 0;
     if (impl_->draft_head) return impl_->draft_head->ids.size();
@@ -1557,9 +1593,13 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         if (run0 < R) embed(rids.shifted(run0 * sizeof(std::int32_t)), run0, R - run0);
     }
     cost.embedding_bytes += R * embd_row_bytes;
-    if (!I.layers.empty()) I.rms_norm(st, a.x, R, E, I.layers.front().attn_norm, a.xn);
+    // mixer_norm_fused at R == 1: that layer's mixer normalizes x itself, so its input xn is never written.
+    const auto mixer_fused = [&](std::size_t li) { return R == 1 && I.mixer_norm_fused(I.layers[li]); };
+    if (!I.layers.empty() && !mixer_fused(0)) I.rms_norm(st, a.x, R, E, I.layers.front().attn_norm, a.xn);
     for (std::size_t li = 0; li < I.layers.size(); ++li) {
         const LayerW& l = I.layers[li];
+        Impl::Acts la = a;
+        if (mixer_fused(li)) la.mnorm = &l.attn_norm;
         if (opts.capture_layer_inputs) {
             out.layer_inputs.emplace_back(R * E);
             st.download(a.x, out.layer_inputs.back());
@@ -1567,11 +1607,13 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         const bool last = li + 1 == I.layers.size();
         const Vec& next_norm = last ? I.output_norm : I.layers[li + 1].attn_norm;
         const TensorRef next_out = last ? hbuf : a.xn;
+        const bool next_fused = !last && mixer_fused(li + 1);
         if (l.kind == LayerKind::FullAttention) {
-            I.decoder_layer(st, a, l, R, [&] { I.attention(st, a, *l.attn, l.kind_index, R, seqs, rpos, replay_positions); },
-                            next_norm, next_out);
+            I.decoder_layer(st, la, l, R, [&] { I.attention(st, la, *l.attn, l.kind_index, R, seqs, rpos, replay_positions); },
+                            next_norm, next_out, next_fused);
         } else {
-            I.decoder_layer(st, a, l, R, [&] { I.gdn(st, a, *l.gdn, l.kind_index, R, seqs, tr.gseqs); }, next_norm, next_out);
+            I.decoder_layer(st, la, l, R, [&] { I.gdn(st, la, *l.gdn, l.kind_index, R, seqs, tr.gseqs); }, next_norm, next_out,
+                            next_fused);
         }
         // attn_norm (layer 0) / post_norm / next norm accounting as one rms_norm per norm:
         // add_rms_norm counted the add and the norm; the 2 adds of the layer are counted there.
@@ -2029,7 +2071,7 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
     const auto layer_pass = [&](std::size_t Rd, std::span<const SeqRows> sd, TensorRef rpos, const auto& fill_embed,
                                 const auto& fill_hidden) {
         cost.weight_passes += 1;
-        const Impl::Acts a = I.make_acts(st, Rd, false);
+        Impl::Acts a = I.make_acts(st, Rd, false);
         const TensorRef e = st.alloc(Rd * E), hh = st.alloc(Rd * E), cat = st.alloc(Rd * 2 * E), hbuf = st.alloc(Rd * E);
         fill_embed(e);
         fill_hidden(hh);
@@ -2037,7 +2079,11 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
         I.rms_norm(st, e, Rd, E, M.enorm, cat.with_stride(2 * E * kF32));
         I.rms_norm(st, hh, Rd, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
         I.gemv(st, cat, Rd, M.eh_proj, a.x);
-        I.rms_norm(st, a.x, Rd, E, M.block.attn_norm, a.xn);
+        if (Rd == 1 && I.mixer_norm_fused(M.block)) {
+            a.mnorm = &M.block.attn_norm;
+        } else {
+            I.rms_norm(st, a.x, Rd, E, M.block.attn_norm, a.xn);
+        }
         I.decoder_layer(st, a, M.block, Rd, [&] { I.attention(st, a, *M.block.attn, 0, Rd, sd, rpos, replay_positions); }, M.head_norm, hbuf);
         return hbuf;
     };
@@ -2655,7 +2701,7 @@ void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, M
         }
     }
     const std::uint32_t replay_positions = mr.replay_positions;
-    const Impl::Acts a = I.make_acts(st, R, false);
+    Impl::Acts a = I.make_acts(st, R, false);
     // concat(rmsnorm(embed(tok); enorm), rmsnorm(h; hnorm)) — embedding first (D-005): both
     // norms write straight into their half of the [R, 2E] concat rows.
     const TensorRef e = st.alloc(R * E), hh = st.alloc(R * E), cat = st.alloc(R * 2 * E), hbuf = st.alloc(R * E);
@@ -2680,7 +2726,11 @@ void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, M
     I.rms_norm(st, e, R, E, M.enorm, cat.with_stride(2 * E * kF32));
     I.rms_norm(st, hh, R, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
     I.gemv(st, cat, R, M.eh_proj, a.x);
-    I.rms_norm(st, a.x, R, E, M.block.attn_norm, a.xn);
+    if (R == 1 && I.mixer_norm_fused(M.block)) {
+        a.mnorm = &M.block.attn_norm;
+    } else {
+        I.rms_norm(st, a.x, R, E, M.block.attn_norm, a.xn);
+    }
     I.decoder_layer(st, a, M.block, R, [&] { I.attention(st, a, *M.block.attn, 0, R, seqs, rpos, replay_positions); }, M.head_norm,
                     hbuf);
     // No sync: the head is recorded into the same command buffer (see Qwen35::forward).

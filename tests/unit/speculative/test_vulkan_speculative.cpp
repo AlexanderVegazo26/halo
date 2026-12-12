@@ -3971,10 +3971,46 @@ TEST(VulkanRepack, QuantizedTinyModelsAreBitwiseTheRawLayout) {
 
 // ---- next.md step 10: the fused FFN input norm (Qwen35Options::fuse_norm, HALO_FUSE_NORM) through the model ----
 
+namespace {
+
+// Greedy tokens and MTP drafts (k = 0, and k = 3 per-depth and as the fused draft chain, prompts p0-p2), trunk KV /
+// GDN / hidden / MTP KV of `fused` bit for bit those of `plain` (the same tiny model with the separate norms).
+void expect_fused_norm_bitwise(const VkModel& plain, const VkModel& fused, const halo::test::Golden& golden,
+                               const char* file) {
+    const std::size_t ks[] = {0, fused.model->has_mtp() ? std::size_t{3} : std::size_t{0}};
+    for (const char* p : {"p0", "p1", "p2"}) {
+        SCOPED_TRACE(p);
+        const Toks pr = golden.i32(std::string(p) + ".tokens");
+        for (const std::size_t k : ks) {
+            for (const bool chain : {false, true}) {
+                if (chain && k == 0) continue;
+                SCOPED_TRACE("k=" + std::to_string(k) + (chain ? " chain" : ""));
+                const GateMode mode = k == 0 ? GateMode::Off : GateMode::Always;
+                auto sa = plain.spec(mode, false, chain);
+                auto sb = fused.spec(mode, false, chain);
+                auto qa = plain.seq();
+                auto qb = fused.seq();
+                const SpecRun a = generate(sa, *qa, pr, k_tokens, k);
+                const SpecRun b = generate(sb, *qb, pr, k_tokens, k);
+                ASSERT_EQ(a.tokens.size(), k_tokens);
+                EXPECT_EQ(b.tokens, a.tokens) << file << " fused-norm greedy " << str(b.tokens) << " != separate norm " << str(a.tokens);
+                const auto d = first_draft_diff(b.drafts, a.drafts);
+                EXPECT_EQ(d, -1) << file << ": drafts of tick " << d << " differ from the separate norm: got "
+                                 << (d >= 0 && std::size_t(d) < b.drafts.size() ? str(b.drafts[d]) : "<none>") << ", separate "
+                                 << (d >= 0 && std::size_t(d) < a.drafts.size() ? str(a.drafts[d]) : "<none>");
+                expect_same_state(sb, *qb, sa, *qa, std::string(file) + " fused norm vs separate norm");
+            }
+        }
+    }
+}
+
+}  // namespace
+
 // The kernel gate (VkHead.GemvFusedNorm*) holds the fused-norm gemv bitwise to rms_norm + the unfused gemv; this is
 // the model-level half. With fuse_norm on, every one-row forward (plain decode, each per-depth MTP draft) skips the
-// post-attention rms_norm and lets the FFN gate / up gemvs normalize x themselves, while the R > 1 forwards (prefill,
-// the MTP verify) keep the separate norm. So the pass condition is: greedy tokens and MTP drafts (k = 0 and 3,
+// post-attention rms_norm and lets the FFN gate / up gemvs normalize x themselves, and likewise the mixer's input norm
+// (the previous layer's last add + norm becomes a plain add; the attention q / k / v or GDN qkv / gate / beta / alpha
+// gemvs apply attn_norm), while the R > 1 forwards (prefill, the MTP verify) keep the separate norms. So the pass condition is: greedy tokens and MTP drafts (k = 0 and 3,
 // prompts p0-p2), trunk KV / GDN / hidden / MTP KV bit for bit the unfused model's. If the fused decode rounded
 // differently from the verify, MTP greedy would drift from plain greedy here. Runs on the quantized tiny models
 // whose gate / up are SWAR types the fused shaders cover (tiny-q6_k: Q6_K, tiny-iq4_xs: IQ4_XS), with the tree
@@ -4002,45 +4038,104 @@ TEST(VulkanFuseNorm, QuantizedTinyModelsAreBitwiseTheSeparateNorm) {
         const VkModel plain(ctx, nm, options(false), tree);
         const VkModel fused(ctx, nm, options(true), tree);
         ASSERT_EQ(plain.model->norm_fused_layers(), 0u) << file << ": fuse_norm = false must override HALO_FUSE_NORM";
+        ASSERT_EQ(plain.model->mixer_norm_fused_layers(), 0u) << file << ": fuse_norm = false must override HALO_FUSE_NORM";
         const std::size_t n_layers = nm.layers().size() + (fused.model->has_mtp() ? 1u : 0u);
         ASSERT_EQ(fused.model->norm_fused_layers(), n_layers)
             << file << ": fuse_norm = true should fuse the FFN norm of every layer (trunk + MTP block)";
+        ASSERT_EQ(fused.model->mixer_norm_fused_layers(), n_layers)
+            << file << ": fuse_norm = true should fuse the mixer input norm of every layer (Q6_K / IQ4_XS / Q8_0 / F32 inputs)";
         {
             hm::Qwen35 cpu(nm, nullptr, options(true));
             EXPECT_EQ(cpu.norm_fused_layers(), 0u) << file << ": the CPU backend has no fused-norm gemv and must not fuse";
+            EXPECT_EQ(cpu.mixer_norm_fused_layers(), 0u) << file << ": the CPU backend has no fused-norm gemv and must not fuse";
             const VkModel fused_gemv(ctx, nm, hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "ffn", .fuse_norm = true}, tree);
             EXPECT_EQ(fused_gemv.model->norm_fused_layers(), 0u) << file << ": a row-fused gate|up Mat cannot take the norm";
             const VkModel repacked(ctx, nm, options(true, /*repack=*/true), tree);
             EXPECT_EQ(repacked.model->norm_fused_layers(), 0u)
                 << file << ": repacked gate / up Mats have no fused-norm shader and must keep the separate norm";
+            EXPECT_EQ(repacked.model->mixer_norm_fused_layers(), 0u)
+                << file << ": every mixer has a repacked input Mat, which has no fused-norm shader and must keep the separate norm";
         }
         ++files;
-        const std::size_t ks[] = {0, fused.model->has_mtp() ? std::size_t{3} : std::size_t{0}};
-        for (const char* p : {"p0", "p1", "p2"}) {
-            SCOPED_TRACE(p);
-            const Toks pr = golden->i32(std::string(p) + ".tokens");
-            for (const std::size_t k : ks) {
-                SCOPED_TRACE("k=" + std::to_string(k));
-                const GateMode mode = k == 0 ? GateMode::Off : GateMode::Always;
-                auto sa = plain.spec(mode, false, false);
-                auto sb = fused.spec(mode, false, false);
-                auto qa = plain.seq();
-                auto qb = fused.seq();
-                const SpecRun a = generate(sa, *qa, pr, k_tokens, k);
-                const SpecRun b = generate(sb, *qb, pr, k_tokens, k);
-                ASSERT_EQ(a.tokens.size(), k_tokens);
-                EXPECT_EQ(b.tokens, a.tokens) << file << " fused-norm greedy " << str(b.tokens) << " != separate norm " << str(a.tokens);
-                const auto d = first_draft_diff(b.drafts, a.drafts);
-                EXPECT_EQ(d, -1) << file << ": drafts of tick " << d << " differ from the separate norm: got "
-                                 << (d >= 0 && std::size_t(d) < b.drafts.size() ? str(b.drafts[d]) : "<none>") << ", separate "
-                                 << (d >= 0 && std::size_t(d) < a.drafts.size() ? str(a.drafts[d]) : "<none>");
-                expect_same_state(sb, *qb, sa, *qa, std::string(file) + " fused norm vs separate norm");
-            }
-        }
-        std::printf("[fuse-norm %s] %zu layers fused, mtp %s\n", file, fused.model->norm_fused_layers(),
-                    fused.model->has_mtp() ? "yes" : "no");
+        expect_fused_norm_bitwise(plain, fused, *golden, file);
+        std::printf("[fuse-norm %s] %zu FFN / %zu mixer norms fused, mtp %s\n", file, fused.model->norm_fused_layers(),
+                    fused.model->mixer_norm_fused_layers(), fused.model->has_mtp() ? "yes" : "no");
     }
     EXPECT_EQ(files, 2u) << "not every quantized tiny model was checked";
+}
+
+// The F32 / Q8_0 fused-norm gemvs (matvec_{f32,q8_0}_normed) through the model: on tiny-f32 and tiny-q8_0 every FFN
+// and every mixer input Mat is one of those types, so with fuse_norm on every one-row forward runs no input or
+// post-attention rms_norm except the output / MTP head norms. Same pass condition as above. With HALO_FUSE_GEMV=1 the
+// attention q|k|v and the GDN beta|alpha are row-fused Mats (and beta|alpha carries the gates epilogue, which cannot
+// take a norm), so no mixer may fuse there.
+TEST(VulkanFuseNorm, F32AndQ8TinyModelsFuseFfnAndMixerNormsBitwise) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const auto golden = halo::test::Golden::load();
+    if (!golden) GTEST_SKIP() << "golden data missing under " << halo::test::tiny_dir();
+    const hb::VulkanBackendOptions tree{.ops = {.subgroup_reduce = false}};
+    std::size_t files = 0;
+    for (const char* file : {"tiny-q8_0.gguf", "tiny-f32.gguf"}) {
+        SCOPED_TRACE(file);
+        const auto path = halo::test::tiny_dir() / file;
+        if (!std::filesystem::exists(path)) {
+            ADD_FAILURE() << "tiny model missing: " << path << " (the golden dir is present)";
+            continue;
+        }
+        const auto nm = halo::model::NormalizedModel::load(path);
+        const auto options = [](bool fuse, const char* fuse_gemv = "") {
+            return hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = fuse_gemv, .mtp_draft_vocab = 0, .fuse_norm = fuse};
+        };
+        const VkModel plain(ctx, nm, options(false), tree);
+        const VkModel fused(ctx, nm, options(true), tree);
+        const std::size_t n_layers = nm.layers().size() + (fused.model->has_mtp() ? 1u : 0u);
+        ASSERT_EQ(fused.model->norm_fused_layers(), n_layers) << file << ": every F32 / Q8_0 FFN should take the fused norm";
+        ASSERT_EQ(fused.model->mixer_norm_fused_layers(), n_layers)
+            << file << ": every F32 / Q8_0 mixer should take the fused input norm";
+        {
+            const VkModel fused_gemv(ctx, nm, options(true, "1"), tree);
+            ASSERT_TRUE(fused_gemv.model->fused_projections().ba && fused_gemv.model->fused_projections().qkv)
+                << file << ": HALO_FUSE_GEMV=1 should row-fuse beta|alpha and q|k|v";
+            EXPECT_EQ(fused_gemv.model->mixer_norm_fused_layers(), 0u)
+                << file << ": row-fused q|k|v / beta|alpha Mats cannot take the mixer norm";
+        }
+        ++files;
+        expect_fused_norm_bitwise(plain, fused, *golden, file);
+        std::printf("[fuse-norm %s] %zu FFN / %zu mixer norms fused, mtp %s\n", file, fused.model->norm_fused_layers(),
+                    fused.model->mixer_norm_fused_layers(), fused.model->has_mtp() ? "yes" : "no");
+    }
+    EXPECT_EQ(files, 2u) << "not every F32 / Q8_0 tiny model was checked";
+}
+
+// A model where only some layers fuse the mixer norm: with HALO_FUSE_GEMV=qkv the attention layers (3 and 7 of
+// tiny-q6_k, and the MTP block) read a row-fused q|k|v Mat, which keeps the separate norm, while the GDN layers fuse.
+// So layer i's last add must write the next layer's xn exactly when layer i + 1 does not fuse (GDN 2 -> attention 3),
+// and a fused layer follows an unfused one (attention 3 -> GDN 4). Same pass condition, against the same qkv-fused
+// model with fuse_norm off.
+TEST(VulkanFuseNorm, PartlyFusedMixerNormsAreBitwiseTheSeparateNorm) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const auto golden = halo::test::Golden::load();
+    if (!golden) GTEST_SKIP() << "golden data missing under " << halo::test::tiny_dir();
+    const hb::VulkanBackendOptions tree{.ops = {.subgroup_reduce = false}};
+    const char* file = "tiny-q6_k.gguf";
+    const auto path = halo::test::tiny_dir() / file;
+    ASSERT_TRUE(std::filesystem::exists(path)) << "tiny model missing: " << path << " (the golden dir is present)";
+    const auto nm = halo::model::NormalizedModel::load(path);
+    const auto options = [](bool fuse) {
+        return hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "qkv", .mtp_draft_vocab = 0, .fuse_norm = fuse};
+    };
+    const VkModel plain(ctx, nm, options(false), tree);
+    const VkModel fused(ctx, nm, options(true), tree);
+    ASSERT_TRUE(fused.model->fused_projections().qkv) << file << ": HALO_FUSE_GEMV=qkv should row-fuse q|k|v";
+    std::size_t n_gdn = 0;
+    for (const auto& l : nm.layers()) n_gdn += l.kind == halo::model::LayerKind::GatedDeltaNet ? 1 : 0;
+    ASSERT_GT(n_gdn, 0u);
+    ASSERT_LT(n_gdn, nm.layers().size()) << file << ": needs attention and GDN layers to mix fused and unfused mixers";
+    ASSERT_EQ(fused.model->mixer_norm_fused_layers(), n_gdn)
+        << file << ": exactly the GDN mixers should fuse (the q|k|v-fused attention layers and MTP block keep the norm)";
+    expect_fused_norm_bitwise(plain, fused, *golden, file);
+    std::printf("[fuse-norm %s qkv-fused] %zu FFN / %zu mixer norms fused\n", file, fused.model->norm_fused_layers(),
+                fused.model->mixer_norm_fused_layers());
 }
 
 // HALO_COOPMAT through the speculator: the GEMM gate counts a forward's rows across all its sequences, so a
