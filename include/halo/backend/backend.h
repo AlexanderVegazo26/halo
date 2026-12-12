@@ -300,7 +300,7 @@ struct GemvArgs {
     KernelChoice kernel{};
     /// Fused input norm (Vulkan only, HALO_FUSE_NORM): when non-empty the gemv computes
     /// y = W (rms_norm(x) * norm_w) with eps = norm_eps, and `x` is the RAW row. Requires
-    /// n_vec == 1, a non-repacked Q4_K/Q5_K/Q6_K/IQ4_XS weight and not the LM head; the CPU and
+    /// n_vec == 1, a non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS weight and not the LM head; the CPU and
     /// HIP backends and every other case throw (never silently ignore it). norm_w: [cols] fp32.
     /// The numerics differ from the separate rms_norm + gemv only in the reduction order's
     /// dependence on the reduce workgroup (see shaders common/matvec_normed.glsl).

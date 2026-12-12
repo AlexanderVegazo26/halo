@@ -1,6 +1,6 @@
 // Bindings and push block of the per-type SWAR matvec shaders (matmul/matvec_{q3_k,q4_k,q5_k,q6_k,
 // iq3_s,iq4_nl,iq4_xs}.comp). Not used by the F32/Q8_0 shaders (Wq in the .comp, X/Y + push in
-// matvec_quant_main.glsl, with the _gates tail) nor the _rp shaders (uvec2/uvec4 weight views). One
+// matvec_quant_main.glsl, with the _gates and _normed tails) nor the _rp shaders (uvec2/uvec4 weight views). One
 // copy, so every variant of these 7 types matches the host's push structs in backends/vulkan/src/ops.cpp
 // field for field:
 //   plain / HALO_SUBGROUP_REDUCE build: the matvec push (common/matvec_push_core.glsl);

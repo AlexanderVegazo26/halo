@@ -7,12 +7,25 @@
 // and batched paths; F32 keeps the element-per-thread stride. Either way each thread's
 // accumulation order and the fixed shared-memory tree are the same for every n_vec, so vector t
 // of a batch is bitwise identical to the n_vec = 1 matvec.
+// NORMED variant matvec_{f32,q8_0}_normed (opt-in HALO_FUSE_NORM=1, decode n_vec == 1 only; the .comp built
+// with -DHALO_FUSE_NORM): y = W * (rms_norm(x) * nw). x is then the raw row xr (binding 1) plus the norm
+// weight nw (binding 3), the push block gains the matvec_io.glsl NPush tail (xr_off, nw_off, eps), the
+// decode form reads its input through HALO_X (common/matvec_normed.glsl) and the batched form is not built.
 #ifndef HALO_MATVEC_QUANT_MAIN_GLSL
 #define HALO_MATVEC_QUANT_MAIN_GLSL
 
 const uint MAX_VEC = 8u;
 
+#if defined(HALO_FUSE_NORM) && (defined(HALO_GDN_GATES) || defined(HALO_SWIGLU))
+#error HALO_FUSE_NORM is a variant of its own, never combined with the HALO_GDN_GATES / HALO_SWIGLU epilogues
+#endif
+
+#ifdef HALO_FUSE_NORM
+layout(std430, binding = 1) readonly buffer XR { float xr[]; };  // raw (un-normed) input
+layout(std430, binding = 3) readonly buffer NW { float nw[]; };  // norm weight
+#else
 layout(std430, binding = 1) readonly buffer X { float x[]; };
+#endif
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 
 layout(push_constant) uniform Push {
@@ -22,7 +35,20 @@ layout(push_constant) uniform Push {
     uint dt_off, sa_off;  // element remainders of the dt_bias / ssm_a views
     uint gate_row0;       // row of the whole W this dispatch's row 0 is (row slabs of a W larger than one binding)
 #endif
+#ifdef HALO_FUSE_NORM
+    uint xr_off;  // element remainder of the raw x view (= common/matvec_io.glsl's tail, ops.cpp NPush)
+    uint nw_off;  // element remainder of the norm-weight view
+    float eps;
+#endif
 } pc;
+
+// Input element c of the decode form's vector: the x buffer, or (HALO_FUSE_NORM) the raw row normalized as it
+// is read, bit for bit rms_norm.comp's output (common/matvec_normed.glsl; the host then sends x_off = 0).
+#ifdef HALO_FUSE_NORM
+#include "matvec_normed.glsl"
+#else
+#define HALO_X(c) x[pc.x_off + (c)]
+#endif
 
 // GDN gates epilogue (matvec_<type>_gates: matvec_<type>.comp built with -DHALO_GDN_GATES; next.md
 // step 6): the gemv over qwen35's fused beta|alpha rows
@@ -93,13 +119,15 @@ void halo_mv_row(const uint row) {
         const uint nblocks = pc.cols / uint(HALO_DQ_QK);
         for (uint blk = tid / GPB; blk < nblocks; blk += WG / GPB) {
             const uint c0 = blk * uint(HALO_DQ_QK) + g * 8u;
-            for (uint j = 0u; j < 8u; ++j) acc1 += halo_dequant(row_off, c0 + j) * x[pc.x_off + c0 + j];
+            for (uint j = 0u; j < 8u; ++j) acc1 += halo_dequant(row_off, c0 + j) * HALO_X(c0 + j);
         }
 #else
-        for (uint c = tid; c < pc.cols; c += WG) acc1 += halo_dequant(row_off, c) * x[pc.x_off + c];
+        for (uint c = tid; c < pc.cols; c += WG) acc1 += halo_dequant(row_off, c) * HALO_X(c);
 #endif
         tree_finish1(tid, row, acc1);
-    } else {
+    }
+#ifndef HALO_FUSE_NORM
+    else {
         // (an else, not an early return: inlined into main(), a return would add a switch wrapper).
         // Batched / prefill / MTP-verify form: each thread dequantizes its elements ONCE and
         // applies them to every x vector (W is read once for all n_vec rows).
@@ -129,12 +157,16 @@ void halo_mv_row(const uint row) {
             if (t < pc.n_vec) redb[t * WG + tid] = acc[t];
         tree_finish(tid, row);  // common/matvec_tree_reduce.glsl
     }
+#endif
 }
 
 void main() {
     HALO_DEQUANT_SETUP;
     const uint row = halo_group_id();
     if (row >= pc.rows) return;
+#ifdef HALO_FUSE_NORM
+    norm_prologue();
+#endif
 #ifdef HALO_SWIGLU
     halo_swiglu_rows(row);
 #else

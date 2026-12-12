@@ -232,25 +232,28 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
     // row_bytes and every extent check below are unchanged; only the shader differs ("_rp").
     const bool normed = !a.norm_w.empty();
     HALO_CHECK(!normed || (!repacked && a.n_vec == 1 &&
-                           (a.wtype == DType::Q4_K || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K ||
-                            a.wtype == DType::IQ4_XS)),
+                           (a.wtype == DType::F32 || a.wtype == DType::Q8_0 || a.wtype == DType::Q4_K ||
+                            a.wtype == DType::Q5_K || a.wtype == DType::Q6_K || a.wtype == DType::IQ4_XS)),
                ErrorCode::Unsupported,
-               "{}: fused norm needs a non-repacked Q4_K/Q5_K/Q6_K/IQ4_XS weight and n_vec == 1 (got n_vec {})", op,
-               a.n_vec);
+               "{}: fused norm needs a non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS weight and n_vec == 1 (got type "
+               "id {}, n_vec {})",
+               op, static_cast<std::uint32_t>(a.wtype), a.n_vec);
     HALO_CHECK(!repacked || a.wtype == DType::Q5_K || a.wtype == DType::Q6_K || a.wtype == DType::IQ4_XS,
                ErrorCode::Unsupported, "{}: no repacked matvec for weight type id {} (Q5_K, Q6_K, IQ4_XS)", op,
                static_cast<std::uint32_t>(a.wtype));
-    // GDN gates epilogue: only the shared matvec_quant_main body (F32, Q8_0) has it, which also rules out a fused
-    // norm and repacking (K-quant / IQ4_XS only). A row slab (below) covers rows [slab_row0, +rows) of the whole W.
+    // GDN gates epilogue: only the shared matvec_quant_main body (F32, Q8_0) has it, which rules out repacking
+    // (K-quant / IQ4_XS only). That body also has a fused-norm build (_normed), but never both at once (the shader
+    // #errors), so gates + norm_w must throw rather than run _normed and store ungated y. A row slab (below) covers
+    // rows [slab_row0, +rows) of the whole W.
     const bool gates = a.gate_n_v != 0;
     const std::uint32_t gate_row0 = slab_row0.value_or(0);
-    HALO_CHECK(!gates || ((a.wtype == DType::F32 || a.wtype == DType::Q8_0) &&
+    HALO_CHECK(!gates || (!normed && (a.wtype == DType::F32 || a.wtype == DType::Q8_0) &&
                           (slab_row0 ? std::uint64_t{gate_row0} + a.rows <= 2 * std::uint64_t{a.gate_n_v}
                                      : a.rows == 2 * std::uint64_t{a.gate_n_v})),
                ErrorCode::Unsupported,
-               "{}: the GDN gates epilogue needs an F32/Q8_0 weight of 2 * gate_n_v rows (got type id {}, rows {}, "
-               "gate_n_v {})",
-               op, static_cast<std::uint32_t>(a.wtype), a.rows, a.gate_n_v);
+               "{}: the GDN gates epilogue needs an F32/Q8_0 weight of 2 * gate_n_v rows and no fused norm (got type "
+               "id {}, rows {}, gate_n_v {}, fused norm {})",
+               op, static_cast<std::uint32_t>(a.wtype), a.rows, a.gate_n_v, normed);
     // SwiGLU epilogue: W = [gate; up] rows, y = silu(gate) * up, n_ff = rows / 2 values per vector. Every
     // tree-built matvec type has a _swiglu build; not with another epilogue, a fused norm, repacking, the
     // subgroupAdd reduction (no _sg form) or row slabs (both halves of a row pair must be in one dispatch).
@@ -335,13 +338,15 @@ void Ops::gemv_impl(Stream& stream, const GemvArgs& a, std::string_view op, bool
         // inv_rms once per workgroup and the main reads (x * inv_rms) * norm_w element by element (HALO_X).
         const Operand onw = operand(a.norm_w, 1, std::uint64_t{a.cols} * k_f32, Access::Floats, align, op, "norm_w");
         require_disjoint(oy, "y", {{&onw, "norm_w"}}, op);
-        struct NPush {  // = shaders/common/matvec_io.glsl's HALO_FUSE_NORM push block: the core + this tail
+        struct NPush {  // = the HALO_FUSE_NORM push block of shaders/common/matvec_io.glsl (SWAR types) and
+                        // matvec_quant_main.glsl (F32 / Q8_0): the core + this tail
             GemvPushCore core;
             std::uint32_t xr_off, nw_off;
             float eps;
         };
         static_assert(sizeof(NPush) == 12 * 4 && offsetof(NPush, eps) == 11 * 4,
-                      "NPush must match matvec_push_core.glsl + matvec_io.glsl's HALO_FUSE_NORM tail");
+                      "NPush must match matvec_push_core.glsl + the HALO_FUSE_NORM tail of matvec_io.glsl and "
+                      "matvec_quant_main.glsl");
         const Kernel& kn = kernel(shader + "_normed", 4, sizeof(NPush), {{0, wg}, {1, 0u}}, {wg, 1, 1});
         const std::array nbindings{ow.binding, ox.binding, oy.binding, onw.binding};
         const DeviceInfo& ninfo = ctx_->info();

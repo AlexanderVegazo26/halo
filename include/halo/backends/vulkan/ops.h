@@ -510,7 +510,7 @@ struct GemvArgs {
     std::uint32_t cols = 0;
     std::uint32_t n_vec = 1;
     /// HALO_FUSE_NORM (opt-in): when set, the gemv computes y = W * (rms_norm(x) * norm_w) itself: `x` is then
-    /// the RAW input row and norm_w a [cols] fp32 view. Only n_vec == 1, wtype in {Q4_K, Q5_K, Q6_K, IQ4_XS},
+    /// the RAW input row and norm_w a [cols] fp32 view. Only n_vec == 1, wtype in {F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS},
     /// any cols, never gemv_repacked / lm_head (all throw otherwise). Runs matvec_<type>_normed; with reduce_workgroup == 256 and the tree
     /// reduction (subgroup_reduce off) y is bit for bit rms_norm then the unfused gemv (VkHead.GemvFusedNorm*).
     BufferView norm_w{};

@@ -795,7 +795,9 @@ TEST(VkHead, GemvFusedNormIsBitwiseRmsNormThenTheBatchedGemv) {
     // HALO_FUSE_NORM=1 replaces the FFN gate/up input norm at R == 1 with the gemv's own prologue
     // (matvec_<type>_normed), while R > 1 forwards (MTP verify, prefill) keep rms_norm + the batched gemv.
     // Greedy output with MTP on and off stays identical only if every fused row is bit for bit that
-    // row of the unfused batch. Covered: the four fusable types, cols 256 / 768 / 5120 (the 27B's
+    // row of the unfused batch. Covered: the six fusable types (F32 and Q8_0 on the shared matvec_quant_main body,
+    // whose decode form reads through the same HALO_X hook; Q8_0 is the 27B's GDN beta / alpha and most attn_v
+    // weights, so the attention-side input norm can fuse only with it), cols 256 / 768 / 5120 (the 27B's
     // n_embd) / 16384 and 20480 (past the old shared-memory cap of 16047 on RADV: the shader used to stage
     // the normed row there, and 16384 crashed RADV's compiler), rows far apart in magnitude, and x / norm_w
     // view offsets (element remainders the shader must add). Before the norm math was `precise` on both sides, about a third of the outputs
@@ -803,7 +805,8 @@ TEST(VkHead, GemvFusedNormIsBitwiseRmsNormThenTheBatchedGemv) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     hv::Ops tree(ctx, hv::OpsOptions{.subgroup_reduce = false});
     ASSERT_EQ(tree.options().reduce_workgroup, 256u) << "the bitwise claim is for the default reduce workgroup";
-    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K, ref::WType::IQ4_XS}) {
+    for (const ref::WType t : {ref::WType::F32, ref::WType::Q8_0, ref::WType::Q4_K, ref::WType::Q5_K,
+                               ref::WType::Q6_K, ref::WType::IQ4_XS}) {
         for (const std::uint32_t cols : {256u, 768u, 5120u, 16384u, 20480u}) {
             for (const auto [x_lead, nw_lead] : {std::pair{0u, 0u}, std::pair{3u, 5u}}) {
                 const std::string what = std::string(tname(t)) + " cols " + std::to_string(cols) + " x lead " +
@@ -827,13 +830,16 @@ TEST(VkHead, GemvFusedNormKeepsTheTreeReductionAndSplitsIntoRowSlabs) {
     hv::Ops sg(ctx, hv::OpsOptions{.subgroup_reduce = true});
     hv::OpsOptions small;
     small.subgroup_reduce = false;
-    small.max_binding_bytes = 3000;  // Q4_K 768 cols = 432 B rows: several slabs
+    small.max_binding_bytes = 3000;  // 768 cols = 432 B (Q4_K) / 816 B (Q8_0) rows: several slabs
     hv::Ops slabs(ctx, small);
-    for (hv::Ops* ops : {&sg, &slabs}) {
-        const std::string what = ops == &sg ? "Ops with subgroup_reduce on" : "W split into row slabs";
-        std::mt19937 rng(4242);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
-        const NormedRun r = normed_case(ctx, *ops, tree, ref::WType::Q4_K, 53, 768, 3, 3, 5, rng);
-        EXPECT_EQ(first_diff(r.fused, r.separate, 53), "") << what;
+    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q8_0}) {
+        for (hv::Ops* ops : {&sg, &slabs}) {
+            const std::string what = std::string(tname(t)) +
+                                     (ops == &sg ? ": Ops with subgroup_reduce on" : ": W split into row slabs");
+            std::mt19937 rng(4242);  // NOLINT(bugprone-random-generator-seed): fixed seed = reproducible test data
+            const NormedRun r = normed_case(ctx, *ops, tree, t, 53, 768, 3, 3, 5, rng);
+            EXPECT_EQ(first_diff(r.fused, r.separate, 53), "") << what;
+        }
     }
 }
 
@@ -859,8 +865,11 @@ TEST(VkHead, GemvFusedNormRejectsWhatItCannotFuse) {
     };
     EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q4_K, cols, 1))) << "cols " << cols << ": no width cap";
     EXPECT_THROW(ops.gemv(s, args(halo::DType::Q4_K, 256, 2)), halo::Error) << "n_vec 2: the fused form is decode only";
-    EXPECT_THROW(ops.gemv(s, args(halo::DType::F32, 256, 1)), halo::Error) << "F32 has no _normed shader";
-    EXPECT_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 1)), halo::Error) << "Q8_0 has no _normed shader";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::F32, 256, 1))) << "F32 runs matvec_f32_normed";
+    EXPECT_NO_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 1))) << "Q8_0 runs matvec_q8_0_normed";
+    EXPECT_THROW(ops.gemv(s, args(halo::DType::Q8_0, 256, 2)), halo::Error)
+        << "Q8_0 n_vec 2: the shared body's _normed build has no batched form";
+    EXPECT_THROW(ops.gemv(s, args(halo::DType::IQ4_NL, 256, 1)), halo::Error) << "IQ4_NL has no _normed shader";
     EXPECT_THROW(ops.gemv_repacked(s, args(halo::DType::Q5_K, 256, 1)), halo::Error) << "repacked rows are not GGUF blocks";
     s.submit_and_wait();
 }
@@ -1031,6 +1040,13 @@ TEST(VkHead, GemvGdnGatesRejectsWhatItCannotFuse) {
     EXPECT_THROW(ops.gemv(s, args(halo::DType::F32, 2 * nv - 1, cols)), halo::Error) << "rows != 2 * gate_n_v";
     EXPECT_THROW(ops.gemv(s, args(halo::DType::Q4_K, 2 * nv, cols)), halo::Error) << "Q4_K has no _gates shader";
     EXPECT_THROW(ops.gemv_repacked(s, args(halo::DType::Q6_K, 2 * nv, cols)), halo::Error) << "repacked rows";
+    for (const halo::DType t : {halo::DType::F32, halo::DType::Q8_0}) {
+        // F32 / Q8_0 also have a fused-norm (_normed) build, but it has no gates tail: it must not run and leave
+        // raw sums where the GDN expects sigmoid(beta) / a * softplus(alpha + dt).
+        hv::GemvArgs g = args(t, 2 * nv, cols);
+        g.norm_w = hv::BufferView(x, 0, cols * 4);
+        EXPECT_THROW(ops.gemv(s, g), halo::Error) << "gates + fused norm, type id " << static_cast<int>(t);
+    }
     s.submit_and_wait();
 }
 

@@ -55,6 +55,8 @@ set(HALO_VK_SHADERS
   matmul/matvec_q5_k_normed=matmul/matvec_q5_k:HALO_FUSE_NORM
   matmul/matvec_q6_k_normed=matmul/matvec_q6_k:HALO_FUSE_NORM
   matmul/matvec_iq4_xs_normed=matmul/matvec_iq4_xs:HALO_FUSE_NORM
+  matmul/matvec_f32_normed=matmul/matvec_f32:HALO_FUSE_NORM  # shared matvec_quant_main.glsl body, decode form only
+  matmul/matvec_q8_0_normed=matmul/matvec_q8_0:HALO_FUSE_NORM
   matmul/matvec_iq4_nl
   matmul/matvec_q3_k
   matmul/matvec_iq3_s
