@@ -28,8 +28,17 @@ jobs:
 
       # k6 for the ctest load smoke (load/smoke.js against halo_load_server); without it the
       # test reports SKIPPED instead of running.
+      # The verified k6 tarball survives between runs: a runner that can't reach github.com
+      # (sanitizers on 136a0e2) still installs k6. Key = the script, which holds the pin.
+      - name: Restore k6 tarball cache
+        if: ${{ !env.ACT }}  # act (bin/ci-local.sh) has no cache service
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/halo-k6
+          key: k6-${{ runner.os }}-${{ hashFiles('scripts/install-k6.sh') }}
+
       - name: Install k6
-        run: scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
+        run: K6_CACHE_DIR="$HOME/.cache/halo-k6" scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
@@ -69,8 +78,17 @@ jobs:
 
       # k6 for the ctest load smoke (load/smoke.js against halo_load_server); without it the
       # test reports SKIPPED instead of running.
+      # The verified k6 tarball survives between runs: a runner that can't reach github.com
+      # (sanitizers on 136a0e2) still installs k6. Key = the script, which holds the pin.
+      - name: Restore k6 tarball cache
+        if: ${{ !env.ACT }}  # act (bin/ci-local.sh) has no cache service
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/halo-k6
+          key: k6-${{ runner.os }}-${{ hashFiles('scripts/install-k6.sh') }}
+
       - name: Install k6
-        run: scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
+        run: K6_CACHE_DIR="$HOME/.cache/halo-k6" scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
@@ -106,8 +124,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang ninja-build cmake libsqlite3-dev
 
+      # The verified k6 tarball survives between runs: a runner that can't reach github.com
+      # (sanitizers on 136a0e2) still installs k6. Key = the script, which holds the pin.
+      - name: Restore k6 tarball cache
+        if: ${{ !env.ACT }}  # act (bin/ci-local.sh) has no cache service
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/halo-k6
+          key: k6-${{ runner.os }}-${{ hashFiles('scripts/install-k6.sh') }}
+
       - name: Install k6
-        run: scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
+        run: K6_CACHE_DIR="$HOME/.cache/halo-k6" scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
@@ -149,8 +176,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang ninja-build cmake libsqlite3-dev
 
+      # The verified k6 tarball survives between runs: a runner that can't reach github.com
+      # (sanitizers on 136a0e2) still installs k6. Key = the script, which holds the pin.
+      - name: Restore k6 tarball cache
+        if: ${{ !env.ACT }}  # act (bin/ci-local.sh) has no cache service
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/halo-k6
+          key: k6-${{ runner.os }}-${{ hashFiles('scripts/install-k6.sh') }}
+
       - name: Install k6
-        run: scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
+        run: K6_CACHE_DIR="$HOME/.cache/halo-k6" scripts/install-k6.sh "$RUNNER_TEMP/k6-bin"
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
