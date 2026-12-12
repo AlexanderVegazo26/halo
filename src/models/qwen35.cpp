@@ -207,14 +207,15 @@ struct Qwen35::Impl {
 // Qwen35Options::fuse_norm, else HALO_FUSE_NORM=1 (default off, read once in the constructor; only where
 // Limits::max_fused_norm_cols > 0):
 // the post-attention add + rms_norm feeding the FFN gate/up gemvs becomes a plain add, and those
-// gemvs (R == 1, unfused non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
+// gemvs (one-row forwards, and multi-row ones without prompt rows: see norm_fused_rows; unfused non-repacked F32/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_XS Mats) compute rms_norm(x) * post_norm
 // themselves in their prologue (GemvArgs::norm_w). The same for the mixer's input norm (attn_norm): where every
 // input gemv of a layer's attention (q, k, v) or GDN (qkv, gate, beta, alpha) qualifies, the previous layer's last
 // add + rms_norm (or layer 0's / the MTP block's rms_norm) is skipped or becomes a plain add. Each gemv recomputes the row RMS with the
 // separate kernel's tree; the result is bit for bit rms_norm + the unfused gemv (GPU-verified,
 // VkHead.GemvFusedNorm*), which the backend guarantees only with the tree reduction at
-// reduce_workgroup 256 and up to Limits::max_fused_norm_cols, so R == 1 decode stays bitwise the
-// R > 1 verify forward.
+// reduce_workgroup 256 and up to Limits::max_fused_norm_cols, and for n_vec > 1 bit for bit rms_norm + the batched
+// gemv (VkHead.GemvFusedNormBatched*), so R == 1 decode and the R > 1 verify / MTP / batched decode forwards stay
+// bitwise each other. A multi-row forward with prompt rows (Step::prompt_rows) keeps the separate norms.
 bool fuse_norm = false;
 std::size_t n_norm_fused = 0;        // layers whose FFN takes it (Qwen35::norm_fused_layers)
 std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mixer_norm_fused_layers)
@@ -540,6 +541,10 @@ std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mix
         /// Trunk gemvs may take the HALO_COOPMAT GEMM (GemvArgs::allow_gemm): set by forward() only
         /// when every step is a prefill, so decode / verify rows stay bitwise their n_vec = 1 gemv.
         bool allow_gemm = false;
+        /// Some step of the forward is a prompt step (SeqStep::prefill): a multi-row forward then keeps its norms
+        /// separate (norm_fused_rows). Set by record_forward on every recording; MTP recordings (no prompt steps)
+        /// clear it, and so does recycle().
+        bool prompt_rows = false;
 
         Step(const Impl& impl, StepCost& c) : I(impl), s(impl.acquire_stream()), cost(c) {}
         Step(const Step&) = delete;
@@ -577,6 +582,8 @@ std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mix
             arena.clear();
             spare_next = 0;
             imports.clear();
+            allow_gemm = false;
+            prompt_rows = false;
         }
         void sync() {
             clean = false;
@@ -634,13 +641,19 @@ std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mix
                w.cols <= limits.max_fused_norm_cols;
     }
 
-    /// Does this layer's R == 1 FFN take the fused-norm gate / up gemvs (fuse_norm on, both Mats fusable)?
+    /// May a forward over these rows fuse its norms into the gemvs (fuse_norm)? One row always; several rows unless the
+    /// forward holds prompt rows (Step::prompt_rows): a prompt-only forward may take the coopmat GEMM, which has no norm
+    /// prologue, and a prompt chunk batched with decode rows would run the batched _normed gemvs (one RMS tree per
+    /// vector in every workgroup) over hundreds of rows. Decode batches, MTP verifies and every mtp_forward fuse.
+    [[nodiscard]] static bool norm_fused_rows(const Step& st, std::size_t R) { return R == 1 || !st.prompt_rows; }
+
+    /// Does this layer's FFN take the fused-norm gate / up gemvs (fuse_norm on, both Mats fusable)?
     [[nodiscard]] bool ffn_norm_fused(const LayerW& l) const {
         return fuse_norm && l.ffn.gate.present() && !l.ffn.gu.present() && norm_fusable(l.ffn.gate) &&
                norm_fusable(l.ffn.up);
     }
 
-    /// Does this layer's R == 1 mixer take its input norm (attn_norm) in the gemv prologue (fuse_norm on, every input
+    /// Does this layer's mixer take its input norm (attn_norm) in the gemv prologue (fuse_norm on, every input
     /// gemv an unfused fusable Mat)? Row-fused q|k|v or beta|alpha Mats (HALO_FUSE_GEMV) keep the separate norm, so the
     /// GDN gates epilogue (gates_in_gemv, fused beta|alpha only) never meets a fused norm.
     [[nodiscard]] bool mixer_norm_fused(const LayerW& l) const {
@@ -663,7 +676,7 @@ std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mix
         TensorRef x, xn, y;
         // Set (by decoder_layer) when xn was NOT computed: the FFN gemvs read x and apply this norm.
         const Vec* fnorm = nullptr;
-        // Set (by the forward, mixer_norm_fused at R == 1) when the layer's input xn was NOT computed: the mixer's input
+        // Set (by the forward, mixer_norm_fused where norm_fused_rows) when the layer's input xn was NOT computed: the mixer's input
         // gemvs read x and apply this norm (the layer's attn_norm).
         const Vec* mnorm = nullptr;
         /// The mixer's input row and the norm its gemvs apply (nullptr: xn is already normed).
@@ -1000,7 +1013,7 @@ std::size_t n_mixer_norm_fused = 0;  // layers whose mixer takes it (Qwen35::mix
     void decoder_layer(Step& st, const Acts& a, const LayerW& l, std::size_t R, Mixer&& mixer, const Vec& next_norm,
                        TensorRef next_out, bool next_mixer_fused = false) const {
         mixer();
-        if (R == 1 && ffn_norm_fused(l)) {
+        if (norm_fused_rows(st, R) && ffn_norm_fused(l)) {
             // x += y only; the FFN gate/up gemvs normalize x in their prologue (no xn write / norm dispatch).
             be->add(*st.s, backend::EltwiseArgs{a.x, a.y, a.x, u32(R), u32(E), {}});
             st.cost.activation_bytes += cpu::traffic_binary(R * E).total();
@@ -1177,7 +1190,7 @@ Qwen35::Qwen35(const model::NormalizedModel& m, std::unique_ptr<backend::Backend
         I.reuse_streams = *e != '\0' && std::string_view(e) != "0";
     }
     // Only where the fused gemv is bitwise the separate norm + gemv (Limits::max_fused_norm_cols): otherwise an
-    // R == 1 decode would round differently from the R > 1 verify forward and MTP could change greedy output.
+    // R == 1 decode would round differently from a verify forward that does not fuse and MTP could change greedy output.
     if (options.fuse_norm) {
         I.fuse_norm = *options.fuse_norm;
     } else if (const char* e = std::getenv("HALO_FUSE_NORM")) {
@@ -1507,6 +1520,7 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
     StepCost& cost = st.cost;
     const std::size_t E = I.E;
     st.allow_gemm = std::all_of(steps.begin(), steps.end(), [](const SeqStep& s) { return s.prefill; });
+    st.prompt_rows = std::any_of(steps.begin(), steps.end(), [](const SeqStep& s) { return s.prefill; });
     std::vector<std::int32_t>& ids = tr.ids;
     std::vector<std::int32_t>& pos = tr.pos;
     ids.assign(R, 0);
@@ -1593,8 +1607,8 @@ void record_forward(const Impl& I, Impl::Step& st, std::span<const SeqStep> step
         if (run0 < R) embed(rids.shifted(run0 * sizeof(std::int32_t)), run0, R - run0);
     }
     cost.embedding_bytes += R * embd_row_bytes;
-    // mixer_norm_fused at R == 1: that layer's mixer normalizes x itself, so its input xn is never written.
-    const auto mixer_fused = [&](std::size_t li) { return R == 1 && I.mixer_norm_fused(I.layers[li]); };
+    // mixer_norm_fused (norm_fused_rows): that layer's mixer normalizes x itself, so its input xn is never written.
+    const auto mixer_fused = [&](std::size_t li) { return Impl::norm_fused_rows(st, R) && I.mixer_norm_fused(I.layers[li]); };
     if (!I.layers.empty() && !mixer_fused(0)) I.rms_norm(st, a.x, R, E, I.layers.front().attn_norm, a.xn);
     for (std::size_t li = 0; li < I.layers.size(); ++li) {
         const LayerW& l = I.layers[li];
@@ -1989,6 +2003,7 @@ void validate_chain(const Impl& I, const kv_cache::KvLayout& want_kv, std::span<
 void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, std::span<const std::size_t> k, ChainRec& rc,
                   bool ids_every_depth) {
     HALO_CHECK(I.mtp.has_value(), ErrorCode::Unsupported, "draft chain: the model has no MTP block");  // validate_chain checked
+    st.prompt_rows = false;  // MTP rows: never prompt steps (norm_fused_rows)
     const MtpW& M = *I.mtp;
     const std::size_t E = I.E;
     const std::size_t n_seq = steps.size();
@@ -2079,7 +2094,7 @@ void record_chain(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps,
         I.rms_norm(st, e, Rd, E, M.enorm, cat.with_stride(2 * E * kF32));
         I.rms_norm(st, hh, Rd, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
         I.gemv(st, cat, Rd, M.eh_proj, a.x);
-        if (Rd == 1 && I.mixer_norm_fused(M.block)) {
+        if (Impl::norm_fused_rows(st, Rd) && I.mixer_norm_fused(M.block)) {
             a.mnorm = &M.block.attn_norm;
         } else {
             I.rms_norm(st, a.x, Rd, E, M.block.attn_norm, a.xn);
@@ -2651,6 +2666,7 @@ void validate_mtp(const Impl& I, const kv_cache::KvLayout& want_kv, std::span<co
 /// recording, one step or a batch) the argmax words / want_hidden rows land there instead of in `out`.
 void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, MtpRec& mr, StepResult& out) {
     HALO_CHECK(I.mtp.has_value(), ErrorCode::Unsupported, "mtp_forward: the model has no MTP block");
+    st.prompt_rows = false;  // MTP rows: never prompt steps (norm_fused_rows)
     const MtpW& M = *I.mtp;
     const std::size_t E = I.E;
     const std::size_t R = mr.R;
@@ -2726,7 +2742,7 @@ void record_mtp(const Impl& I, Impl::Step& st, std::span<const MtpStep> steps, M
     I.rms_norm(st, e, R, E, M.enorm, cat.with_stride(2 * E * kF32));
     I.rms_norm(st, hh, R, E, M.hnorm, cat.shifted(E * kF32).with_stride(2 * E * kF32));
     I.gemv(st, cat, R, M.eh_proj, a.x);
-    if (R == 1 && I.mixer_norm_fused(M.block)) {
+    if (Impl::norm_fused_rows(st, R) && I.mixer_norm_fused(M.block)) {
         a.mnorm = &M.block.attn_norm;
     } else {
         I.rms_norm(st, a.x, R, E, M.block.attn_norm, a.xn);

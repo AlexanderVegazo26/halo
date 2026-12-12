@@ -44,6 +44,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -4010,7 +4011,8 @@ void expect_fused_norm_bitwise(const VkModel& plain, const VkModel& fused, const
 // the model-level half. With fuse_norm on, every one-row forward (plain decode, each per-depth MTP draft) skips the
 // post-attention rms_norm and lets the FFN gate / up gemvs normalize x themselves, and likewise the mixer's input norm
 // (the previous layer's last add + norm becomes a plain add; the attention q / k / v or GDN qkv / gate / beta / alpha
-// gemvs apply attn_norm), while the R > 1 forwards (prefill, the MTP verify) keep the separate norms. So the pass condition is: greedy tokens and MTP drafts (k = 0 and 3,
+// gemvs apply attn_norm), and so do the R > 1 forwards that are not prompt steps (the MTP verify; see
+// MultiRowForwardsFuseTheNormButPromptStepsKeepIt), while prompt steps keep the separate norms. So the pass condition is: greedy tokens and MTP drafts (k = 0 and 3,
 // prompts p0-p2), trunk KV / GDN / hidden / MTP KV bit for bit the unfused model's. If the fused decode rounded
 // differently from the verify, MTP greedy would drift from plain greedy here. Runs on the quantized tiny models
 // whose gate / up are SWAR types the fused shaders cover (tiny-q6_k: Q6_K, tiny-iq4_xs: IQ4_XS), with the tree
@@ -4136,6 +4138,138 @@ TEST(VulkanFuseNorm, PartlyFusedMixerNormsAreBitwiseTheSeparateNorm) {
     expect_fused_norm_bitwise(plain, fused, *golden, file);
     std::printf("[fuse-norm %s qkv-fused] %zu FFN / %zu mixer norms fused\n", file, fused.model->norm_fused_layers(),
                 fused.model->mixer_norm_fused_layers());
+}
+
+// The R > 1 forwards (next.md step 10, batched slice): with fuse_norm on, a multi-row forward that is not a prompt
+// step (an MTP verify, several sequences decoded in one batch, a multi-row mtp_forward) fuses its norms like a decode
+// row, on the batched _normed gemvs (VkHead.GemvFusedNormBatched*), while a prompt step (SeqStep::prefill, which may
+// take the coopmat GEMM, a form without the norm prologue), and a forward batching a prompt step with decode rows, keep
+// the separate norms. Pass condition on tiny-q8_0 (F32 / Q8_0 mains), tiny-q6_k and tiny-iq4_xs (SWAR mains), each with
+// every FFN and mixer input Mat fusable (trunk and MTP block):
+//   - the prompt steps, and a 1-row decode batched with a 3-row prompt chunk, dispatch no _normed gemv;
+//   - a batch of two sequences (3 + 2 rows, not prefill) dispatches _normed gemvs and exactly one add_rms_norm (the
+//     output norm), and a 3-row mtp_forward exactly one (the MTP head norm): every other norm went into a gemv;
+//   - every forward's argmax and hidden rows are bit for bit the same model's with fuse_norm off.
+TEST(VulkanFuseNorm, MultiRowForwardsFuseTheNormButPromptStepsKeepIt) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const auto golden = halo::test::Golden::load();
+    if (!golden) GTEST_SKIP() << "golden data missing under " << halo::test::tiny_dir();
+    const hb::VulkanBackendOptions tree{.ops = {.subgroup_reduce = false}};
+    const auto options = [](bool fuse) {
+        return hm::Qwen35Options{.reuse_streams = false, .fuse_gemv = "", .mtp_draft_vocab = 0, .fuse_norm = fuse};
+    };
+    const auto count = [](const Profile& p, std::string_view what, bool suffix) {
+        return static_cast<std::size_t>(std::count_if(p.lines.begin(), p.lines.end(), [&](const std::string& l) {
+            const std::string_view name = std::string_view(l).substr(0, l.find(' '));
+            return suffix ? name.ends_with(what) : name == what;
+        }));
+    };
+    const auto step = [](SequenceState& q, std::span<const std::int32_t> toks, std::span<const std::size_t> rows, bool prefill) {
+        hm::SeqStep s;
+        s.tokens = toks;
+        s.kv = &q.kv;
+        s.gdn = &q.gdn;
+        s.logit_rows = rows;
+        s.prefill = prefill;
+        s.want_hidden = !prefill;
+        return s;
+    };
+    const auto same = [](const hm::StepResult& got, const hm::StepResult& want, const std::string& what) {
+        ASSERT_EQ(got.seqs.size(), want.seqs.size()) << what;
+        for (std::size_t i = 0; i < want.seqs.size(); ++i) {
+            const auto& g = got.seqs[i];
+            const auto& w = want.seqs[i];
+            ASSERT_EQ(g.argmax.size(), w.argmax.size()) << what << ", sequence " << i << ": logit rows";
+            for (std::size_t r = 0; r < w.argmax.size(); ++r) {
+                EXPECT_EQ(g.argmax[r].index, w.argmax[r].index) << what << ", sequence " << i << " row " << r << ": argmax token";
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(g.argmax[r].value), std::bit_cast<std::uint32_t>(w.argmax[r].value))
+                    << what << ", sequence " << i << " row " << r << ": argmax logit bits, fused " << g.argmax[r].value
+                    << " vs separate norm " << w.argmax[r].value;
+            }
+            ASSERT_EQ(g.hidden.size(), w.hidden.size()) << what << ", sequence " << i << ": hidden rows";
+            const auto d = std::mismatch(g.hidden.begin(), g.hidden.end(), w.hidden.begin(),
+                                         [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); });
+            EXPECT_TRUE(d.first == g.hidden.end())
+                << what << ", sequence " << i << ": hidden differs from the separate norm at float "
+                << (d.first - g.hidden.begin()) << ": " << (d.first != g.hidden.end() ? *d.first : 0.0f) << " vs "
+                << (d.second != w.hidden.end() ? *d.second : 0.0f);
+        }
+    };
+    std::size_t files = 0;
+    for (const char* file : {"tiny-q8_0.gguf", "tiny-q6_k.gguf", "tiny-iq4_xs.gguf"}) {
+        SCOPED_TRACE(file);
+        const auto path = halo::test::tiny_dir() / file;
+        if (!std::filesystem::exists(path)) {
+            ADD_FAILURE() << "tiny model missing: " << path << " (the golden dir is present)";
+            continue;
+        }
+        const auto nm = halo::model::NormalizedModel::load(path);
+        const VkModel plain(ctx, nm, options(false), tree);
+        const VkModel fused(ctx, nm, options(true), tree);
+        ASSERT_TRUE(fused.model->has_mtp()) << file << " has no MTP head";
+        const std::size_t n_layers = nm.layers().size() + 1;
+        ASSERT_EQ(fused.model->mixer_norm_fused_layers(), n_layers) << file << ": every mixer should take the fused norm";
+        ASSERT_EQ(fused.model->norm_fused_layers(), n_layers) << file << ": every FFN should take the fused norm";
+        ++files;
+        auto pa = plain.seq(), pb = plain.seq(), fa = fused.seq(), fb = fused.seq();
+        ASSERT_TRUE(pa->mtp_kv && fa->mtp_kv) << "the sequences need an MTP KV";
+        const Toks p0 = golden->i32("p0.tokens"), p1 = golden->i32("p1.tokens");
+        // Prompt steps: the separate norms.
+        for (const auto& [q, r, toks] : {std::tuple{pa.get(), fa.get(), &p0}, std::tuple{pb.get(), fb.get(), &p1}}) {
+            const std::array<std::size_t, 1> last{toks->size() - 1};
+            hm::StepResult op, of;
+            plain.model->forward(std::vector{step(*q, *toks, last, true)}, op);
+            const Profile p = op_timings_profile("prefill_" + std::to_string(toks->size()),
+                                                 [&] { fused.model->forward(std::vector{step(*r, *toks, last, true)}, of); });
+            EXPECT_EQ(count(p, "_normed", true), 0u) << "a prompt step (SeqStep::prefill) must keep the separate norms; " << p.shown;
+            ASSERT_NO_FATAL_FAILURE(same(of, op, "prompt step of " + std::to_string(toks->size()) + " rows"));
+        }
+        // A batch of two sequences, 3 + 2 rows, every row a logit row (a verify-shaped forward).
+        const Toks ta{5, 9, 14}, tb{21, 2};
+        const std::array<std::size_t, 3> ra{0, 1, 2};
+        const std::array<std::size_t, 2> rb{0, 1};
+        hm::StepResult op, of;
+        plain.model->forward(std::vector{step(*pa, ta, ra, false), step(*pb, tb, rb, false)}, op);
+        const Profile pt = op_timings_profile("batch", [&] {
+            fused.model->forward(std::vector{step(*fa, ta, ra, false), step(*fb, tb, rb, false)}, of);
+        });
+        EXPECT_GT(count(pt, "_normed", true), 0u) << "a 5-row trunk forward (not a prompt step) ran no fused-norm gemv; " << pt.shown;
+        EXPECT_EQ(count(pt, "add_rms_norm", false), 1u)
+            << "a 5-row trunk forward should run only the output norm's add_rms_norm (every layer's post and next norm fused); "
+            << pt.shown;
+        ASSERT_NO_FATAL_FAILURE(same(of, op, "5-row batch"));
+        // A 3-row MTP forward over sequence a's batch rows.
+        const auto mtp = [&](SequenceState& q, const hm::StepResult& tr) {
+            hm::MtpStep m;
+            m.tokens = ta;
+            m.hidden = tr.seqs.at(0).hidden;
+            m.kv = &*q.mtp_kv;
+            m.first_position = static_cast<std::int32_t>(q.mtp_kv->length()) + 1;
+            m.logit_rows = ra;
+            m.want_hidden = true;
+            return m;
+        };
+        hm::StepResult mp, mf;
+        plain.model->mtp_forward(std::vector{mtp(*pa, op)}, mp);
+        const Profile pm = op_timings_profile("mtp", [&] { fused.model->mtp_forward(std::vector{mtp(*fa, of)}, mf); });
+        EXPECT_GT(count(pm, "_normed", true), 0u) << "a 3-row mtp_forward ran no fused-norm gemv; " << pm.shown;
+        EXPECT_EQ(count(pm, "add_rms_norm", false), 1u)
+            << "a 3-row mtp_forward should run only the head norm's add_rms_norm (the block's input and post norms fused); "
+            << pm.shown;
+        ASSERT_NO_FATAL_FAILURE(same(mf, mp, "3-row mtp_forward"));
+        // A 1-row decode of sequence a batched with a 3-row prompt chunk of sequence b: prompt rows, so separate norms.
+        const Toks tc{op.seqs.at(0).argmax.at(2).index}, td{7, 30, 11};
+        const std::array<std::size_t, 1> rc{0}, rd{2};
+        hm::StepResult xp, xf;
+        plain.model->forward(std::vector{step(*pa, tc, rc, false), step(*pb, td, rd, true)}, xp);
+        const Profile px = op_timings_profile("mixed", [&] {
+            fused.model->forward(std::vector{step(*fa, tc, rc, false), step(*fb, td, rd, true)}, xf);
+        });
+        EXPECT_EQ(count(px, "_normed", true), 0u)
+            << "a forward batching a 1-row decode with a 3-row prompt chunk must keep the separate norms; " << px.shown;
+        ASSERT_NO_FATAL_FAILURE(same(xf, xp, "1-row decode + 3-row prompt chunk"));
+    }
+    EXPECT_EQ(files, 3u) << "not every tiny model was checked";
 }
 
 // HALO_COOPMAT through the speculator: the GEMM gate counts a forward's rows across all its sequences, so a

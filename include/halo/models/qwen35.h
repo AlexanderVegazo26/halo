@@ -334,8 +334,9 @@ struct Qwen35Options {
     /// member, one key field of one member) re-records it, and a chain_of that is not the identity takes the plain
     /// path. drop_replays(kv) frees it when it binds that trunk or MTP KV of any member.
     bool replay_decode = false;
-    /// next.md step 10: one-row forwards (R == 1) skip the post-attention rms_norm and let the FFN gate / up gemvs
-    /// normalize their raw input row themselves (GemvArgs::norm_w), in every layer whose gate and up are unfused,
+    /// next.md step 10: forwards (one row, or several without prompt rows: decode batches, MTP verifies, every
+    /// mtp_forward; a multi-row forward with a SeqStep::prefill step keeps the separate norms) skip the post-attention rms_norm and let the FFN gate / up gemvs
+    /// normalize their raw input rows themselves (GemvArgs::norm_w), in every layer whose gate and up are unfused,
     /// non-repacked F32 / Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_XS Mats (the MTP block too). Likewise the mixer's input norm
     /// (attn_norm) in every layer whose attention q / k / v or GDN qkv / gate / beta / alpha all qualify: the previous
     /// layer's last add + norm becomes a plain add (layer 0 and the MTP block skip their rms_norm). Bit for bit the unfused norm + gemv, so it
@@ -420,10 +421,10 @@ public:
     /// Weight matrices loaded in the repacked layout (Qwen35Options::repack, else HALO_REPACK); 0 when off,
     /// on a non-Vulkan backend, or when the model has no Q5_K / Q6_K / IQ4_XS gemv weights.
     [[nodiscard]] std::size_t repacked_mats() const noexcept;
-    /// Layers (trunk + the MTP block) whose R == 1 FFN takes the fused-norm gate / up gemvs (Qwen35Options::fuse_norm,
+    /// Layers (trunk + the MTP block) whose FFN takes the fused-norm gate / up gemvs (Qwen35Options::fuse_norm,
     /// else HALO_FUSE_NORM); 0 when off, when the backend cannot fuse bitwise, or when no layer's gate / up qualify.
     [[nodiscard]] std::size_t norm_fused_layers() const noexcept;
-    /// Layers (trunk + the MTP block) whose R == 1 mixer takes the fused-norm input gemvs (same option); 0 when off,
+    /// Layers (trunk + the MTP block) whose mixer takes the fused-norm input gemvs (same option); 0 when off,
     /// when the backend cannot fuse bitwise, or when no layer's mixer input Mats all qualify.
     [[nodiscard]] std::size_t mixer_norm_fused_layers() const noexcept;
 
