@@ -14,6 +14,7 @@
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
+// Step 3 reads row a's ut coefficients from shared memory (staged once per row).
 // Steps 4 and 5 run as one pass over the state column per row (each sum keeps its own
 // accumulator and order), reading that row's kcd, scaled q and attn row from shared memory.
 // Step 6 stages each 32-row group's weighted keys (k_b exp(gc_a - gc_b)) in shared memory.
@@ -72,7 +73,8 @@ shared float red_k[WG];
 // (Ops k_gdn_max_chunk; the host also checks the shared-memory budget).
 const uint MAX_CS = 64u;
 shared float sdec[MAX_CS * MAX_CS];
-// Row a's attention coefficients attn[a][0..a], staged by the step 4/5 pass (see there).
+// One row of coefficients: ut[a][0..a) in step 3, then attn[a][0..a] in the step 4/5 pass
+// (see there).
 shared float sat[MAX_CS];
 // Step 6's weighted keys k_b[g0 + r] exp(gc_a - gc_b) of one group of SKW_ROWS state rows,
 // b <= a (host check: MAX_CS x SKW_ROWS floats).
@@ -233,13 +235,22 @@ void main() {
             ws[W + oAT() + a * cs + b] = at;
         }
         sync();
-        // 3. forward substitution (thread-owned columns c and indices i)
+        // 3. forward substitution (thread-owned columns c and indices i). Row a's ut[a][0..a) is
+        // the same for every column and index, so the workgroup stages it once in shared memory
+        // (sat, free until the step 4/5 pass) instead of every invocation reading it from the
+        // workspace per column and per index; same values, same b order: bit-identical.
+        // Row 0 has no ut terms, so it stages nothing and skips the barrier pair (a is uniform).
         for (uint a = 0u; a < len; ++a) {
+            if (a > 0u) {
+                sync();  // every invocation is done with the previous row's sat
+                for (uint b = tid; b < a; b += WG) sat[b] = ws[W + oUT() + a * cs + b];
+                sync();
+            }
             const float ea = exp(ws[W + oGC() + a]);
             for (uint c = tid; c < dv; c += WG) {
                 precise float nv = ws[W + oVB() + a * dv + c];
                 for (uint b = 0u; b < a; ++b) {
-                    precise float p = ws[W + oUT() + a * cs + b] * ws[W + oNV() + b * dv + c];
+                    precise float p = sat[b] * ws[W + oNV() + b * dv + c];
                     nv = nv - p;
                 }
                 ws[W + oNV() + a * dv + c] = nv;
@@ -247,7 +258,7 @@ void main() {
             for (uint i = tid; i < dk; i += WG) {
                 precise float kc = ws[W + oKB() + a * dk + i] * ea;
                 for (uint b = 0u; b < a; ++b) {
-                    precise float p = ws[W + oUT() + a * cs + b] * ws[W + oKCD() + b * dk + i];
+                    precise float p = sat[b] * ws[W + oKCD() + b * dk + i];
                     kc = kc - p;
                 }
                 ws[W + oKCD() + a * dk + i] = kc;

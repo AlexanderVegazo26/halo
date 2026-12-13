@@ -566,7 +566,8 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
                k_gdn_max_chunk);
     // gated_delta_rule_chunked.comp shared memory: q/k tiles (2 * MAX_DK), two WG-wide reduction
     // arrays, the 64 x 64 decay table (MAX_CS^2, sized for the host cap k_gdn_max_chunk),
-    // one attention row (MAX_CS), and step 6's weighted-key group (MAX_CS x SKW_ROWS = 32).
+    // one coefficient row (MAX_CS: step 3's ut row, then step 4/5's attention row), and step 6's
+    // weighted-key group (MAX_CS x SKW_ROWS = 32).
     HALO_CHECK((2 * std::uint64_t{options_.gdn_max_dk} + 2 * std::uint64_t{wg} +
                 std::uint64_t{k_gdn_max_chunk} * k_gdn_max_chunk + k_gdn_max_chunk + 32 * k_gdn_max_chunk) *
                        k_f32 <=
