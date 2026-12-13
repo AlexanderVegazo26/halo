@@ -716,6 +716,17 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   a + 1 workspace loads per column; no extra barrier. Bit-identical: the out / state / slot dump over
   VkChunkedGdn.* + VkGdn.* matches the old shader byte for byte (md5 as the previous slice's); 5 hand mutants
   (row 0 staged, b < a, staged from ut, no workgroup stride, sat[0] read) fail those tests. Prefill t/s not measured.
+  **Shared weighted keys in step 6, 2026-12-13:** the chunk-end state / rollback-slot pass used to reload k_b[i] and
+  recompute k_b[i] exp(gc_a - gc_b) for every state column (d_v-fold redundant loads and multiplies). It now runs row
+  by row across the workgroup: for each group of 32 state rows the workgroup stages the (a + 1) x 32 products once in
+  shared memory (`skw`, 8 KiB at the 64-row chunk cap; the host shared-memory check counts it), and each column reads
+  them from there, one barrier pair per group (8 per written row at d_k 128). The per-element tiles of 8 and the
+  b = 0..a order are unchanged. Bit-identical: the out / state / slot dump over VkChunkedGdn.* + VkGdn.* matches the
+  old shader byte for byte (md5 as the previous slice's); 10 hand mutants (keys of group 0, decay of row 0, no decay,
+  b < a staged, no workgroup stride, b = 0 read, tile 0 read, partial group read past d_k, one tile per group, second
+  barrier dropped) fail those tests (~/.cache/halo-loop/gdnk/mutants.py). Only rows that write a slot or the final
+  state pay the barriers; auto mode takes the chunked form only without state slots (one written row per chunk).
+  Prefill t/s not measured.
 - This matters for agent and long-context workloads, but it doesn't affect decode tok/s.
 
 ## Additions from exllamav2 (turboderp-org/exllamav2)
@@ -856,7 +867,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
 - Step 7, `gated_delta_rule_chunked` reads the state column once per row and stages each row's kcd / scaled q in
-  shared memory, and its attention row too (all 2026-12-13): default path; prefill t/s and
+  shared memory, and its attention row too, and step 6's weighted keys per 32-row group (all 2026-12-13): default path; prefill t/s and
   TTFT on a long prompt (time the prefill), and the kernel's ms per layer from `scripts/op_profile.py summary` against
   the 1.2 ms in the plan.
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers
