@@ -696,6 +696,13 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   16 KVALUES in shared memory there (`HALO_DQ_KV_SHARED`), as their matvecs do. Model level: tiny-iq4_xs now runs all
   its IQ4_XS / IQ4_NL gemvs as the GEMM and stays at 2.9e-3 relative L2 of the CPU forward (tau_cm 1e-2); Q3_K and
   IQ3_S are kernel-gated only (no tiny model of those types). Prefill t/s not measured.
+  **`gated_delta_rule_chunked` state passes 2026-12-13:** steps 4 (v_new) and 5 (q @ S) read the owned state column
+  once per row instead of twice (one fused i loop, two accumulators in their old order), and the chunk-start / output /
+  slot region bases are computed once per chunk / slot instead of per state element (ring mode paid an integer modulo
+  per load and store). Bit-identical: an A/B dump of out, state and slots over VkChunkedGdn.* and
+  VkGdn.RingFormMatchesSlotFormBitwise (real dims, WG 32 / 100, cs 1-64, two-chunk ring, slots) matches the old shader
+  byte for byte; 6 hand mutants (ring start slot, q @ S from kcd, slot base without the head, output = input
+  region, later chunks reading the input, attention without its own row) fail those tests. Prefill t/s not measured.
 - This matters for agent and long-context workloads, but it doesn't affect decode tok/s.
 
 ## Additions from exllamav2 (turboderp-org/exllamav2)
@@ -835,6 +842,9 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
   `--variants gdn-ref` (`HALO_GDN_REG=0`, the old default) for the difference, `--repeat 3`.
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
+- Step 7, `gated_delta_rule_chunked` reads the state column once per row (2026-12-13): default path; prefill t/s and
+  TTFT on a long prompt (time the prefill), and the kernel's ms per layer from `scripts/op_profile.py summary` against
+  the 1.2 ms in the plan.
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers
   lost `ONE_TIME_SUBMIT`, so the default path's baseline is the check that this hint cost nothing.
 - Step 4 slice 2, indexed RoPE table (2026-12-04): default path, so the baseline moves (no per-step host

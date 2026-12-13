@@ -14,9 +14,11 @@
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
-// Steps 4-6 touch only state column c per thread, so in place is safe: each element is read
-// before the same invocation writes it. The first chunk reads the input state region and
-// later chunks read the output region. Every arithmetic step follows the CPU op's order;
+// Steps 4 and 5 run as one pass over the state column per row (each sum keeps its own
+// accumulator and order). Steps 4-6 touch only state column c per thread, so in place is
+// safe: each element is read before the same invocation writes it. The first chunk reads
+// the input state region and later chunks read the output region. Every arithmetic step
+// follows the CPU op's order;
 // only exp, the L2 norm's reduction order and (if `precise` is ignored) contraction differ,
 // which the tests bound. If the pre-pass (gdn_gcheck) flagged a positive g, nothing is written.
 #include "halo_common.glsl"
@@ -109,28 +111,35 @@ float dot8(uint a, uint b, uint n) {
     return r;
 }
 
-// Chunk-start state element e: the input region for the first chunk, the output region
-// after. Ring mode (ADR-001 §5.3): both live in the slab, at modular slot offsets.
-float state_at(bool first, uint e) {
-    if (pc.ring_p != 0u) {
-        const uint state_elems = pc.n_v * pc.d_k * pc.d_v;
-        return first ? state_in[pc.in_off + pc.ring_live * state_elems + e]
-                     : state_out[pc.in_off + ((pc.ring_live + 1u) % pc.ring_p) * state_elems + e];
-    }
-    return first ? state_in[pc.in_off + e] : state_out[pc.out_off + e];
+// Region bases (element offsets), computed once per chunk / slot instead of once per state
+// element: in ring mode each used to cost an integer modulo per load or store.
+uint state_elems() { return pc.n_v * pc.d_k * pc.d_v; }
+
+// The output-state region (the final state; the slab slot (ring_live+1) mod p in ring mode).
+uint out_base() {
+    if (pc.ring_p != 0u) return pc.in_off + ((pc.ring_live + 1u) % pc.ring_p) * state_elems();
+    return pc.out_off;
 }
 
-// The output-state element offset of e (the final-state region; the slab slot
-// (ring_live+1) mod p in ring mode).
-uint out_at(uint e) {
-    if (pc.ring_p != 0u) return pc.in_off + ((pc.ring_live + 1u) % pc.ring_p) * (pc.n_v * pc.d_k * pc.d_v) + e;
-    return pc.out_off + e;
+// The chunk-start state: the input region for the first chunk (read from state_in), the
+// output region after (read from state_out). Ring mode (ADR-001 §5.3): both live in the
+// slab, at modular slot offsets.
+uint start_base(bool first) {
+    if (!first) return out_base();
+    if (pc.ring_p != 0u) return pc.in_off + pc.ring_live * state_elems();
+    return pc.in_off;
 }
 
-// The slot-region element offset of e within logical slot s.
-uint slot_at(uint s, uint e) {
-    if (pc.ring_p != 0u) return pc.in_off + ((pc.ring_live + 1u + s) % pc.ring_p) * (pc.n_v * pc.d_k * pc.d_v) + e;
-    return pc.slots_off + s * (pc.n_v * pc.d_k * pc.d_v) + e;
+// Logical rollback slot s.
+uint slot_base(uint s) {
+    if (pc.ring_p != 0u) return pc.in_off + ((pc.ring_live + 1u + s) % pc.ring_p) * state_elems();
+    return pc.slots_off + s * state_elems();
+}
+
+// Chunk-start state element at absolute offset `at` (= start_base(first) + head + element
+// offset within the head; main() passes `sb + ...`, where sb already includes head).
+float state_at(bool first, uint at) {
+    return first ? state_in[at] : state_out[at];
 }
 
 void main() {
@@ -238,30 +247,34 @@ void main() {
         }
         sync();
         // 4-6, per owned state column c
+        const uint sb = start_base(first) + head;
+        const uint ob = out_base() + head;
         for (uint c = tid; c < dv; c += WG) {
-            for (uint a = 0u; a < len; ++a) {  // 4. v_new
-                precise float tmp = 0.0;
-                for (uint i = 0u; i < dk; ++i) {
-                    precise float p = ws[W + oKCD() + a * dk + i] * state_at(first, head + i * dv + c);
-                    tmp = tmp + p;
-                }
-                precise float vn = ws[W + oNV() + a * dv + c] - tmp;
-                ws[W + oVN() + a * dv + c] = vn;
-            }
-            for (uint a = 0u; a < len; ++a) {  // 5. out
+            // 4 and 5 in one pass over the state column per row a: v_new_a and the out row's
+            // q @ S share each state load (they used to read the column twice). Each sum keeps
+            // its own accumulator and i order, and row a's attention sum only needs v_new_b for
+            // b <= a, which this invocation has written by then: bit-identical results.
+            for (uint a = 0u; a < len; ++a) {
                 const float ea = exp(ws[W + oGC() + a]);
+                precise float tmp = 0.0;
                 precise float acc = 0.0;
                 for (uint i = 0u; i < dk; ++i) {
+                    const float s = state_at(first, sb + i * dv + c);
+                    precise float p = ws[W + oKCD() + a * dk + i] * s;
+                    tmp = tmp + p;
                     precise float qi = ws[W + oQ() + a * dk + i] * ea;
-                    precise float p = qi * state_at(first, head + i * dv + c);
-                    acc = acc + p;
+                    precise float pq = qi * s;
+                    acc = acc + pq;
                 }
-                precise float tmp = 0.0;
+                precise float vn = ws[W + oNV() + a * dv + c] - tmp;  // 4. v_new
+                ws[W + oVN() + a * dv + c] = vn;
+                // 5. out
+                precise float att = 0.0;
                 for (uint b = 0u; b <= a; ++b) {
                     precise float p = ws[W + oAT() + a * cs + b] * ws[W + oVN() + b * dv + c];
-                    tmp = tmp + p;
+                    att = att + p;
                 }
-                precise float r = acc + tmp;
+                precise float r = acc + att;
                 o[pc.o_off + (t0 + a) * pc.o_stride + j * dv + c] = r;
             }
             // 6. slots of this chunk's rows (before the state is overwritten), then the chunk end
@@ -271,6 +284,10 @@ void main() {
                 if (slot >= pc.n_slots && !last) continue;
                 const float ga = ws[W + oGC() + a];
                 const float decay = exp(ga);
+                // Ring slot 0 is the final state's own address (slot 0 = row T-1, the last row of
+                // the last chunk, so `last` holds): one store, not two.
+                const bool to_slot = slot < pc.n_slots && !(pc.ring_p != 0u && slot == 0u);
+                const uint slb = to_slot ? slot_base(slot) + head : 0u;
                 // State rows in tiles of 8: the decay weight exp(ga - gc_b) (sdec) and the
                 // v_new value of column c depend on b only, so each is loaded once per (tile, b)
                 // instead of once per (i, b). Every state element still accumulates its b = 0..a
@@ -291,13 +308,11 @@ void main() {
                     }
                     for (uint l = 0u; l < 8u; ++l) {
                         if (l < nb) {
-                            const uint e = head + (i0 + l) * dv + c;
-                            precise float sd = state_at(first, e) * decay;
+                            const uint e = (i0 + l) * dv + c;
+                            precise float sd = state_at(first, sb + e) * decay;
                             precise float r = sd + upd[l];
-                            // Ring slot 0 is out_at(e) (slot 0 = row T-1, the last row of the
-                            // last chunk, so `last` holds): one store, not two.
-                            if (slot < pc.n_slots && !(pc.ring_p != 0u && slot == 0u)) slots[slot_at(slot, e)] = r;
-                            if (last) state_out[out_at(e)] = r;
+                            if (to_slot) slots[slb + e] = r;
+                            if (last) state_out[ob + e] = r;
                         }
                     }
                 }
