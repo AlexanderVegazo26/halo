@@ -711,6 +711,11 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   To measure item). Bit-identical: the out / state / slot dump over VkChunkedGdn.* + VkGdn.* matches the old shader byte for
   byte (old dump reproducible 2/2); 6 hand mutants (kcd staged from q, q unscaled, row 0 staged, half the row staged,
   v_new from q, exp of row 0) fail those tests. Prefill t/s not measured.
+  **Shared attention row 2026-12-13:** the same staging pass also copies row a's attn[a][0..a] into a 64-float shared
+  array (`sat`, host shared-memory check counts it), so step 5's attention sum reads shared memory instead of
+  a + 1 workspace loads per column; no extra barrier. Bit-identical: the out / state / slot dump over
+  VkChunkedGdn.* + VkGdn.* matches the old shader byte for byte (md5 as the previous slice's); 5 hand mutants
+  (row 0 staged, b < a, staged from ut, no workgroup stride, sat[0] read) fail those tests. Prefill t/s not measured.
 - This matters for agent and long-context workloads, but it doesn't affect decode tok/s.
 
 ## Additions from exllamav2 (turboderp-org/exllamav2)
@@ -851,7 +856,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
 - Step 7, `gated_delta_rule_chunked` reads the state column once per row and stages each row's kcd / scaled q in
-  shared memory (both 2026-12-13): default path; prefill t/s and
+  shared memory, and its attention row too (all 2026-12-13): default path; prefill t/s and
   TTFT on a long prompt (time the prefill), and the kernel's ms per layer from `scripts/op_profile.py summary` against
   the 1.2 ms in the plan.
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers

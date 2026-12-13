@@ -565,10 +565,12 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
     HALO_CHECK(cs >= 1 && cs <= k_gdn_max_chunk, ErrorCode::Kernel, "{}: chunk_size {} not in [1, {}]", op, cs,
                k_gdn_max_chunk);
     // gated_delta_rule_chunked.comp shared memory: q/k tiles (2 * MAX_DK), two WG-wide reduction
-    // arrays and the 64 x 64 decay table (MAX_CS^2, sized for the host cap k_gdn_max_chunk).
+    // arrays, the 64 x 64 decay table (MAX_CS^2, sized for the host cap k_gdn_max_chunk) and
+    // one attention row (MAX_CS).
     HALO_CHECK((2 * std::uint64_t{options_.gdn_max_dk} + 2 * std::uint64_t{wg} +
-                std::uint64_t{k_gdn_max_chunk} * k_gdn_max_chunk) * k_f32 <= info.max_shared_memory,
-               ErrorCode::Kernel, "{}: shared memory ({} bytes) too small for the decay table", op,
+                std::uint64_t{k_gdn_max_chunk} * k_gdn_max_chunk + k_gdn_max_chunk) * k_f32 <=
+                   info.max_shared_memory,
+               ErrorCode::Kernel, "{}: shared memory ({} bytes) too small for the decay table and attention row", op,
                info.max_shared_memory);
     const std::uint64_t ws_bytes = gdn_chunked_workspace_bytes(a, cs);
     const Operand ows = operand(chunked->workspace, 1, ws_bytes, Access::Floats, align, op, "workspace");
