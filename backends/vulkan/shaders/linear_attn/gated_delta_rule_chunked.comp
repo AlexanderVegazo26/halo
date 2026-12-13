@@ -15,7 +15,8 @@
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
 // Steps 4 and 5 run as one pass over the state column per row (each sum keeps its own
-// accumulator and order). Steps 4-6 touch only state column c per thread, so in place is
+// accumulator and order), reading that row's kcd and scaled q from shared memory.
+// Steps 4-6 touch only state column c per thread, so in place is
 // safe: each element is read before the same invocation writes it. The first chunk reads
 // the input state region and later chunks read the output region. Every arithmetic step
 // follows the CPU op's order;
@@ -249,21 +250,30 @@ void main() {
         // 4-6, per owned state column c
         const uint sb = start_base(first) + head;
         const uint ob = out_base() + head;
-        for (uint c = tid; c < dv; c += WG) {
-            // 4 and 5 in one pass over the state column per row a: v_new_a and the out row's
-            // q @ S share each state load (they used to read the column twice). Each sum keeps
-            // its own accumulator and i order, and row a's attention sum only needs v_new_b for
-            // b <= a, which this invocation has written by then: bit-identical results.
-            for (uint a = 0u; a < len; ++a) {
-                const float ea = exp(ws[W + oGC() + a]);
+        // 4 and 5 in one pass over the state column per row a: v_new_a and the out row's q @ S
+        // share each state load. Row a's kcd row and scaled q row (q_a exp(gc_a)) are the same
+        // for every column, so the workgroup stages them once in shared memory (sk / sq, free
+        // after step 1) instead of every invocation reading both from the workspace per state
+        // element (and recomputing the product). The staged qi is the same precise product,
+        // each sum keeps its own accumulator and i order, and row a's attention sum only needs
+        // v_new_b for b <= a, which the same invocation wrote in an earlier row: bit-identical.
+        for (uint a = 0u; a < len; ++a) {
+            sync();  // every invocation is done with the previous row's sk / sq
+            const float ea = exp(ws[W + oGC() + a]);
+            for (uint i = tid; i < dk; i += WG) {
+                sk[i] = ws[W + oKCD() + a * dk + i];
+                precise float qi = ws[W + oQ() + a * dk + i] * ea;
+                sq[i] = qi;
+            }
+            sync();
+            for (uint c = tid; c < dv; c += WG) {
                 precise float tmp = 0.0;
                 precise float acc = 0.0;
                 for (uint i = 0u; i < dk; ++i) {
                     const float s = state_at(first, sb + i * dv + c);
-                    precise float p = ws[W + oKCD() + a * dk + i] * s;
+                    precise float p = sk[i] * s;
                     tmp = tmp + p;
-                    precise float qi = ws[W + oQ() + a * dk + i] * ea;
-                    precise float pq = qi * s;
+                    precise float pq = sq[i] * s;
                     acc = acc + pq;
                 }
                 precise float vn = ws[W + oNV() + a * dv + c] - tmp;  // 4. v_new
@@ -277,6 +287,9 @@ void main() {
                 precise float r = acc + att;
                 o[pc.o_off + (t0 + a) * pc.o_stride + j * dv + c] = r;
             }
+        }
+        // Step 6 reads only this invocation's own column (state and v_new): no barrier needed.
+        for (uint c = tid; c < dv; c += WG) {
             // 6. slots of this chunk's rows (before the state is overwritten), then the chunk end
             for (uint a = 0u; a < len; ++a) {
                 const uint slot = pc.n_tokens - 1u - (t0 + a);
