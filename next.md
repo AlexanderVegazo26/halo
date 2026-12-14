@@ -756,6 +756,16 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   8/10 hand mutants fail the tests (~/.cache/halo-loop/gdnt/mutants.py); survivors: dropping the second barrier (a
   cross-subgroup race the tests can't force) and staging krows instead of nb rows (equivalent: unread rows).
   Prefill t/s not measured.
+  **Step 1's L2 norms in row groups, 2026-12-14:** step 1 ran one full tree reduction per row (with WG 128, 9
+  workgroup barriers per row, 576 per 64-row chunk). It now reduces RG = 4096 / (2 WG) rows at a time (16 at WG 128):
+  each row's q and k partials sit side by side in the decay table `sdec` (free until step 2, so `red_q` / `red_k`
+  are gone and the chunked form needs 2 WG floats less shared memory), and one set of barriers serves the whole
+  group (36 per chunk at WG 128). Without qk_l2norm nothing is reduced and step 1 has no barriers at all. Each row
+  keeps its per-thread partial order and tree order, so the out / state / slot dump over VkChunkedGdn.* + VkGdn.*
+  matches the old shader byte for byte, including new WorkgroupSizes cases at WG 1024 (2-row groups) and without L2 at
+  WG 32 / 100 / 1024. The chunked form now refuses WG > 2048 (one row's partials must fit; above every current
+  device's limit). 8/9 hand mutants fail the tests (~/.cache/halo-loop/gdnr/mutants.py); dropping the group's first
+  barrier survives (a cross-subgroup race the tests can't force). Prefill t/s not measured.
 - This matters for agent and long-context workloads, but it doesn't affect decode tok/s.
 
 ## Additions from exllamav2 (turboderp-org/exllamav2)
@@ -896,7 +906,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
 - Step 7, `gated_delta_rule_chunked` reads the state column once per row and stages each row's kcd / scaled q in
-  shared memory, and its attention row too, step 6's weighted keys per 32-row group and step 3's ut row (all 2026-12-13), and computes step 2's ut and attn dots in one pass over k_b, reading k_b from shared K-row groups (both 2026-12-14): default path; prefill t/s and
+  shared memory, and its attention row too, step 6's weighted keys per 32-row group and step 3's ut row (all 2026-12-13), and computes step 2's ut and attn dots in one pass over k_b, reading k_b from shared K-row groups, and reduces step 1's L2 norms in row groups (all 2026-12-14; the row groups also read each q / k element from the inputs twice instead of once plus a shared-memory reload): default path; prefill t/s and
   TTFT on a long prompt (time the prefill), and the kernel's ms per layer from `scripts/op_profile.py summary` against
   the 1.2 ms in the plan.
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers

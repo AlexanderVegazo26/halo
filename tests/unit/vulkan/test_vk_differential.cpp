@@ -755,11 +755,24 @@ TEST(VkChunkedGdn, MatchesCpuChunkedAcrossShapesAndChunkSizes) {
 TEST(VkChunkedGdn, WorkgroupSizes) {
     // Columns c / indices i are thread-owned with a stride of WG; the L2 tree handles a
     // non-power-of-two WG. d_v = d_k = 128 against WG 32 (4 columns per thread) and 100.
+    // Step 1 reduces rows in groups of 4096 / (2 WG): one group per 64-row chunk at WG 32,
+    // 20 rows (a partial last group) at WG 100, and 2-row groups at WG 1024 (if the device has it);
+    // without qk_l2norm step 1 reduces nothing and has no barriers. The host refuses WG > 2048
+    // (one row's partials in the decay table), above every current device's workgroup limit.
     HALO_VK_CONTEXT_OR_SKIP(ctx);
-    for (const std::uint32_t wg : {32u, 100u}) {
+    for (const std::uint32_t wg : {32u, 100u, 1024u}) {
+        if (wg > ctx->info().max_workgroup_size[0] || wg > ctx->info().max_workgroup_invocations) {
+            std::cout << "[ SKIPPED  ] wg=" << wg << ": above the device's workgroup limits\n";
+            continue;
+        }
         ChunkOpts o;
         o.ops.gdn_workgroup = wg;
         chunked_case(ctx, k_real, 66, o, 110 + wg, "real dims T=66 cs=64 wg=" + std::to_string(wg));
+        ChunkOpts n = o;
+        n.l2 = false;
+        n.q_scale = 0.5f;
+        chunked_case(ctx, k_real, 66, n, 160 + wg, "real dims T=66 cs=64 no-l2 wg=" + std::to_string(wg), false,
+                     QkInput::Prenormalized);
     }
 }
 
@@ -899,7 +912,7 @@ TEST(VkChunkedGdn, Validation) {
         hv::Stream ws2(ctx);  // never submitted: only the recording is checked
         if (dk == 2048) {
             // gdn_impl's shared-memory budget at gdn_max_dk 2049 and the default workgroup 128.
-            const std::uint64_t need = (2 * 2049 + 2 * 128 + 64 * 64 + 64 + 32 * 64) * 4;
+            const std::uint64_t need = (2 * 2049 + 64 * 64 + 64 + 32 * 64) * 4;  // step 1's L2 partials live in the decay table
             if (ctx->info().max_shared_memory < need) {
                 std::cout << "[vk-chunked] d_k=2048 accept case skipped: " << ctx->info().max_shared_memory
                           << " bytes of shared memory < " << need << "\n";

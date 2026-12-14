@@ -124,7 +124,7 @@ Common to all ops:
 ### GATED_DELTANET specifics
 - **State layout** is `[n_v, d_k, d_v]` fp32, d_v fastest (HF layout, the same as the CPU op; ggml stores the transpose).
 - **Chunked form (V4).** `Ops::gated_delta_rule_chunked` evaluates prefill 64 tokens at a time (T = 4096 tested against `cpu::gated_delta_rule_chunked`, both decay bands). It parallelises over value heads only, like the CPU op, so it is correct but not a tuned GPU prefill. The decode op still accepts T > 1 (MTP verify) and runs it serially.
-- **Limits:** `d_k ≤ gdn_max_dk` (default 256; shared memory). `gdn_workgroup` can be any size (32, 96 and 100 tested).
+- **Limits:** `d_k ≤ gdn_max_dk` (default 256; shared memory). `gdn_workgroup` can be any size up to the device limit (32, 96, 100 and 1024 tested); the chunked form also caps it at 2048, because step 1 keeps one row's q and k L2 partials per thread in its 64 × 64 decay table.
 - **S-5 evidence (lavapipe):**
   - **Long trajectory.** Heads (1 key / 2 value) at d_k = d_v = 128. One 4096-row dispatch, then 64 single-row dispatches in place, compared with CPU chunked prefill plus 64 recurrent steps.
     - Worst |vk − cpu| is 1.4e-6 / 1.6e-5 (fast / slow decay) of the linear bound, and 6.3e-5 / 7.0e-4 of the 2×-Model-G random-walk check.

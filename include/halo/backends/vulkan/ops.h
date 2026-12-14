@@ -80,8 +80,9 @@ struct OpsOptions {
     /// Workgroup size of the gemv/matvec kernels; 0 = reduce_workgroup. Small workgroups
     /// (32: one wave, no cross-subgroup step) schedule more rows concurrently.
     std::uint32_t gemv_workgroup = 0;
-    /// Workgroup size of gated_delta_rule_decode (threads map to d_v columns; need not be a
-    /// power of two).
+    /// Workgroup size of gated_delta_rule_decode / _chunked (threads map to d_v columns; need not
+    /// be a power of two). The chunked form refuses more than 2048 (its step 1 keeps the L2
+    /// partials of one or more rows in the 64 x 64 decay table).
     std::uint32_t gdn_workgroup = 128;
     /// Largest d_k gated_delta_rule_decode / _chunked accept (shared-memory q/k tile size); the
     /// chunked form also caps d_k at 2048 (one K row in its shared weighted-key array).

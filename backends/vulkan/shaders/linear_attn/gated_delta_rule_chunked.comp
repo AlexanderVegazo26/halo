@@ -14,6 +14,7 @@
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
+// Step 1 reduces the L2 norms of RG rows at a time (partials in sdec, free until step 2).
 // Step 2 computes ut[a][b] and attn[a][b] (b < a) in one pass over the k_b row (dot8x2),
 // reading k_b from shared memory: the K rows are staged in groups of KROWS (in skw).
 // Step 3 reads row a's ut coefficients from shared memory (staged once per row).
@@ -24,7 +25,7 @@
 // safe: each element is read before the same invocation writes it. The first chunk reads
 // the input state region and later chunks read the output region. Every arithmetic step
 // follows the CPU op's order;
-// only exp, the L2 norm's reduction order and (if `precise` is ignored) contraction differ,
+// only exp, the L2 norm's (per-row tree) reduction order and (if `precise` is ignored) contraction differ,
 // which the tests bound. If the pre-pass (gdn_gcheck) flagged a positive g, nothing is written.
 #include "halo_common.glsl"
 
@@ -67,14 +68,15 @@ layout(push_constant) uniform Push {
 
 shared float sq[MAX_DK];
 shared float sk[MAX_DK];
-shared float red_q[WG];
-shared float red_k[WG];
 // exp(gc_a - gc_b) for b <= a of the current chunk, written once in step 2 and read by step 6
 // (which used to recompute the identical exp per state element). Same dg expression, same exp
 // call, so the values are bit-identical to the recomputation. Host cap: chunk_size <= 64
 // (Ops k_gdn_max_chunk; the host also checks the shared-memory budget).
 const uint MAX_CS = 64u;
 shared float sdec[MAX_CS * MAX_CS];
+// Step 1 uses sdec first, for the L2 reduction partials of RG rows at a time (q and k: 2 x RG x WG
+// floats; host check: WG <= MAX_CS^2 / 2, so RG >= 1).
+const uint RG = (MAX_CS * MAX_CS) / (2u * WG);
 // One row of coefficients: ut[a][0..a) in step 3, then attn[a][0..a] in the step 4/5 pass
 // (see there).
 shared float sat[MAX_CS];
@@ -195,6 +197,8 @@ void main() {
     // Step 2 needs one whole K row in skw (the host refuses larger d_k); fail safe instead of
     // looping forever with zero rows per group (uniform).
     if (pc.d_k > MAX_CS * SKW_ROWS) return;
+    // Step 1 needs one row's q and k partials in sdec (the host refuses larger WG); same fail safe.
+    if (RG == 0u) return;
     const uint tid = gl_LocalInvocationID.x;
     const uint kh = j % pc.n_k;
     const uint dk = pc.d_k;
@@ -209,52 +213,70 @@ void main() {
     for (uint t0 = 0u; t0 < pc.n_tokens; t0 += cs) {
         const uint len = min(cs, pc.n_tokens - t0);
         const bool first = t0 == 0u;
-        // 1. per-row inputs
+        // 1. per-row inputs, in groups of RG rows: the L2 tree reductions of a group's rows run
+        // side by side in sdec (free until step 2: row r's q partials at r * WG, its k partials
+        // at (RG + r) * WG), so the group pays one set of barriers instead of one per row. Each
+        // row keeps its own per-thread partial (same i order) and tree order: bit-identical.
+        // Without qk_l2norm the norms are unused, so nothing is reduced. The raw q / k values
+        // are reloaded from the inputs for the normalized writes (same values as before).
         precise float cum = 0.0;
-        for (uint a = 0u; a < len; ++a) {
-            sync();
-            const uint t = t0 + a;
-            const uint q_row = pc.q_off + t * pc.q_stride + kh * dk;
-            const uint k_row = pc.k_off + t * pc.k_stride + kh * dk;
-            float pq = 0.0;
-            float pk = 0.0;
-            for (uint i = tid; i < dk; i += WG) {
-                const float qa = qin[q_row + i];
-                const float ka = kin[k_row + i];
-                sq[i] = qa;
-                sk[i] = ka;
-                pq += qa * qa;
-                pk += ka * ka;
-            }
-            red_q[tid] = pq;
-            red_k[tid] = pk;
-            sync();
-            for (uint s = p2 / 2u; s > 0u; s >>= 1) {
-                if (tid < s && tid + s < WG) {
-                    red_q[tid] += red_q[tid + s];
-                    red_k[tid] += red_k[tid + s];
+        for (uint a0 = 0u; a0 < len; a0 += RG) {
+            const uint nr = min(RG, len - a0);
+            if (l2) {
+                sync();  // every invocation is done with the previous group's (or chunk's) sdec
+                for (uint r = 0u; r < nr; ++r) {
+                    const uint t = t0 + a0 + r;
+                    const uint q_row = pc.q_off + t * pc.q_stride + kh * dk;
+                    const uint k_row = pc.k_off + t * pc.k_stride + kh * dk;
+                    float pq = 0.0;
+                    float pk = 0.0;
+                    for (uint i = tid; i < dk; i += WG) {
+                        const float qa = qin[q_row + i];
+                        const float ka = kin[k_row + i];
+                        pq += qa * qa;
+                        pk += ka * ka;
+                    }
+                    sdec[r * WG + tid] = pq;
+                    sdec[(RG + r) * WG + tid] = pk;
                 }
                 sync();
+                for (uint s = p2 / 2u; s > 0u; s >>= 1) {
+                    if (tid < s && tid + s < WG) {
+                        for (uint r = 0u; r < nr; ++r) {
+                            sdec[r * WG + tid] += sdec[r * WG + tid + s];
+                            sdec[(RG + r) * WG + tid] += sdec[(RG + r) * WG + tid + s];
+                        }
+                    }
+                    sync();
+                }
             }
-            const float inv_q = l2 ? 1.0 / sqrt(red_q[0] + 1e-6) : 1.0;
-            const float inv_k = l2 ? 1.0 / sqrt(red_k[0] + 1e-6) : 1.0;
-            const float bt = beta[pc.b_off + t * pc.b_stride + j];
-            for (uint i = tid; i < dk; i += WG) {
-                precise float qn = (l2 ? sq[i] * inv_q : sq[i]) * pc.q_scale;
-                precise float kn = l2 ? sk[i] * inv_k : sk[i];
-                precise float kb = kn * bt;
-                ws[W + oQ() + a * dk + i] = qn;
-                ws[W + oK() + a * dk + i] = kn;
-                ws[W + oKB() + a * dk + i] = kb;
-            }
-            const uint vrow = pc.v_off + t * pc.v_stride + j * dv;
-            for (uint c = tid; c < dv; c += WG) {
-                precise float vb = vin[vrow + c] * bt;
-                ws[W + oVB() + a * dv + c] = vb;
-            }
-            if (tid == 0u) {
-                cum = cum + g[pc.g_off + t * pc.g_stride + j];
-                ws[W + oGC() + a] = cum;
+            for (uint r = 0u; r < nr; ++r) {
+                const uint a = a0 + r;
+                const uint t = t0 + a;
+                const uint q_row = pc.q_off + t * pc.q_stride + kh * dk;
+                const uint k_row = pc.k_off + t * pc.k_stride + kh * dk;
+                const float inv_q = l2 ? 1.0 / sqrt(sdec[r * WG] + 1e-6) : 1.0;
+                const float inv_k = l2 ? 1.0 / sqrt(sdec[(RG + r) * WG] + 1e-6) : 1.0;
+                const float bt = beta[pc.b_off + t * pc.b_stride + j];
+                for (uint i = tid; i < dk; i += WG) {
+                    const float qa = qin[q_row + i];
+                    const float ka = kin[k_row + i];
+                    precise float qn = (l2 ? qa * inv_q : qa) * pc.q_scale;
+                    precise float kn = l2 ? ka * inv_k : ka;
+                    precise float kb = kn * bt;
+                    ws[W + oQ() + a * dk + i] = qn;
+                    ws[W + oK() + a * dk + i] = kn;
+                    ws[W + oKB() + a * dk + i] = kb;
+                }
+                const uint vrow = pc.v_off + t * pc.v_stride + j * dv;
+                for (uint c = tid; c < dv; c += WG) {
+                    precise float vb = vin[vrow + c] * bt;
+                    ws[W + oVB() + a * dv + c] = vb;
+                }
+                if (tid == 0u) {
+                    cum = cum + g[pc.g_off + t * pc.g_stride + j];
+                    ws[W + oGC() + a] = cum;
+                }
             }
         }
         sync();
@@ -328,8 +350,8 @@ void main() {
         const uint ob = out_base() + head;
         // 4 and 5 in one pass over the state column per row a: v_new_a and the out row's q @ S
         // share each state load. Row a's kcd row and scaled q row (q_a exp(gc_a)) are the same
-        // for every column, so the workgroup stages them once in shared memory (sk / sq, free
-        // after step 1) instead of every invocation reading both from the workspace per state
+        // for every column, so the workgroup stages them once in shared memory (sk / sq, used
+        // only by this pass) instead of every invocation reading both from the workspace per state
         // element (and recomputing the product). The staged qi is the same precise product,
         // each sum keeps its own accumulator and i order, and row a's attention sum only needs
         // v_new_b for b <= a, which the same invocation wrote in an earlier row: bit-identical.
