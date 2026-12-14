@@ -14,6 +14,7 @@
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
+// Step 2 computes ut[a][b] and attn[a][b] (b < a) in one pass over the k_b row (dot8x2).
 // Step 3 reads row a's ut coefficients from shared memory (staged once per row).
 // Steps 4 and 5 run as one pass over the state column per row (each sum keeps its own
 // accumulator and order), reading that row's kcd, scaled q and attn row from shared memory.
@@ -121,6 +122,39 @@ float dot8(uint a, uint b, uint n) {
     return r;
 }
 
+// dot8(x, b, n) and dot8(y, b, n) in one pass: each element of row b is loaded once and
+// feeds both sums. Each sum keeps its own accumulators, lane order and tail, so both results
+// are bit-identical to two separate dot8 calls.
+void dot8x2(uint x, uint y, uint b, uint n, out float rx, out float ry) {
+    precise float ax[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    precise float ay[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    uint i = 0u;
+    for (; i + 8u <= n; i += 8u) {
+        for (uint l = 0u; l < 8u; ++l) {
+            const float kb = ws[b + i + l];
+            precise float px = ws[x + i + l] * kb;
+            ax[l] = ax[l] + px;
+            precise float py = ws[y + i + l] * kb;
+            ay[l] = ay[l] + py;
+        }
+    }
+    precise float tx = 0.0;
+    precise float ty = 0.0;
+    for (; i < n; ++i) {
+        const float kb = ws[b + i];
+        precise float px = ws[x + i] * kb;
+        tx = tx + px;
+        precise float py = ws[y + i] * kb;
+        ty = ty + py;
+    }
+    precise float sx = ((ax[0] + ax[4]) + (ax[1] + ax[5])) + ((ax[2] + ax[6]) + (ax[3] + ax[7]));
+    precise float sy = ((ay[0] + ay[4]) + (ay[1] + ay[5])) + ((ay[2] + ay[6]) + (ay[3] + ay[7]));
+    precise float fx = sx + tx;
+    precise float fy = sy + ty;
+    rx = fx;
+    ry = fy;
+}
+
 // Region bases (element offsets), computed once per chunk / slot instead of once per state
 // element: in ring mode each used to cost an integer modulo per load or store.
 uint state_elems() { return pc.n_v * pc.d_k * pc.d_v; }
@@ -219,7 +253,8 @@ void main() {
             }
         }
         sync();
-        // 2. ut (b < a) and attn (b <= a)
+        // 2. ut (b < a) and attn (b <= a). Below the diagonal both dots run over the same k_b
+        // row, so one dot8x2 pass loads it once for both (bit-identical to two dot8 calls).
         for (uint idx = tid; idx < len * len; idx += WG) {
             const uint a = idx / len;
             const uint b = idx % len;
@@ -227,11 +262,16 @@ void main() {
             precise float dg = ws[W + oGC() + a] - ws[W + oGC() + b];
             const float dec = exp(dg);
             sdec[a * cs + b] = dec;
+            float dq;
             if (b < a) {
-                precise float u = dot8(W + oKB() + a * dk, W + oK() + b * dk, dk) * dec;
+                float dkb;
+                dot8x2(W + oKB() + a * dk, W + oQ() + a * dk, W + oK() + b * dk, dk, dkb, dq);
+                precise float u = dkb * dec;
                 ws[W + oUT() + a * cs + b] = u;
+            } else {
+                dq = dot8(W + oQ() + a * dk, W + oK() + b * dk, dk);
             }
-            precise float at = dot8(W + oQ() + a * dk, W + oK() + b * dk, dk) * dec;
+            precise float at = dq * dec;
             ws[W + oAT() + a * cs + b] = at;
         }
         sync();

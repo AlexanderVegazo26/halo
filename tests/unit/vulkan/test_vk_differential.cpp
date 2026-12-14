@@ -742,6 +742,9 @@ TEST(VkChunkedGdn, MatchesCpuChunkedAcrossShapesAndChunkSizes) {
     chunked_case(ctx, k_small, 40, {.chunk = 16, .l2 = false, .q_scale = 0.5f}, 107, "small T=40 cs=16 no-l2 qs=0.5",
                  false, QkInput::Prenormalized);
     chunked_case(ctx, k_small, 40, {.chunk = 16, .q_scale = 0.3f}, 108, "small T=40 cs=16 l2 qs=0.3");
+    // d_k = 13: the step 2 dots (8-lane body + scalar tail) and the step 6 tiles of 8 rows end
+    // part-way; every other case has d_k a multiple of 8.
+    chunked_case(ctx, GdnCase{6, 2, 13, 8}, 23, {.chunk = 4}, 109, "d_k=13 T=23 cs=4 (dot tail)");
 }
 
 TEST(VkChunkedGdn, WorkgroupSizes) {
