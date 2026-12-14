@@ -745,6 +745,11 @@ TEST(VkChunkedGdn, MatchesCpuChunkedAcrossShapesAndChunkSizes) {
     // d_k = 13: the step 2 dots (8-lane body + scalar tail) and the step 6 tiles of 8 rows end
     // part-way; every other case has d_k a multiple of 8.
     chunked_case(ctx, GdnCase{6, 2, 13, 8}, 23, {.chunk = 4}, 109, "d_k=13 T=23 cs=4 (dot tail)");
+    // d_k = 256 (gdn_max_dk): step 2 stages 8 K rows per group, so a 44-row chunk takes five
+    // full groups and a partial one, and the 6-row second chunk one partial group.
+    chunked_case(ctx, GdnCase{6, 2, 256, 8}, 50, {.chunk = 44}, 151, "d_k=256 T=50 cs=44 (K-row groups)");
+    // d_k = 200 does not divide the 2048-float array: 10 rows per group (2000 floats staged).
+    chunked_case(ctx, GdnCase{6, 2, 200, 8}, 50, {.chunk = 44}, 152, "d_k=200 T=50 cs=44 (uneven K-row groups)");
 }
 
 TEST(VkChunkedGdn, WorkgroupSizes) {
@@ -870,4 +875,41 @@ TEST(VkChunkedGdn, Validation) {
     EXPECT_THROW(ops.gated_delta_rule_chunked(s, a), halo::Error) << "no status";
     EXPECT_EQ(s.dispatch_count(), before) << "a rejected call recorded work";
     s.submit_and_wait();
+
+    // Step 2 stages whole K rows in the 64 x 32-float weighted-key array: with gdn_max_dk raised,
+    // d_k = 2048 (one row) is accepted and 2049 refused (no K row fits; the shader would loop forever).
+    hv::Ops wide(ctx, hv::OpsOptions{.gdn_max_dk = 2049});
+    for (const std::uint32_t dk : {2048u, 2049u}) {
+        const GdnCase cw{1, 1, dk, 1};
+        hv::Buffer wq = hv::Buffer::create(ctx, cw.qk_cols() * 4, hv::MemoryUsage::DeviceLocal);
+        hv::Buffer wk = hv::Buffer::create(ctx, cw.qk_cols() * 4, hv::MemoryUsage::DeviceLocal);
+        hv::Buffer wst = hv::Buffer::create(ctx, cw.state_n() * 4, hv::MemoryUsage::DeviceLocal);
+        hv::GdnChunkedArgs w = base();
+        w.gdn.q = wq;
+        w.gdn.k = wk;
+        w.gdn.state = wst;
+        w.gdn.n_v = cw.n_v;
+        w.gdn.n_k = cw.n_k;
+        w.gdn.d_k = cw.d_k;
+        w.gdn.d_v = cw.d_v;
+        w.gdn.n_tokens = 1;
+        w.chunk_size = 1;
+        hv::Buffer wws = hv::Buffer::create(ctx, hv::gdn_chunked_workspace_bytes(w.gdn, 1), hv::MemoryUsage::DeviceLocal);
+        w.workspace = wws;
+        hv::Stream ws2(ctx);  // never submitted: only the recording is checked
+        if (dk == 2048) {
+            // gdn_impl's shared-memory budget at gdn_max_dk 2049 and the default workgroup 128.
+            const std::uint64_t need = (2 * 2049 + 2 * 128 + 64 * 64 + 64 + 32 * 64) * 4;
+            if (ctx->info().max_shared_memory < need) {
+                std::cout << "[vk-chunked] d_k=2048 accept case skipped: " << ctx->info().max_shared_memory
+                          << " bytes of shared memory < " << need << "\n";
+                continue;
+            }
+            EXPECT_NO_THROW(wide.gated_delta_rule_chunked(ws2, w)) << "d_k " << dk;
+            EXPECT_GT(ws2.dispatch_count(), 0u) << "d_k " << dk << " recorded nothing";
+        } else {
+            EXPECT_THROW(wide.gated_delta_rule_chunked(ws2, w), halo::Error) << "d_k " << dk;
+            EXPECT_EQ(ws2.dispatch_count(), 0u) << "d_k " << dk << ": a rejected call recorded work";
+        }
+    }
 }

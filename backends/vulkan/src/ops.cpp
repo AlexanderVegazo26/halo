@@ -67,6 +67,8 @@ std::uint32_t gdn_dv_tile_env() {
 }
 // Largest chunk of the chunked GDN (the HIP backend's cap too; qwen35 prefill uses 64).
 constexpr std::uint32_t k_gdn_max_chunk = 64;
+// SKW_ROWS of gated_delta_rule_chunked.comp: its weighted-key array holds k_gdn_max_chunk x this many floats.
+constexpr std::uint32_t k_gdn_skw_rows = 32;
 
 }  // namespace
 
@@ -564,12 +566,15 @@ void Ops::gdn_impl(Stream& stream, const GdnDecodeArgs& a, const GdnChunkedArgs*
     const std::uint32_t cs = chunked->chunk_size;
     HALO_CHECK(cs >= 1 && cs <= k_gdn_max_chunk, ErrorCode::Kernel, "{}: chunk_size {} not in [1, {}]", op, cs,
                k_gdn_max_chunk);
+    // Step 2 stages whole K rows in the weighted-key array (MAX_CS x SKW_ROWS floats): at least one must fit.
+    HALO_CHECK(a.d_k <= k_gdn_skw_rows * k_gdn_max_chunk, ErrorCode::Kernel,
+               "{}: d_k={} > {} (one K row in shared memory)", op, a.d_k, k_gdn_skw_rows * k_gdn_max_chunk);
     // gated_delta_rule_chunked.comp shared memory: q/k tiles (2 * MAX_DK), two WG-wide reduction
     // arrays, the 64 x 64 decay table (MAX_CS^2, sized for the host cap k_gdn_max_chunk),
     // one coefficient row (MAX_CS: step 3's ut row, then step 4/5's attention row), and step 6's
-    // weighted-key group (MAX_CS x SKW_ROWS = 32).
+    // weighted-key group (MAX_CS x SKW_ROWS = 32), which step 2 first uses for its K-row groups.
     HALO_CHECK((2 * std::uint64_t{options_.gdn_max_dk} + 2 * std::uint64_t{wg} +
-                std::uint64_t{k_gdn_max_chunk} * k_gdn_max_chunk + k_gdn_max_chunk + 32 * k_gdn_max_chunk) *
+                std::uint64_t{k_gdn_max_chunk} * k_gdn_max_chunk + k_gdn_max_chunk + k_gdn_skw_rows * k_gdn_max_chunk) *
                        k_f32 <=
                    info.max_shared_memory,
                ErrorCode::Kernel,

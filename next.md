@@ -746,6 +746,16 @@ The run was 44 forwards: 1 prefill, 15 verify (R=3) and 28 MTP drafts. That come
   and a reordered lane sum) only reorder rounding inside the CPU tolerance and are caught by the A/B dump. Staging
   K rows in shared memory (the rest of the step 2 idea) still needs tiling: 64 x 256 floats don't fit beside sdec.
   Prefill t/s not measured.
+  **Shared K rows in step 2, 2026-12-14:** every (a, b) pair read the k_b row from the workspace. The workgroup now
+  stages the chunk's K rows in groups of 2048 / d_k rows (16 at d_k 128, 8 at 256) in step 6's weighted-key array
+  (`skw`, free until step 6: no new shared memory) and computes the pairs of each group, so the dots read k_b from
+  shared memory; one barrier pair per group (the first group reuses step 1's). Same values and lane order: the out /
+  state / slot dump over VkChunkedGdn.* + VkGdn.* matches the old shader byte for byte, including two new cases
+  (d_k 256 with five full groups and a partial one, d_k 200 whose groups don't fill the array). The chunked form now
+  caps d_k at 2048 (one K row in `skw`; the host refuses more, and the shader returns before looping if it gets it).
+  8/10 hand mutants fail the tests (~/.cache/halo-loop/gdnt/mutants.py); survivors: dropping the second barrier (a
+  cross-subgroup race the tests can't force) and staging krows instead of nb rows (equivalent: unread rows).
+  Prefill t/s not measured.
 - This matters for agent and long-context workloads, but it doesn't affect decode tok/s.
 
 ## Additions from exllamav2 (turboderp-org/exllamav2)
@@ -886,7 +896,7 @@ from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every
 - Step 7, `HALO_COOPMAT=1` prefill GEMM over every SWAR type (2026-12-03: IQ4_XS / IQ4_NL / Q3_K / IQ3_S added): prefill
   t/s and TTFT on a long prompt with and without it (`scripts/bench_decode.py` reports decode only: time the prefill).
 - Step 7, `gated_delta_rule_chunked` reads the state column once per row and stages each row's kcd / scaled q in
-  shared memory, and its attention row too, step 6's weighted keys per 32-row group and step 3's ut row (all 2026-12-13), and computes step 2's ut and attn dots in one pass over k_b (2026-12-14): default path; prefill t/s and
+  shared memory, and its attention row too, step 6's weighted keys per 32-row group and step 3's ut row (all 2026-12-13), and computes step 2's ut and attn dots in one pass over k_b, reading k_b from shared K-row groups (both 2026-12-14): default path; prefill t/s and
   TTFT on a long prompt (time the prefill), and the kernel's ms per layer from `scripts/op_profile.py summary` against
   the 1.2 ms in the plan.
 - Step 4, `Stream::replay()` (2026-12-04): nothing to measure yet (no forward replays until slice 3); command buffers

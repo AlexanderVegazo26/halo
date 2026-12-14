@@ -83,7 +83,8 @@ struct OpsOptions {
     /// Workgroup size of gated_delta_rule_decode (threads map to d_v columns; need not be a
     /// power of two).
     std::uint32_t gdn_workgroup = 128;
-    /// Largest d_k gated_delta_rule_decode accepts (shared-memory q/k tile size).
+    /// Largest d_k gated_delta_rule_decode / _chunked accept (shared-memory q/k tile size); the
+    /// chunked form also caps d_k at 2048 (one K row in its shared weighted-key array).
     std::uint32_t gdn_max_dk = 256;
     /// Workgroup size of attention (power of two, 32..1024): keys per tile, and each thread
     /// accumulates head_dim / attention_workgroup (<= 4) output elements.
@@ -472,6 +473,7 @@ inline constexpr std::uint32_t k_status_positive_g = 1u;
 /// op's order; exp, the L2-norm reduction order and contraction differ, so the result is
 /// bounded against the CPU op, not bitwise (test_vk_chunked.cpp).
 ///  - chunk_size: 1..64 (qwen35 prefill uses 64).
+///  - d_k: <= gdn_max_dk and <= 2048 (step 2 stages whole K rows in shared memory).
 ///  - workspace: >= gdn_chunked_workspace_bytes(gdn, chunk_size) (per-head scratch).
 ///  - status: zeroed by the op; a g that is not <= 0 sets k_status_positive_g and then out,
 ///    state and slots are left untouched (the op writes nothing).

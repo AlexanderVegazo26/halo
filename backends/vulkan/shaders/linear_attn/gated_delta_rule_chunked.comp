@@ -14,7 +14,8 @@
 //   6. Rollback slots and the chunk-end state S_a = S exp(gc_a) + sum_{b<=a}
 //      (k_b exp(gc_a - gc_b))^T v_new_b, element by element in the CPU's order (in ring
 //      mode slot 0 is the final state's own address, so it is written once).
-// Step 2 computes ut[a][b] and attn[a][b] (b < a) in one pass over the k_b row (dot8x2).
+// Step 2 computes ut[a][b] and attn[a][b] (b < a) in one pass over the k_b row (dot8x2),
+// reading k_b from shared memory: the K rows are staged in groups of KROWS (in skw).
 // Step 3 reads row a's ut coefficients from shared memory (staged once per row).
 // Steps 4 and 5 run as one pass over the state column per row (each sum keeps its own
 // accumulator and order), reading that row's kcd, scaled q and attn row from shared memory.
@@ -78,7 +79,8 @@ shared float sdec[MAX_CS * MAX_CS];
 // (see there).
 shared float sat[MAX_CS];
 // Step 6's weighted keys k_b[g0 + r] exp(gc_a - gc_b) of one group of SKW_ROWS state rows,
-// b <= a (host check: MAX_CS x SKW_ROWS floats).
+// b <= a (host check: MAX_CS x SKW_ROWS floats). Step 2 uses the same array first, for a group
+// of KROWS whole K rows (host check: d_k <= MAX_CS x SKW_ROWS, so KROWS >= 1).
 const uint SKW_ROWS = 32u;
 shared float skw[MAX_CS * SKW_ROWS];
 
@@ -102,19 +104,19 @@ void sync() {
     barrier();
 }
 
-// cpu::detail::dot over two workspace rows.
+// cpu::detail::dot of workspace row a with the K row staged at skw[b].
 float dot8(uint a, uint b, uint n) {
     precise float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     uint i = 0u;
     for (; i + 8u <= n; i += 8u) {
         for (uint l = 0u; l < 8u; ++l) {
-            precise float p = ws[a + i + l] * ws[b + i + l];
+            precise float p = ws[a + i + l] * skw[b + i + l];
             acc[l] = acc[l] + p;
         }
     }
     precise float tail = 0.0;
     for (; i < n; ++i) {
-        precise float p = ws[a + i] * ws[b + i];
+        precise float p = ws[a + i] * skw[b + i];
         tail = tail + p;
     }
     precise float s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
@@ -122,8 +124,8 @@ float dot8(uint a, uint b, uint n) {
     return r;
 }
 
-// dot8(x, b, n) and dot8(y, b, n) in one pass: each element of row b is loaded once and
-// feeds both sums. Each sum keeps its own accumulators, lane order and tail, so both results
+// dot8(x, b, n) and dot8(y, b, n) in one pass: each element of the staged K row b is loaded
+// once and feeds both sums. Each sum keeps its own accumulators, lane order and tail, so both results
 // are bit-identical to two separate dot8 calls.
 void dot8x2(uint x, uint y, uint b, uint n, out float rx, out float ry) {
     precise float ax[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -131,7 +133,7 @@ void dot8x2(uint x, uint y, uint b, uint n, out float rx, out float ry) {
     uint i = 0u;
     for (; i + 8u <= n; i += 8u) {
         for (uint l = 0u; l < 8u; ++l) {
-            const float kb = ws[b + i + l];
+            const float kb = skw[b + i + l];
             precise float px = ws[x + i + l] * kb;
             ax[l] = ax[l] + px;
             precise float py = ws[y + i + l] * kb;
@@ -141,7 +143,7 @@ void dot8x2(uint x, uint y, uint b, uint n, out float rx, out float ry) {
     precise float tx = 0.0;
     precise float ty = 0.0;
     for (; i < n; ++i) {
-        const float kb = ws[b + i];
+        const float kb = skw[b + i];
         precise float px = ws[x + i] * kb;
         tx = tx + px;
         precise float py = ws[y + i] * kb;
@@ -190,6 +192,9 @@ void main() {
     const uint j = halo_group_id();
     if (j >= pc.n_v) return;
     if (st[pc.st_off] != 0u) return;  // a positive g somewhere: write nothing (uniform)
+    // Step 2 needs one whole K row in skw (the host refuses larger d_k); fail safe instead of
+    // looping forever with zero rows per group (uniform).
+    if (pc.d_k > MAX_CS * SKW_ROWS) return;
     const uint tid = gl_LocalInvocationID.x;
     const uint kh = j % pc.n_k;
     const uint dk = pc.d_k;
@@ -255,24 +260,37 @@ void main() {
         sync();
         // 2. ut (b < a) and attn (b <= a). Below the diagonal both dots run over the same k_b
         // row, so one dot8x2 pass loads it once for both (bit-identical to two dot8 calls).
-        for (uint idx = tid; idx < len * len; idx += WG) {
-            const uint a = idx / len;
-            const uint b = idx % len;
-            if (b > a) continue;
-            precise float dg = ws[W + oGC() + a] - ws[W + oGC() + b];
-            const float dec = exp(dg);
-            sdec[a * cs + b] = dec;
-            float dq;
-            if (b < a) {
-                float dkb;
-                dot8x2(W + oKB() + a * dk, W + oQ() + a * dk, W + oK() + b * dk, dk, dkb, dq);
-                precise float u = dkb * dec;
-                ws[W + oUT() + a * cs + b] = u;
-            } else {
-                dq = dot8(W + oQ() + a * dk, W + oK() + b * dk, dk);
+        // Every pair (a, b) reads k_b, so the workgroup stages KROWS K rows at a time in skw (free
+        // until step 6) and computes the pairs of those b; the dots read k_b from shared memory
+        // instead of the workspace. Same values and lane order per pair: bit-identical. The groups
+        // and len are uniform, so the barriers are too; the first group follows step 1's sync.
+        const uint krows = (MAX_CS * SKW_ROWS) / dk;
+        for (uint b0 = 0u; b0 < len; b0 += krows) {
+            const uint nb = min(krows, len - b0);
+            if (b0 > 0u) sync();  // every invocation is done with the previous group's rows
+            for (uint e = tid; e < nb * dk; e += WG) skw[e] = ws[W + oK() + b0 * dk + e];
+            sync();
+            // Pairs (a, b) of this group: a in [b0, len), b in [b0, b0 + nb), b <= a.
+            for (uint idx = tid; idx < (len - b0) * nb; idx += WG) {
+                const uint a = b0 + idx / nb;
+                const uint b = b0 + idx % nb;
+                if (b > a) continue;
+                const uint kr = (b - b0) * dk;  // row b in skw
+                precise float dg = ws[W + oGC() + a] - ws[W + oGC() + b];
+                const float dec = exp(dg);
+                sdec[a * cs + b] = dec;
+                float dq;
+                if (b < a) {
+                    float dkb;
+                    dot8x2(W + oKB() + a * dk, W + oQ() + a * dk, kr, dk, dkb, dq);
+                    precise float u = dkb * dec;
+                    ws[W + oUT() + a * cs + b] = u;
+                } else {
+                    dq = dot8(W + oQ() + a * dk, kr, dk);
+                }
+                precise float at = dq * dec;
+                ws[W + oAT() + a * cs + b] = at;
             }
-            precise float at = dq * dec;
-            ws[W + oAT() + a * cs + b] = at;
         }
         sync();
         // 3. forward substitution (thread-owned columns c and indices i). Row a's ut[a][0..a) is
