@@ -105,7 +105,7 @@ TEST(TestUtil, BitwiseComparesBitPatternsAndNamesTheFirstDifferingFloat) {
     b[4] = 5.0f;
     const ::testing::AssertionResult diff = bitwise(a, b);
     EXPECT_FALSE(diff) << "+0 vs -0 and 4 vs 5 must fail the bitwise gate";
-    EXPECT_EQ(std::string(diff.message()), "2 of 5 floats differ; first at [1]: 0 (0x00000000) vs -0 (0x80000000)");
+    EXPECT_EQ(std::string(diff.message()), "2 of 5 floats differ; first at [1]: 0 (0x00000000) vs -0 (0x80000000); last at [4]; zeros 1 vs 1, non-finite 1 vs 1");
 
     std::vector<float> c = a;
     c[2] = -nan;  // a NaN with the sign bit set: unequal bits even though both are NaN
@@ -119,6 +119,30 @@ TEST(TestUtil, BitwiseComparesBitPatternsAndNamesTheFirstDifferingFloat) {
     EXPECT_FALSE(bitwise(a.data() + 3, b.data() + 3, 2)) << "pointer form over a row with 4 vs 5";
 }
 
+// Q-0086: the GPU gate's bitwise flakes give wholly wrong outputs (relative L2 ~1, some exactly 1). The failure
+// message must show the shape of such a diff from the log alone: where it ends, and whether a side is all zeros
+// or holds NaN / Inf, since the flake does not reproduce on demand.
+TEST(TestUtil, BitwiseFailureCountsZerosAndNonFiniteFloatsOfEachSide) {
+    using halo::test::bitwise;
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> want{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::vector<float> zeroed(6, 0.0f);
+    const ::testing::AssertionResult all_zero = bitwise(zeroed, want);
+    EXPECT_FALSE(all_zero) << "an all-zero output must fail against a non-zero one";
+    EXPECT_EQ(std::string(all_zero.message()),
+              "6 of 6 floats differ; first at [0]: 0 (0x00000000) vs 1 (0x3f800000); last at [5]; zeros 6 vs 0, non-finite 0 vs 0")
+        << "the message must say the first side is all zeros and the diff spans the whole array";
+
+    std::vector<float> tail = want;
+    tail[3] = std::numeric_limits<float>::quiet_NaN();
+    tail[4] = -inf;
+    const ::testing::AssertionResult partial = bitwise(want, tail);
+    EXPECT_FALSE(partial);
+    EXPECT_EQ(std::string(partial.message()),
+              "2 of 6 floats differ; first at [3]: 4 (0x40800000) vs nan (0x7fc00000); last at [4]; zeros 0 vs 0, non-finite 0 vs 2")
+        << "the message must bound the diff to [3, 4] and count the second side's NaN and -Inf";
+}
+
 TEST(TestUtil, BitwiseWithANamePrefixesOnlyAFailure) {
     using halo::test::bitwise;
     const std::vector<float> a{1.0f, 2.0f};
@@ -128,5 +152,5 @@ TEST(TestUtil, BitwiseWithANamePrefixesOnlyAFailure) {
     EXPECT_EQ(std::string(same.message()), "all 2 floats bit-identical");
     const ::testing::AssertionResult diff = bitwise(a, b, "logits of seq 1");
     EXPECT_FALSE(diff) << "2 vs 2.5 must fail";
-    EXPECT_EQ(std::string(diff.message()), "logits of seq 1: 1 of 2 floats differ; first at [1]: 2 (0x40000000) vs 2.5 (0x40200000)");
+    EXPECT_EQ(std::string(diff.message()), "logits of seq 1: 1 of 2 floats differ; first at [1]: 2 (0x40000000) vs 2.5 (0x40200000); last at [1]; zeros 0 vs 0, non-finite 0 vs 0");
 }

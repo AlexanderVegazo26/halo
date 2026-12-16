@@ -54,6 +54,7 @@
 namespace hb = halo::backend;
 namespace hm = halo::models;
 using halo::kv_cache::KvPool;
+using halo::test::bitwise;
 using halo::test::TestSeq;
 using halo::vulkan::test::op_timings_profile;
 using halo::vulkan::test::Profile;
@@ -535,9 +536,9 @@ TEST(VulkanCoopmatGate, ModelsWithoutCoopmatTypeGemvsAreBitwiseUnchanged) {
     const hm::StepResult a = prefill70(cm, c.path), b = prefill70(mv, c.path);
     ASSERT_EQ(a.seqs.size(), 1u);
     ASSERT_EQ(b.seqs.size(), 1u);
-    EXPECT_TRUE(a.seqs[0].hidden == b.seqs[0].hidden) << c.file << ": coopmat on changed the prefill hidden";
-    EXPECT_TRUE(a.seqs[0].logits == b.seqs[0].logits) << c.file << ": coopmat on changed the prefill logits";
-    EXPECT_TRUE(cm.kv_pool->read_all() == mv.kv_pool->read_all()) << c.file << ": coopmat on changed the trunk KV";
+    EXPECT_TRUE(bitwise(a.seqs[0].hidden, b.seqs[0].hidden, c.file + ": coopmat on changed the prefill hidden"));
+    EXPECT_TRUE(bitwise(a.seqs[0].logits, b.seqs[0].logits, c.file + ": coopmat on changed the prefill logits"));
+    EXPECT_TRUE(bitwise(cm.kv_pool->read_all(), mv.kv_pool->read_all(), c.file + ": coopmat on changed the trunk KV"));
 }
 
 // next.md step 4 (per-dispatch CPU cost) at model level: ContextOptions::push_descriptors only changes how a
@@ -561,11 +562,22 @@ TEST(VulkanPushDescriptors, PrefillIsBitwiseTheDescriptorSetPrefill) {
         const hm::StepResult a = prefill70(pd, c.path), b = prefill70(ds, c.path);
         ASSERT_EQ(a.seqs.size(), 1u);
         ASSERT_EQ(b.seqs.size(), 1u);
-        EXPECT_TRUE(a.seqs[0].hidden == b.seqs[0].hidden)
-            << c.file << ": push descriptors changed the prefill hidden (rel L2 " << rel_l2(a.seqs[0].hidden, b.seqs[0].hidden) << ")";
-        EXPECT_TRUE(a.seqs[0].logits == b.seqs[0].logits)
-            << c.file << ": push descriptors changed the prefill logits (rel L2 " << rel_l2(a.seqs[0].logits, b.seqs[0].logits) << ")";
-        EXPECT_TRUE(pd.kv_pool->read_all() == ds.kv_pool->read_all()) << c.file << ": push descriptors changed the trunk KV";
+        const auto hidden = bitwise(a.seqs[0].hidden, b.seqs[0].hidden), logits = bitwise(a.seqs[0].logits, b.seqs[0].logits);
+        EXPECT_TRUE(hidden) << c.file << ": push descriptors changed the prefill hidden (rel L2 "
+                            << rel_l2(a.seqs[0].hidden, b.seqs[0].hidden) << "): push vs set " << hidden.message();
+        EXPECT_TRUE(logits) << c.file << ": push descriptors changed the prefill logits (rel L2 "
+                            << rel_l2(a.seqs[0].logits, b.seqs[0].logits) << "): push vs set " << logits.message();
+        EXPECT_TRUE(bitwise(pd.kv_pool->read_all(), ds.kv_pool->read_all(), c.file + ": push descriptors changed the trunk KV (push vs set)"));
+        if (!hidden || !logits) {
+            // Q-0086: which side went wrong? Both GPU paths should sit within k_tau of the CPU forward; the one
+            // that does not is the broken run (a flake rerun can not tell, it usually passes).
+            Side cpu(hb::make_cpu_backend(nullptr), *nm);
+            const hm::StepResult r = prefill70(cpu, c.path);
+            ADD_FAILURE() << c.file << ": vs the CPU prefill (tau " << k_tau << "): push hidden rel L2 "
+                          << rel_l2(a.seqs[0].hidden, r.seqs[0].hidden) << ", logits " << rel_l2(a.seqs[0].logits, r.seqs[0].logits)
+                          << "; set hidden " << rel_l2(b.seqs[0].hidden, r.seqs[0].hidden) << ", logits "
+                          << rel_l2(b.seqs[0].logits, r.seqs[0].logits);
+        }
     }
 }
 
@@ -687,11 +699,13 @@ TEST(VulkanCoopmatGate, VerifyRowsOfABatchedForwardAreBitwiseTheSameVerifyAlone)
         ASSERT_EQ(b.hidden.size(), a.hidden.size());
         ASSERT_EQ(b.logits.size(), a.logits.size());
         ASSERT_EQ(b.argmax.size(), a.argmax.size());
-        EXPECT_TRUE(b.hidden == a.hidden) << c.file << " seq " << i << ": the " << n_seq * k_rows
-                                          << "-row batched verify's hidden rows differ from the same verify alone (relative L2 "
-                                          << rel_l2(b.hidden, a.hidden) << "): a decode / verify forward took the coopmat GEMM";
-        EXPECT_TRUE(b.logits == a.logits) << c.file << " seq " << i << ": batched verify logits differ from the verify alone "
-                                          << "(relative L2 " << rel_l2(b.logits, a.logits) << ")";
+        EXPECT_TRUE(bitwise(b.hidden, a.hidden,
+                            c.file + " seq " + std::to_string(i) + ": the " + std::to_string(n_seq * k_rows) +
+                                "-row batched verify's hidden rows differ from the same verify alone (relative L2 " +
+                                std::to_string(rel_l2(b.hidden, a.hidden)) + "; a decode / verify forward took the coopmat GEMM?)"));
+        EXPECT_TRUE(bitwise(b.logits, a.logits,
+                            c.file + " seq " + std::to_string(i) + ": batched verify logits differ from the verify alone (relative L2 " +
+                                std::to_string(rel_l2(b.logits, a.logits)) + ")"));
         for (std::size_t j = 0; j < a.argmax.size(); ++j) {
             EXPECT_EQ(b.argmax[j].index, a.argmax[j].index) << c.file << " seq " << i << " row " << j << ": batched verify token";
         }
