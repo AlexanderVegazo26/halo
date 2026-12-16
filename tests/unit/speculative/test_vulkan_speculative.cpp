@@ -57,6 +57,7 @@
 #include "halo/models/qwen35.h"
 #include "halo/speculative/speculative.h"
 #include "models/tiny_golden.h"
+#include "tokens.h"
 #include "vulkan/vk_test_util.h"
 
 namespace hb = halo::backend;
@@ -287,7 +288,7 @@ TEST_F(VulkanSpec, DeviceHiddenAndChainedDraftsEqualTheHostPathAndPlainGreedy) {
                 ASSERT_EQ(*sp.config().device_hidden, f.device_hidden);
                 auto s = vk.seq();
                 const SpecRun got = generate(sp, *s, pr, k_tokens, k);
-                EXPECT_EQ(got.tokens, plain.tokens) << f.name << " greedy " << str(got.tokens) << " != plain " << str(plain.tokens);
+                EXPECT_TRUE(halo::test::same_tokens(got.tokens, plain.tokens, std::string(f.name) + " greedy vs plain"));
                 const auto d = first_draft_diff(got.drafts, ref.drafts);
                 EXPECT_EQ(d, -1) << f.name << ": drafts of tick " << d << " differ from the host path: got "
                                  << (d >= 0 && std::size_t(d) < got.drafts.size() ? str(got.drafts[d]) : "<none>") << ", host "
@@ -3661,7 +3662,7 @@ TEST_F(VulkanSpec, ReducedDraftVocabKeepsGreedyAndChainEqualsHostPath) {
                 auto sp = red.spec(GateMode::Always, f.device_hidden, f.chain);
                 auto s = red.seq();
                 const SpecRun got = generate(sp, *s, pr, k_tokens, k);
-                EXPECT_EQ(got.tokens, plain.tokens) << f.name << " greedy " << str(got.tokens) << " != plain " << str(plain.tokens);
+                EXPECT_TRUE(halo::test::same_tokens(got.tokens, plain.tokens, std::string(f.name) + " greedy vs plain"));
                 const auto d = first_draft_diff(got.drafts, ref.drafts);
                 EXPECT_EQ(d, -1) << f.name << ": drafts of tick " << d << " differ from the reduced-head host path: got "
                                  << (d >= 0 && std::size_t(d) < got.drafts.size() ? str(got.drafts[d]) : "<none>") << ", host "
@@ -3882,7 +3883,7 @@ TEST_F(VulkanSpec, GatheredDraftIdsKeepGreedyAndChainEqualsHostPath) {
             auto host = g.spec(GateMode::Always, false, false);
             auto sh = g.seq();
             const SpecRun ref = generate(host, *sh, pr, k_tokens, k);
-            EXPECT_EQ(ref.tokens, plain.tokens) << "gathered-head MTP greedy " << str(ref.tokens) << " != plain " << str(plain.tokens);
+            EXPECT_TRUE(halo::test::same_tokens(ref.tokens, plain.tokens, "gathered-head MTP greedy vs plain"));
             EXPECT_GT(host.metrics().drafted, 0u) << "MTP drafting never ran";
             for (std::size_t t = 0; t < ref.drafts.size(); ++t)
                 for (const std::int32_t d : ref.drafts[t]) EXPECT_TRUE(listed(d)) << "tick " << t << " drafted " << d << ", which is not listed";
@@ -3892,7 +3893,7 @@ TEST_F(VulkanSpec, GatheredDraftIdsKeepGreedyAndChainEqualsHostPath) {
                 auto sp = g.spec(GateMode::Always, f.device_hidden, f.chain);
                 auto s = g.seq();
                 const SpecRun got = generate(sp, *s, pr, k_tokens, k);
-                EXPECT_EQ(got.tokens, plain.tokens) << f.name << " greedy " << str(got.tokens) << " != plain " << str(plain.tokens);
+                EXPECT_TRUE(halo::test::same_tokens(got.tokens, plain.tokens, std::string(f.name) + " greedy vs plain"));
                 const auto d = first_draft_diff(got.drafts, ref.drafts);
                 EXPECT_EQ(d, -1) << f.name << ": drafts of tick " << d << " differ from the gathered-head host path: got "
                                  << (d >= 0 && std::size_t(d) < got.drafts.size() ? str(got.drafts[d]) : "<none>") << ", host "

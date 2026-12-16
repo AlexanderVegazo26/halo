@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "../models/tiny_golden.h"
+#include "../tokens.h"
 #include "halo/core/error.h"
 #include "halo/runtime/cpu_engine.h"
 #include "halo/sampling/structured.h"
@@ -760,6 +761,14 @@ namespace {
 
 class VulkanEngine : public EngineTest {
 protected:
+    /// Which side of a failed comparison drifted (Q-0086): how far each agrees with the transformers golden greedy of
+    /// prompt p, e.g. "golden p1 (12 tokens): got agrees for 3, want for 12".
+    static std::string golden_note(const char* p, const Toks& got, const Toks& want) {
+        const Toks g = gold(p);
+        return std::string("golden ") + p + " (" + std::to_string(g.size()) + " tokens): got agrees for " +
+               std::to_string(halo::test::common_prefix(got, g)) + ", want for " + std::to_string(halo::test::common_prefix(want, g));
+    }
+
     struct Built {
         std::unique_ptr<Engine> engine;
         std::vector<TickInfo> ticks;
@@ -827,7 +836,8 @@ TEST_F(VulkanEngine, ForcedDraftsAreVerifiedAndAcceptedBitwise) {
     });
     ASSERT_TRUE(hooked);
     const GenerateResult got = run(*hooked->engine, greedy(p1, 40));
-    EXPECT_EQ(got.tokens, ref.tokens) << "forced drafts changed greedy output on Vulkan";
+    EXPECT_TRUE(halo::test::same_tokens(got.tokens, ref.tokens, "forced drafts vs plain on Vulkan"))
+        << golden_note("p1", got.tokens, ref.tokens);
     EXPECT_GT(got.accepted_draft_tokens, 0u);
     std::vector<std::size_t> seen(4, 0);
     for (const TickInfo& t : hooked->ticks) {
@@ -863,7 +873,7 @@ TEST_F(VulkanEngine, ForcedDraftsAreVerifiedAndAcceptedBitwise) {
     }
     for (auto& t : th) t.join();
     for (std::size_t i = 0; i < reqs.size(); ++i) {
-        EXPECT_EQ(con[i].tokens, alone[i].tokens) << "request " << i << " batched with forced drafts vs alone";
+        EXPECT_TRUE(halo::test::same_tokens(con[i].tokens, alone[i].tokens)) << "request " << i << " batched with forced drafts vs alone";
     }
     EXPECT_GT(con[0].accepted_draft_tokens, 0u);
     std::size_t shared = 0;
@@ -889,7 +899,7 @@ TEST_F(VulkanEngine, NgramDraftingWithoutAMatchIsBitwiseMtpDrafting) {
             const std::span<const std::int32_t> gen(a.tokens.data(), j);
             ASSERT_TRUE(halo::speculative::ngram_draft(p, gen, 3).empty()) << "lookup hit at generated token " << j;
         }
-        EXPECT_EQ(b.tokens, a.tokens);
+        EXPECT_TRUE(halo::test::same_tokens(b.tokens, a.tokens, "n-gram on vs off")) << golden_note(name, b.tokens, a.tokens);
         ASSERT_EQ(on->ticks.size(), off->ticks.size()) << "n-gram on changed the tick count";
         for (std::size_t i = 0; i < on->ticks.size(); ++i) {
             EXPECT_EQ(on->ticks[i].drafts, off->ticks[i].drafts) << "tick " << i << ": drafts are not the MTP drafts";
@@ -1037,7 +1047,8 @@ TEST_F(VulkanEngine, ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTic
         const GenerateResult want = run(*plain, greedy(prompt(p), n));
         const GenerateResult got = run(*rep, greedy(prompt(p), n));
         ASSERT_EQ(want.tokens.size(), n) << p << ": the plain engine must generate " << n << " tokens";
-        EXPECT_EQ(got.tokens, want.tokens) << p << ": decode-step replay must be bit for bit the plain engine's greedy output";
+        EXPECT_TRUE(halo::test::same_tokens(got.tokens, want.tokens, "decode-step replay vs plain"))
+            << p << ": decode-step replay must be bit for bit the plain engine's greedy output; " << golden_note(p, got.tokens, want.tokens);
         EXPECT_EQ(got.finish, want.finish) << p;
         const auto s = rep->stats();
         const std::uint64_t recorded = s.replay_recorded - last_recorded;
@@ -1061,8 +1072,10 @@ TEST_F(VulkanEngine, ReplayDecodeIsBitwiseThePlainEngineAndReplaysPlainDecodeTic
     const Toks w1 = run(*plain, greedy(p1, 24)).tokens;
     auto f0 = std::async(std::launch::async, [&] { return run(*rep, greedy(p0, 24)).tokens; });
     auto f1 = std::async(std::launch::async, [&] { return run(*rep, greedy(p1, 24)).tokens; });
-    EXPECT_EQ(f0.get(), w0) << "p0 decoded beside p1 with replay on vs plain";
-    EXPECT_EQ(f1.get(), w1) << "p1 decoded beside p0 with replay on vs plain";
+    const Toks g0 = f0.get();
+    const Toks g1 = f1.get();
+    EXPECT_TRUE(halo::test::same_tokens(g0, w0, "p0 decoded beside p1 with replay on vs plain")) << golden_note("p0", g0, w0);
+    EXPECT_TRUE(halo::test::same_tokens(g1, w1, "p1 decoded beside p0 with replay on vs plain")) << golden_note("p1", g1, w1);
 #else
     GTEST_SKIP() << "built without the Vulkan backend";
 #endif
@@ -1101,7 +1114,8 @@ TEST_F(VulkanEngine, ReplayDecodeWithMtpDraftsIsBitwiseThePlainEngineAndDropsThe
         const GenerateResult want = run(*plain, greedy(prompt(p), n));
         const GenerateResult got = run(*rep, greedy(prompt(p), n));
         ASSERT_EQ(want.tokens.size(), n) << p << ": the plain engine must generate " << n << " tokens";
-        EXPECT_EQ(got.tokens, want.tokens) << p << ": MTP draft + verify replay must be bit for bit the plain engine's greedy output";
+        EXPECT_TRUE(halo::test::same_tokens(got.tokens, want.tokens, "MTP draft + verify replay vs plain"))
+            << p << ": MTP draft + verify replay must be bit for bit the plain engine's greedy output; " << golden_note(p, got.tokens, want.tokens);
         const auto s = rep->stats();
         const std::uint64_t recorded = s.replay_mtp_recorded - last_recorded;
         const std::uint64_t replayed = s.replay_mtp_replayed - last_replayed;
@@ -1194,8 +1208,8 @@ TEST_F(VulkanEngine, ReplayDecodeReplaysTheBatchedTicksOfTwoOverlappingRequests)
         ASSERT_EQ(wa.size(), na) << "the plain engine must generate " << na << " tokens for A";
         ASSERT_EQ(wb.size(), nb) << "the plain engine must generate " << nb << " tokens for B";
         const auto [ga, gb] = overlap(*rep, pa, na, pb, nb);
-        EXPECT_EQ(ga, wa) << "A decoded beside B with replay on must be bit for bit A alone on the plain engine";
-        EXPECT_EQ(gb, wb) << "B decoded beside A with replay on must be bit for bit B alone on the plain engine";
+        EXPECT_TRUE(halo::test::same_tokens(ga, wa)) << "A decoded beside B with replay on must be bit for bit A alone on the plain engine";
+        EXPECT_TRUE(halo::test::same_tokens(gb, wb)) << "B decoded beside A with replay on must be bit for bit B alone on the plain engine";
 
         // Per tick: kind (P = has prefill rows, B = both sequences decode, L = one decodes) and the forwards it ran
         // through the kept recordings as recorded/replayed for trunk, MTP and fused ticks.

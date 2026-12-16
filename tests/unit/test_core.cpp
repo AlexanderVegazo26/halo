@@ -12,6 +12,7 @@
 #include "halo/core/log.h"
 
 #include "bitwise.h"
+#include "tokens.h"
 
 TEST(Error, CarriesTypedCodeAndPrefix) {
     try {
@@ -141,6 +142,39 @@ TEST(TestUtil, BitwiseFailureCountsZerosAndNonFiniteFloatsOfEachSide) {
     EXPECT_EQ(std::string(partial.message()),
               "2 of 6 floats differ; first at [3]: 4 (0x40800000) vs nan (0x7fc00000); last at [4]; zeros 0 vs 0, non-finite 0 vs 2")
         << "the message must bound the diff to [3, 4] and count the second side's NaN and -Inf";
+}
+
+// Q-0086's token-level flakes (VulkanEngine.*, VulkanSpec.*) used to print two bare token vectors. same_tokens
+// (tests/unit/tokens.h) must say where the generations diverge and show a one-id run, the shape all-zero
+// logits leave after argmax, so the log alone tells a wholly wrong side from a late one-token drift.
+TEST(TestUtil, SameTokensNamesTheFirstDivergingStepAndTheLongestOneIdRun) {
+    using halo::test::same_tokens;
+    const std::vector<std::int32_t> want{5, 9, 7, 3, 8, 2};
+
+    const ::testing::AssertionResult same = same_tokens(want, want, "replay vs plain");
+    EXPECT_TRUE(same) << same.message();
+    EXPECT_EQ(std::string(same.message()), "all 6 tokens equal");
+
+    const std::vector<std::int32_t> zeroed{5, 9, 0, 0, 0, 0};  // logits went all zero after step 1
+    const ::testing::AssertionResult wrong = same_tokens(zeroed, want, "replay vs plain");
+    EXPECT_FALSE(wrong) << "a generation that collapses to id 0 must fail";
+    EXPECT_EQ(std::string(wrong.message()),
+              "replay vs plain: 4 of 6 tokens differ; first at step 2: 0 vs 7; last at step 5; longest one-id run from step 2: "
+              "4 x id 0 vs 1 x id 7\n  got  [5 9 0 0 0 0]\n  want [5 9 7 3 8 2]")
+        << "the message must name step 2 as the first divergence and the 4-token run of id 0";
+
+    const std::vector<std::int32_t> drift{5, 9, 7, 3, 8, 4};
+    EXPECT_EQ(std::string(same_tokens(drift, want).message()),
+              "1 of 6 tokens differ; first at step 5: 4 vs 2; last at step 5; longest one-id run from step 5: 1 x id 4 vs 1 x id 2"
+              "\n  got  [5 9 7 3 8 4]\n  want [5 9 7 3 8 2]")
+        << "a late single-token drift has no name prefix when none is given";
+
+    const ::testing::AssertionResult shorter = same_tokens(std::span(want).first(4), want);
+    EXPECT_FALSE(shorter) << "a prefix is not the whole generation";
+    EXPECT_EQ(std::string(shorter.message()),
+              "sizes differ: 4 vs 6; the first 4 tokens are equal; longest one-id run from step 4: none vs 1 x id 8"
+              "\n  got  [5 9 7 3]\n  want [5 9 7 3 8 2]");
+    EXPECT_EQ(halo::test::common_prefix(zeroed, want), 2u);
 }
 
 TEST(TestUtil, BitwiseWithANamePrefixesOnlyAFailure) {
