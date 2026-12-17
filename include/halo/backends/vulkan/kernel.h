@@ -155,7 +155,20 @@ public:
     /// Wait for the last submission (and the earlier part of the same recording that a
     /// submit split left in flight, see dispatch()). Throws Error(Backend) on timeout / device
     /// loss; a timeout marks the context hung (Context::hung()).
+    ///
+    /// Lost submissions: every command buffer ends with a fill of a per-stream completion mark
+    /// (after a barrier on all its work), and every successful fence wait -- here, in a submit
+    /// split and before a replay -- checks that the mark was written. On gfx1151 / RADV a ring
+    /// reset can cancel a submission and still signal its fence (VK_SUCCESS), leaving outputs
+    /// unwritten (Q-0086: all-zero hidden states and logits). A missing mark throws
+    /// Error(Backend) "submission lost" and marks the context hung instead of returning that
+    /// garbage. Contexts with force_staging skip the mark (its staged reads would add transfers).
     void wait(std::uint64_t timeout_ns = kWaitNs);
+    /// Fault injection for tests: the next vkQueueSubmit of this stream (submit(), a submit
+    /// split's or replay()'s) is checked as if its command buffer never ran to its end -- its
+    /// completion mark reads what the slot held just before the GPU started it -- while its
+    /// work still runs. No effect on contexts without marks (force_staging).
+    void lose_next_submission_for_testing() noexcept { lose_next_submission_ = true; }
     /// Default budget of wait(), also used for a submit split's wait for the oldest buffer.
     static constexpr std::uint64_t kWaitNs = 120'000'000'000ull;
     /// Upper bound of the wait in discard() and ~Stream(). Short: discard() runs after wait()
@@ -228,6 +241,11 @@ private:
     /// Read the (completed) timestamps of ids [first, last) into harvested_values_.
     void read_timestamps(std::uint32_t first, std::uint32_t last);
     void release() noexcept;
+    /// Before a vkQueueSubmit of `cmd_`: zero its completion-mark slot (no-op without marks).
+    void arm_mark();
+    /// After a VK_SUCCESS wait on the fence of the command buffer whose slot is `slot`
+    /// (expected value `mark`): throws Error(Backend) and marks the context hung if unwritten.
+    void check_mark(std::uint32_t slot, std::uint32_t mark, const char* what);
 
     std::shared_ptr<Context> ctx_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
@@ -273,6 +291,18 @@ private:
     };
     static constexpr std::size_t kMaxTouched = 64;
     std::array<Touch, kMaxTouched> touched_{};
+    // Completion marks (see wait()): one host-visible uint32 slot per command buffer, created by
+    // the first submit() (null with force_staging). mark_slot_ / mark_ belong to cmd_ and swap
+    // with other_mark_slot_ / other_mark_ in split_submit(); a mark of 0 means none recorded.
+    std::unique_ptr<Buffer> marks_;
+    std::uint32_t mark_slot_ = 0;
+    std::uint32_t other_mark_slot_ = 1;
+    std::uint32_t mark_ = 0;
+    std::uint32_t other_mark_ = 0;
+    std::uint32_t next_mark_ = 0;
+    bool marks_tried_ = false;  // marks_ creation attempted (it is not retried after a failure)
+    bool lose_next_submission_ = false;
+    std::array<std::optional<std::uint32_t>, 2> lost_marks_{};  // per slot, set by the fault hook
     std::size_t n_touched_ = 0;
     std::uint32_t dispatches_ = 0;
     // HALO_VK_OP_TIMINGS=<path>: per-dispatch GPU timestamps, appended to <path> at wait()

@@ -777,3 +777,102 @@ TEST(VkStream, ReplayRefusesWhatItCannotResubmitWhole) {
         EXPECT_THROW(s.replay(), halo::Error) << "replay() of a recording with timestamps";
     }
 }
+
+// Q-0086: on gfx1151 / RADV a ring reset can cancel a submission and still signal its fence, so a
+// wait() returned and the caller read all-zero outputs. Every command buffer now ends with a
+// completion mark that each fence wait checks: a lost submission throws Error(Backend) "submission
+// lost" and marks the context hung, whether it was a plain submit, a submit split's earlier part
+// (checked at the final wait or when a third buffer waits for it) or a replay.
+namespace {
+
+/// Runs `fn`, which must throw Error(Backend) naming a lost submission of `what`; then the context
+/// must be hung and the stream must refuse new work.
+template <typename Fn>
+void expect_lost(const std::shared_ptr<hv::Context>& ctx, hv::Stream& s, const hv::Buffer& b, Fn&& fn,
+                 const std::string& what, const std::string& case_name) {
+    try {
+        fn();
+        ADD_FAILURE() << case_name << ": expected Error(Backend) 'submission lost' for " << what
+                      << ", got no throw (the lost work would be read as a result)";
+        return;
+    } catch (const halo::Error& e) {
+        EXPECT_EQ(e.code(), halo::ErrorCode::Backend) << case_name << ": " << e.what();
+        const std::string msg = e.what();
+        EXPECT_NE(msg.find("submission lost"), std::string::npos)
+            << case_name << ": the message should say the submission was lost, got: " << msg;
+        EXPECT_NE(msg.find(what), std::string::npos)
+            << case_name << ": the message should name " << what << ", got: " << msg;
+    }
+    EXPECT_TRUE(ctx->hung()) << case_name << ": a lost submission should mark the context hung";
+    EXPECT_FALSE(s.replayable()) << case_name << ": nothing is replayable on a hung context";
+    EXPECT_THROW(s.fill(b, 0, 16, 1u), halo::Error) << case_name << ": new work on the hung context should be refused";
+}
+
+}  // namespace
+
+TEST(VkStream, WaitWithoutTheCompletionMarkThrowsSubmissionLostAndMarksTheContextHung) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    hv::Buffer b = hv::Buffer::create(ctx, 64, hv::MemoryUsage::HostVisible);
+    hv::Stream s(ctx);
+    // A completed submission passes the check (and keeps doing so across submissions).
+    for (std::uint32_t v : {7u, 8u}) {
+        s.fill(b, 0, 64, v);
+        s.submit_and_wait();
+        EXPECT_EQ(download<std::uint32_t>(b, 16), std::vector<std::uint32_t>(16, v))
+            << "fill " << v << " should run and pass the completion check";
+    }
+    ASSERT_FALSE(ctx->hung()) << "completed submissions must not mark the context hung";
+    s.fill(b, 0, 64, 9u);
+    s.lose_next_submission_for_testing();
+    s.submit();
+    expect_lost(ctx, s, b, [&] { s.wait(); }, "the last submission", "plain submit");
+}
+
+TEST(VkStream, SplitPartWithoutTheCompletionMarkThrowsAtTheFinalWait) {
+    if (const auto why = replay_disabled_by_env()) GTEST_SKIP() << *why << " (and syncs split the recording otherwise)";
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const std::vector<float> w = replay_weights();
+    hv::Buffer wb = upload(ctx, std::span<const float>(w));
+    hv::Buffer xb = upload(ctx, std::span<const float>(replay_input(0)));
+    hv::Ops ops(ctx);
+    hv::Stream s(ctx);
+    s.lose_next_submission_for_testing();  // the split's submit of the first 512 dispatches
+    record_replay_chain(ops, s, xb, wb, 600);
+    ASSERT_TRUE(s.has_split_buffer()) << "600 dispatches should split the recording";
+    s.submit();
+    expect_lost(ctx, s, xb, [&] { s.wait(); }, "a split part", "600 dispatches, final wait");
+}
+
+TEST(VkStream, SplitPartWithoutTheCompletionMarkThrowsWhenAThirdBufferWaitsForIt) {
+    if (const auto why = replay_disabled_by_env()) GTEST_SKIP() << *why << " (and syncs split the recording otherwise)";
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const std::vector<float> w = replay_weights();
+    hv::Buffer wb = upload(ctx, std::span<const float>(w));
+    hv::Buffer xb = upload(ctx, std::span<const float>(replay_input(0)));
+    hv::Ops ops(ctx);
+    hv::Stream s(ctx);
+    s.lose_next_submission_for_testing();
+    // Dispatch 1025 needs a third command buffer: the split waits for the first part, inside dispatch().
+    expect_lost(ctx, s, xb, [&] { record_replay_chain(ops, s, xb, wb, 1100); }, "a split part",
+                "1100 dispatches, split wait");
+}
+
+TEST(VkStream, ReplayWithoutTheCompletionMarkThrowsSubmissionLost) {
+    if (const auto why = replay_disabled_by_env()) GTEST_SKIP() << *why;
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    const std::vector<float> w = replay_weights();
+    hv::Buffer wb = upload(ctx, std::span<const float>(w));
+    hv::Buffer xb = upload(ctx, std::span<const float>(replay_input(0)), hv::MemoryUsage::HostCached);
+    hv::Ops ops(ctx);
+    hv::Stream s(ctx);
+    record_replay_chain(ops, s, xb, wb, 8);
+    s.submit_and_wait();
+    s.replay();  // a completed replay passes: the mark is re-armed and rewritten
+    s.wait();
+    ASSERT_TRUE(s.replayable()) << "the 8-dispatch recording should stay replayable after a completed replay";
+    // The replayed command buffer wrote the same mark last time: replay() must re-arm the slot, or
+    // a cancelled replay would read the previous run's mark and pass.
+    s.lose_next_submission_for_testing();
+    s.replay();
+    expect_lost(ctx, s, xb, [&] { s.wait(); }, "the last submission", "replay");
+}

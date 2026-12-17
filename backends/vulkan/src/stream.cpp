@@ -3,6 +3,9 @@
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -80,6 +83,9 @@ Stream::~Stream() {
         // The pending submission still uses the command buffer, fence and descriptor sets:
         // destroying them is invalid and may block. Leak them; Context teardown is skipped too.
         HALO_ERROR("vulkan", "~Stream: the last submission never completed; leaking the stream's Vulkan objects");
+        // The pending command buffer still ends with a fill of the completion marks: leak them
+        // too, so a recycled allocation is never written behind its next owner's back.
+        static_cast<void>(marks_.release());  // NOLINT(bugprone-unused-return-value)
         return;
     }
     release();
@@ -193,6 +199,7 @@ void Stream::split_submit() {
         detail::vk_check(r, "vkWaitForFences");
         other_pending_ = false;
         ++split_waits_;
+        check_mark(other_mark_slot_, other_mark_, "a split part");
     }
     // Every part before the one just submitted is done: read its timestamps back so the next
     // part can reuse their slots (reset at its start, below).
@@ -209,6 +216,8 @@ void Stream::split_submit() {
     std::swap(cmd_, other_cmd_);
     std::swap(fence_, other_fence_);
     std::swap(desc_pools_, other_pools_);
+    std::swap(mark_slot_, other_mark_slot_);
+    std::swap(mark_, other_mark_);
     other_pending_ = true;
     current_pool_ = 0;
     // The touch marks don't cover the submitted part, so order everything recorded from here
@@ -432,6 +441,7 @@ void Stream::discard() noexcept {
     other_pending_ = false;
     split_waits_ = 0;
     replayable_ = false;
+    lost_marks_ = {};  // abandoned work is not checked
     state_ = State::Idle;
 }
 
@@ -479,7 +489,28 @@ void Stream::read_timestamps(std::uint32_t first, std::uint32_t last) {
 
 void Stream::submit() {
     if (state_ != State::Recording) return;
-    // Device -> host visibility for mapped reads after wait().
+    // Completion mark (see wait()): after every command of the recording, so only a command
+    // buffer that ran to its end writes it. Created on first use; skipped with force_staging,
+    // where every host access would be a staged GPU copy of its own.
+    // The mark is a safety net, not the recording's work: if its 8 bytes can't be allocated the
+    // stream runs unchecked (as before marks existed) instead of refusing to submit.
+    if (!marks_ && !marks_tried_ && !ctx_->force_staging()) {
+        marks_tried_ = true;
+        try {
+            Buffer b = Buffer::create(ctx_, 2 * sizeof(std::uint32_t), MemoryUsage::HostVisible);
+            if (b.host_visible()) marks_ = std::make_unique<Buffer>(std::move(b));
+        } catch (const Error& e) {
+            HALO_WARN("vulkan", "Stream: no completion-mark buffer ({}); lost submissions go undetected", e.what());
+        }
+    }
+    if (marks_) {
+        if (++next_mark_ == 0) next_mark_ = 1;  // 0 = "no mark recorded"
+        barrier();  // compute + transfer work -> the fill
+        vkCmdFillBuffer(cmd_, marks_->handle(), VkDeviceSize{mark_slot_} * sizeof(std::uint32_t),
+                        sizeof(std::uint32_t), next_mark_);
+        mark_ = next_mark_;
+    }
+    // Device -> host visibility for mapped reads after wait() (and of the completion mark).
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -488,6 +519,7 @@ void Stream::submit() {
                          VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
     detail::vk_check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     detail::vk_check(vkResetFences(ctx_->device(), 1, &fence_), "vkResetFences");
+    arm_mark();
     ctx_->submit(cmd_, fence_);
     state_ = State::Submitted;
     // One whole recording in cmd_, with nothing per-run in it (timestamps would be read back as
@@ -510,8 +542,39 @@ void Stream::replay() {
                kMaxDispatchesPerSubmit);
     if (state_ == State::Submitted) wait();
     detail::vk_check(vkResetFences(ctx_->device(), 1, &fence_), "vkResetFences");
+    arm_mark();  // the recording's fill writes the same mark again
     ctx_->submit(cmd_, fence_);
     state_ = State::Submitted;
+}
+
+void Stream::arm_mark() {
+    if (!marks_ || mark_ == 0) return;
+    const VkDeviceSize at = VkDeviceSize{mark_slot_} * sizeof(std::uint32_t);
+    const std::uint32_t zero = 0;
+    marks_->upload(std::span<const std::uint32_t>(&zero, 1), at);
+    if (std::exchange(lose_next_submission_, false)) {
+        // What the slot holds before the GPU runs this submission: what a cancelled one leaves.
+        std::uint32_t before = 0;
+        marks_->download(std::span<std::uint32_t>(&before, 1), at);
+        lost_marks_[mark_slot_] = before;
+    }
+}
+
+void Stream::check_mark(std::uint32_t slot, std::uint32_t mark, const char* what) {
+    if (!marks_ || mark == 0) return;
+    std::uint32_t got = 0;
+    marks_->download(std::span<std::uint32_t>(&got, 1), VkDeviceSize{slot} * sizeof(std::uint32_t));
+    if (const std::optional<std::uint32_t> lost = std::exchange(lost_marks_[slot], std::nullopt)) got = *lost;
+    if (got == mark) return;
+    // The fence signalled, so nothing of this submission is pending: the stream stays usable
+    // for teardown, but the context is not (the queue was reset under it).
+    ctx_->mark_hung();
+    replayable_ = false;
+    lost_marks_ = {};
+    throw_error(ErrorCode::Backend,
+                "Stream: submission lost: the fence of {} signalled but its command buffer did not run to "
+                "its end (completion mark {} reads {}; the GPU reset the queue); restart the process",
+                what, mark, got);
 }
 
 void Stream::wait(std::uint64_t timeout_ns) {
@@ -525,8 +588,11 @@ void Stream::wait(std::uint64_t timeout_ns) {
         throw_error(ErrorCode::Backend, "Stream::wait timed out after {} ns", timeout_ns);
     }
     detail::vk_check(r, "vkWaitForFences");
+    const bool other = other_pending_;
     other_pending_ = false;
     state_ = State::Idle;
+    if (other) check_mark(other_mark_slot_, other_mark_, "a split part");
+    check_mark(mark_slot_, mark_, "the last submission");
     // The ids split_submit() has not read back yet, after the ones it has.
     read_timestamps(harvested_timestamps_, used_timestamps_);
     timestamp_values_ = std::move(harvested_values_);
