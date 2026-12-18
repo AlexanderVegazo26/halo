@@ -410,6 +410,9 @@ Context::~Context() {
     if (staging_mapped_ != nullptr) vkUnmapMemory(device_, staging_memory_);
     if (staging_buffer_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, staging_buffer_, nullptr);
     if (staging_memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, staging_memory_, nullptr);
+    if (transfer_mark_mapped_ != nullptr) vkUnmapMemory(device_, transfer_mark_memory_);
+    if (transfer_mark_buffer_ != VK_NULL_HANDLE) vkDestroyBuffer(device_, transfer_mark_buffer_, nullptr);
+    if (transfer_mark_memory_ != VK_NULL_HANDLE) vkFreeMemory(device_, transfer_mark_memory_, nullptr);
     for (RecycledBuffer& rb : recycle_) recycle_destroy(rb);
     recycle_.clear();
     recycle_bytes_ = 0;
@@ -432,6 +435,58 @@ void Context::copy_buffer_sync(VkBuffer src, VkBuffer dst, VkDeviceSize src_offs
                                VkDeviceSize dst_offset, VkDeviceSize size) {
     const std::scoped_lock lock(transfer_mutex_);
     copy_locked(src, dst, src_offset, dst_offset, size);
+}
+
+void Context::lose_next_transfer_for_testing() {
+    const std::scoped_lock lock(transfer_mutex_);
+    lose_next_transfer_ = true;
+}
+
+void Context::ensure_transfer_mark_locked() {
+    if (transfer_mark_mapped_ != nullptr) return;
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = sizeof(std::uint32_t);
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* p = nullptr;
+    VkResult r = vkCreateBuffer(device_, &bci, nullptr, &buf);
+    if (r == VK_SUCCESS) {
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device_, buf, &req);
+        // Host-coherent: the host's zeroing before a submit and its read after the fence need no
+        // flush / invalidate.
+        const auto type = choose_memory_type(info_.memory_types, req.memoryTypeBits, MemoryUsage::HostVisible);
+        if (!type) {
+            vkDestroyBuffer(device_, buf, nullptr);
+            if (!std::exchange(transfer_mark_warned_, true))
+                HALO_WARN("vulkan", "no host-visible memory type for the transfer completion mark; lost transfers "
+                                    "go undetected");
+            return;
+        }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = *type;
+        r = vkAllocateMemory(device_, &mai, nullptr, &mem);
+        if (r == VK_SUCCESS) r = vkBindBufferMemory(device_, buf, mem, 0);
+        if (r == VK_SUCCESS) r = vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p);
+    }
+    if (r != VK_SUCCESS) {
+        // The mark is a safety net, not the copy's work: run unchecked rather than refuse, and try
+        // again on the next copy (a transient allocation failure must not disable it for good).
+        if (buf != VK_NULL_HANDLE) vkDestroyBuffer(device_, buf, nullptr);
+        if (mem != VK_NULL_HANDLE) vkFreeMemory(device_, mem, nullptr);
+        if (!std::exchange(transfer_mark_warned_, true))
+            HALO_WARN("vulkan", "no transfer completion-mark buffer ({}); lost transfers go undetected until it "
+                                "can be created", detail::result_string(r));
+        return;
+    }
+    transfer_mark_buffer_ = buf;
+    transfer_mark_memory_ = mem;
+    transfer_mark_mapped_ = static_cast<std::uint32_t*>(p);
 }
 
 namespace {
@@ -610,6 +665,7 @@ void Context::recycle_put(RecycledBuffer rb) noexcept {
 void Context::copy_locked(VkBuffer src, VkBuffer dst, VkDeviceSize src_offset, VkDeviceSize dst_offset,
                           VkDeviceSize size) {
     require_not_hung(*this);
+    ensure_transfer_mark_locked();  // before recording: it allocates and may log
     detail::vk_check(vkResetCommandBuffer(transfer_cmd_, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -617,7 +673,21 @@ void Context::copy_locked(VkBuffer src, VkBuffer dst, VkDeviceSize src_offset, V
     detail::vk_check(vkBeginCommandBuffer(transfer_cmd_, &bi), "vkBeginCommandBuffer");
     VkBufferCopy region{src_offset, dst_offset, size};
     vkCmdCopyBuffer(transfer_cmd_, src, dst, 1, &region);
-    // Make the copy visible to later host reads (download path) and to any later device
+    // Completion mark (see lose_next_transfer_for_testing): written after the copy, so only a
+    // command buffer that ran to its end writes it.
+    std::uint32_t mark = 0;
+    if (transfer_mark_mapped_ != nullptr) {
+        if (++transfer_mark_ == 0) transfer_mark_ = 1;  // 0 = what the host arms the slot with
+        mark = transfer_mark_;
+        VkMemoryBarrier cb{};
+        cb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        cb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        cb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(transfer_cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
+                             &cb, 0, nullptr, 0, nullptr);
+        vkCmdFillBuffer(transfer_cmd_, transfer_mark_buffer_, 0, sizeof(std::uint32_t), mark);
+    }
+    // Make the copy (and the mark) visible to later host reads (download path) and to any later device
     // work (queue submission order + this barrier).
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -628,10 +698,28 @@ void Context::copy_locked(VkBuffer src, VkBuffer dst, VkDeviceSize src_offset, V
                          0, nullptr, 0, nullptr);
     detail::vk_check(vkEndCommandBuffer(transfer_cmd_), "vkEndCommandBuffer");
     detail::vk_check(vkResetFences(device_, 1, &transfer_fence_), "vkResetFences");
+    if (mark != 0) *transfer_mark_mapped_ = 0;  // coherent: visible to the submission below
+    // Fault hook: check what the slot holds before the GPU runs this copy (what a cancelled one leaves).
+    std::optional<std::uint32_t> lost;
+    if (mark != 0 && std::exchange(lose_next_transfer_, false)) lost = *transfer_mark_mapped_;
     submit(transfer_cmd_, transfer_fence_);
     const VkResult r = vkWaitForFences(device_, 1, &transfer_fence_, VK_TRUE, 60'000'000'000ull);
     if (r != VK_SUCCESS) mark_hung();  // transfer_cmd_ may still be pending: never reset or reuse it
     detail::vk_check(r, "vkWaitForFences(transfer)");
+    if (mark != 0) {
+        const std::uint32_t got = lost.value_or(*transfer_mark_mapped_);
+        if (got != mark) {
+            // The fence signalled, so transfer_cmd_ is not pending, but the queue was reset under
+            // this context: nothing it computes can be trusted any more.
+            mark_hung();
+            throw_error(ErrorCode::Backend,
+                        "Context: transfer lost: the fence of a {}-byte copy (src offset {}, dst offset {}; one "
+                        "chunk of a staged upload/download or a copy_buffer_sync) signalled but its command buffer "
+                        "did not run to its end (completion mark {} reads {}; the GPU reset the queue); restart "
+                        "the process",
+                        size, src_offset, dst_offset, mark, got);
+        }
+    }
     // HALO_VK_OP_TIMINGS profiles count Stream fence waits ("# wait"); staged uploads/downloads
     // and copy_buffer_sync wait on this separate fence, so mark each completed one too
     // (next.md step 4: host round-trips per tick). Read per copy so it follows the env like a

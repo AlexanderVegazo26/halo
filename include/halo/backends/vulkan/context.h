@@ -166,6 +166,17 @@ public:
     void copy_buffer_sync(VkBuffer src, VkBuffer dst, VkDeviceSize src_offset,
                           VkDeviceSize dst_offset, VkDeviceSize size);
 
+    /// Lost transfers (Q-0086, as Stream::wait()): every copy of copy_buffer_sync and of the
+    /// staged transfers ends with a fill of a completion mark, checked after its VK_SUCCESS fence
+    /// wait. On gfx1151 / RADV a ring reset can cancel a submission and still signal its fence;
+    /// a transfer whose mark is missing throws Error(Backend) "transfer lost" and marks the
+    /// context hung instead of leaving a weight upload or a readback silently unwritten. If the
+    /// mark's 4 host-visible bytes can't be allocated, transfers run unchecked (retrying it per copy).
+    /// Fault injection for tests: the next transfer copy is checked as if its command buffer never
+    /// ran to its end (its mark reads what it held just before the GPU started it) while the copy
+    /// itself still runs. Stays armed while there is no mark buffer.
+    void lose_next_transfer_for_testing();
+
     /// Staged transfers used by Buffer::upload/download (code review N-1): the data goes
     /// through the context's single reusable staging buffer (created on first use, never
     /// grown past ContextOptions::staging_bytes) in chunks of at most that size, each
@@ -248,6 +259,16 @@ private:
     void ensure_staging_locked();
     void flush_staging_locked(VkDeviceSize size) const;
     void invalidate_staging_locked(VkDeviceSize size) const;
+    // Completion mark of transfer_cmd_ (see lose_next_transfer_for_testing), guarded by
+    // transfer_mutex_: raw handles like the staging buffer, created by the first copy and retried
+    // until it succeeds (null = transfers run unchecked; warned once). transfer_mark_ = last value used.
+    void ensure_transfer_mark_locked();
+    VkBuffer transfer_mark_buffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory transfer_mark_memory_ = VK_NULL_HANDLE;
+    std::uint32_t* transfer_mark_mapped_ = nullptr;
+    std::uint32_t transfer_mark_ = 0;
+    bool transfer_mark_warned_ = false;
+    bool lose_next_transfer_ = false;
     VkDeviceSize staging_capacity_ = 0;
     VkBuffer staging_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory_ = VK_NULL_HANDLE;

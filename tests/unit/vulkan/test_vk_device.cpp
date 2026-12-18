@@ -234,6 +234,52 @@ TEST(VkBuffer, StagedTransfersRefuseOnAHungDeviceWithoutTouchingTheTransferComma
     EXPECT_EQ(ctx->staging_stats().chunks, chunks0) << "no GPU copy may be issued once the device is hung";
 }
 
+TEST(VkBuffer, TransfersWithoutTheCompletionMarkThrowTransferLostAndMarkTheContextHung) {
+    // Q-0086: a ring reset can cancel a submission and still signal its fence. The context's own
+    // transfer copies (staged upload, staged download, copy_buffer_sync) end with a completion
+    // mark like Stream's; a missing mark must throw instead of leaving the copy silently unwritten.
+    const auto expect_lost = [](const std::shared_ptr<hv::Context>& ctx, const auto& transfer, const char* what) {
+        try {
+            transfer();
+            ADD_FAILURE() << what << " with a lost submission: expected Error(Backend) 'transfer lost', got no throw";
+        } catch (const halo::Error& e) {
+            EXPECT_EQ(e.code(), halo::ErrorCode::Backend) << what << ": " << e.what();
+            EXPECT_NE(std::string(e.what()).find("transfer lost"), std::string::npos)
+                << what << ": the message should say the transfer was lost, got: " << e.what();
+        }
+        EXPECT_TRUE(ctx->hung()) << what << ": a lost transfer should mark the context hung";
+    };
+    const std::vector<std::uint32_t> data{1, 2, 3, 4};
+    for (int which = 0; which < 3; ++which) {
+        hv::ContextOptions opts;
+        opts.force_staging = true;  // Buffer::upload / download go through the staged transfer copies
+        opts.staging_bytes = 4096;
+        HALO_VK_CONTEXT_OR_SKIP(ctx, opts);
+        hv::Buffer b = hv::Buffer::create(ctx, 64, hv::MemoryUsage::DeviceLocal);
+        // Completed transfers pass the check, again and again.
+        for (int i = 0; i < 3; ++i) b.upload(std::span<const std::uint32_t>(data));
+        ctx->copy_buffer_sync(b.handle(), b.handle(), 0, 32, 16);
+        std::vector<std::uint32_t> got(8);
+        b.download(std::span<std::uint32_t>(got));
+        std::vector<std::uint32_t> copied(4);
+        b.download(std::span<std::uint32_t>(copied), 32);
+        EXPECT_EQ(std::vector<std::uint32_t>(got.begin(), got.begin() + 4), data) << "case " << which << ": upload";
+        EXPECT_EQ(copied, data) << "case " << which << ": copy_buffer_sync of [0, 16) to [32, 48)";
+        ASSERT_FALSE(ctx->hung()) << "completed transfers must not mark the context hung";
+
+        ctx->lose_next_transfer_for_testing();
+        if (which == 0) {
+            expect_lost(ctx, [&] { b.upload(std::span<const std::uint32_t>(data)); }, "staged upload");
+        } else if (which == 1) {
+            expect_lost(ctx, [&] { b.download(std::span<std::uint32_t>(got)); }, "staged download");
+        } else {
+            expect_lost(ctx, [&] { ctx->copy_buffer_sync(b.handle(), b.handle(), 0, 32, 16); }, "copy_buffer_sync");
+        }
+        EXPECT_THROW(b.upload(std::span<const std::uint32_t>(data)), halo::Error)
+            << "case " << which << ": transfers on the hung context should be refused";
+    }
+}
+
 TEST(VkBuffer, MoveTransfersOwnership) {
     HALO_VK_CONTEXT_OR_SKIP(ctx);
     hv::Buffer a = hv::Buffer::create(ctx, 256, hv::MemoryUsage::HostVisible);
