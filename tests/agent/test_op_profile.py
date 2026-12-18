@@ -139,6 +139,34 @@ class OpProfileTest(unittest.TestCase):
         self.assertIn("1.5 fence waits per 2, 1.3 dispatches per wait.", out,
                       f"--per divides the wait count, not the dispatches-per-wait ratio; got:\n{out}")
 
+    def test_summary_names_the_recording_with_the_most_gpu_time(self) -> None:
+        # Recording 1: 2 dispatches, 3 ms. Recording 2: a split (3 dispatches, 2 fence waits) with a
+        # transfer inside, 7 ms. Recording 3: 1 dispatch, 5 ms. A tail with no wait is not a recording.
+        p = self.write(
+            "p.txt",
+            "a 1000000\nb 2000000\n# wait\n"
+            "a 2000000\n# transfer 64\nb 2000000\nc 3000000\n# wait\n# wait\n"
+            "c 5000000\n# wait\n"
+            "a 9000000\n",
+        )
+        rc, out, err = self.run_cli("summary", str(p), "--per", "4", "--json", str(self.dir / "s.json"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn(
+            "longest recording: 7.00 ms GPU time over 3 dispatches (one Stream::wait(), split parts included).",
+            out,
+            "the split recording (2+2+3 ms; its fence waits and the transfer don't cut it) beats 3 ms and 5 ms, "
+            f"the 9 ms tail never waited, and --per doesn't divide a single recording; got:\n{out}",
+        )
+        data = json.loads((self.dir / "s.json").read_text())
+        self.assertEqual((data["longest_wait_ns"], data["longest_wait_dispatches"]), (7e6, 3), f"JSON: {data}")
+        old = self.write("old.txt", "eltwise 1\n")
+        rc, out, _ = self.run_cli("summary", str(old), "--json", str(self.dir / "o.json"))
+        self.assertEqual(rc, 0)
+        self.assertIn("longest recording: not recorded (no '# wait' lines).", out, out)
+        data = json.loads((self.dir / "o.json").read_text())
+        self.assertEqual((data["longest_wait_ns"], data["longest_wait_dispatches"]), (None, None),
+                         f"an unrecorded recording is null in the JSON, not 0: {data}")
+
     def test_compare_reports_the_fence_wait_change_per_token(self) -> None:
         before = self.write("b.txt", "eltwise 1000\n# wait\n" * 8)  # 8 waits over 2 tokens
         after = self.write("a.txt", "eltwise 1000\neltwise 1000\n# wait\n" * 3)  # 3 waits over 3 tokens

@@ -11,7 +11,9 @@ one `# transfer <bytes>` line each. The file is appended to, so delete it before
 
 `summary` prints, per kernel: dispatches, total ms, average and max us, and the share of all GPU
 time, largest first, plus the matvec_* share (process.md section 13.2's table) and the fence
-waits (with dispatches per wait) and transfer fences (with their bytes). `compare` prints the per-kernel change in total ms and
+waits (with dispatches per wait), the longest recording's GPU time (the dispatches one Stream::wait()
+wrote, split parts included: an upper bound for any one submission, to hold against the driver's job
+timeout when a ring reset is blamed on a long submit) and transfer fences (with their bytes). `compare` prints the per-kernel change in total ms and
 dispatches between two profiles, largest change first, with kernels that only one side ran marked
 new/gone, plus the fence-wait and transfer-fence change: the attribution check of next.md ("re-profile with
 HALO_VK_OP_TIMINGS and aggregate by kernel ... confirm the per-tick wall time and fence count
@@ -58,6 +60,10 @@ class Profile:
     waits: int  # `# wait` lines = completed Stream fence waits; 0 = not recorded
     transfers: int = 0  # `# transfer <bytes>` lines = completed transfer-fence copies; 0 = not recorded
     transfer_bytes: int = 0
+    # The recording with the most GPU time: the dispatches before one run of `# wait` lines
+    # (a split recording writes all its parts' dispatches, then one `# wait` per fence).
+    longest_wait_ns: float = 0.0
+    longest_wait_dispatches: int = 0  # 0 = not recorded (no `# wait` lines)
 
 
 def parse(path: Path) -> Profile:
@@ -70,6 +76,8 @@ def parse(path: Path) -> Profile:
         raise ProfileError(f"{path}: cannot read: {e.strerror or e}") from e
     stats: dict[str, KernelStat] = {}
     waits = transfers = transfer_bytes = 0
+    group_ns, group_n = 0.0, 0
+    longest_ns, longest_n = 0.0, 0
     for no, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
@@ -77,6 +85,9 @@ def parse(path: Path) -> Profile:
             words = line.split()
             if line.strip() == WAIT_MARKER:
                 waits += 1
+                if group_n and group_ns >= longest_ns:
+                    longest_ns, longest_n = group_ns, group_n
+                group_ns, group_n = 0.0, 0
             elif words[:2] == TRANSFER_MARKER.split():
                 if len(words) != 3 or not (words[2].isascii() and words[2].isdigit()):
                     raise ProfileError(f"{path}:{no}: expected '{TRANSFER_MARKER} <bytes>', got {line!r}")
@@ -93,6 +104,8 @@ def parse(path: Path) -> Profile:
             ns = math.nan
         if not math.isfinite(ns) or ns < 0:
             raise ProfileError(f"{path}:{no}: ns must be a finite number >= 0, got {raw!r}")
+        group_ns += ns
+        group_n += 1
         s = stats.get(name)
         if s is None:
             stats[name] = KernelStat(name, 1, ns, ns)
@@ -102,7 +115,7 @@ def parse(path: Path) -> Profile:
             s.max_ns = max(s.max_ns, ns)
     if not stats:
         raise ProfileError(f"{path}: no dispatches (was HALO_VK_OP_TIMINGS set for the run?)")
-    return Profile(stats, waits, transfers, transfer_bytes)
+    return Profile(stats, waits, transfers, transfer_bytes, longest_ns, longest_n)
 
 
 def _ms(ns: float) -> str:
@@ -123,6 +136,15 @@ def fence_line(waits: int, dispatches: int, per: float) -> str:
         return "fence waits: not recorded (no '# wait' lines; profile predates the markers)."
     unit = f" per {_num(per)}" if per != 1 else ""
     return f"{_num(waits / per)} fence waits{unit}, {dispatches / waits:.1f} dispatches per wait."
+
+
+def longest_wait_line(ns: float, dispatches: int) -> str:
+    if not dispatches:
+        return "longest recording: not recorded (no '# wait' lines)."
+    return (
+        f"longest recording: {_ms(ns)} ms GPU time over {dispatches} dispatches "
+        "(one Stream::wait(), split parts included)."
+    )
 
 
 def _bytes(n: float) -> str:
@@ -166,6 +188,7 @@ def render_summary(path: Path, prof: Profile, per: float, top: int) -> str:
         f"{_num(total_d)} dispatches, {_ms(total_ns)} ms GPU time{unit}; "
         f"matvec_* {100.0 * matvec_ns / total_ns if total_ns else 0.0:.1f}% of it.",
         fence_line(prof.waits, sum(s.dispatches for s in stats.values()), per),
+        longest_wait_line(prof.longest_wait_ns, prof.longest_wait_dispatches),
         transfer_line(prof.transfers, prof.transfer_bytes, per),
         "",
         "| kernel | dispatches | total ms | avg us | max us | % GPU |",
@@ -309,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                 "profile": str(args.profile),
                 "per": args.per,
                 "fence_waits": prof.waits / args.per if prof.waits else None,
+                "longest_wait_ns": prof.longest_wait_ns if prof.longest_wait_dispatches else None,
+                "longest_wait_dispatches": prof.longest_wait_dispatches or None,
                 "transfer_fences": prof.transfers / args.per if prof.transfers else None,
                 "transfer_bytes": prof.transfer_bytes / args.per if prof.transfers else None,
                 "kernels": summary_rows(prof.kernels, args.per),
