@@ -164,6 +164,9 @@ struct TokenizerMetadata {
     std::optional<std::string_view> chat_template;  // tokenizer.chat_template
 };
 
+/// The tokenizer.* keys of a GGUF header. The views point into `f`.
+[[nodiscard]] TokenizerMetadata tokenizer_metadata(const GgufFile& f);
+
 class NormalizedModel {
 public:
     /// Opens and validates a qwen35 GGUF. Embedded MTP (nextn_predict_layers > 0 and

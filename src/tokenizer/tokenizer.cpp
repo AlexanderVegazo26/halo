@@ -173,6 +173,7 @@ struct Tokenizer::Impl {
     std::array<bool, 256> added_first_byte{};
     std::optional<std::int32_t> bos, eos, pad;
     Normalizer normalizer = Normalizer::Nfc;
+    bool whole_piece_first = false;
 
     static std::unique_ptr<Impl> build(VocabSpec spec);
 
@@ -234,6 +235,7 @@ std::unique_ptr<Tokenizer::Impl> Tokenizer::Impl::build(VocabSpec spec) {
                spec.merges.size());
 
     impl->normalizer = spec.normalizer;
+    impl->whole_piece_first = spec.whole_piece_first;
     impl->types = std::move(spec.types);
     impl->pieces.resize(n);
     std::unordered_map<std::string_view, std::int32_t> by_mapped;  // Normal tokens only
@@ -337,6 +339,13 @@ void Tokenizer::Impl::bpe(std::string_view word, Scratch& sc, std::vector<std::i
     if (n == 1) {
         out.push_back(byte_to_id[static_cast<unsigned char>(word[0])]);
         return;
+    }
+    if (whole_piece_first) {
+        const auto it = by_piece.find(std::string(word));
+        if (it != by_piece.end() && types[static_cast<std::size_t>(it->second)] == TokenType::Normal) {
+            out.push_back(it->second);
+            return;
+        }
     }
     auto& syms = sc.syms;
     auto& heap = sc.heap;
@@ -602,7 +611,7 @@ Tokenizer Tokenizer::from_hf_json(std::string_view tokenizer_json, std::string_v
         require(is_null_or(model, "dropout", Json()), "BPE dropout is not supported");
         require(is_null_or(model, "unk_token", Json()), "BPE unk_token is not supported");
         require(!model.value("byte_fallback", false), "BPE byte_fallback is not supported");
-        require(!model.value("ignore_merges", false), "BPE ignore_merges is not supported");
+        spec.whole_piece_first = model.value("ignore_merges", false);
         require(is_null_or(model, "continuing_subword_prefix", Json("")), "continuing_subword_prefix unsupported");
         require(is_null_or(model, "end_of_word_suffix", Json("")), "end_of_word_suffix unsupported");
 
