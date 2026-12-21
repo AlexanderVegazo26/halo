@@ -1,6 +1,6 @@
 ---
 name: ai-ops-report
-description: Weekly ai-ops review. Mines agent activity in this repo and summarizes the top recommended actions (scripts, skills, error fixes) in 15 lines.
+description: Weekly ai-ops review. Mines agent activity in this repo and summarizes the top recommended actions (scripts, skills, error fixes).
 disable-model-invocation: true
 allowed-tools: Bash(python3 "${CLAUDE_PROJECT_DIR}/.ai-ops/bin/ai-ops" *)
 metadata:
@@ -15,7 +15,7 @@ metadata:
 !`python3 "${CLAUDE_PROJECT_DIR}/.ai-ops/bin/ai-ops" report --since 7d 2>&1 | head -150 || true`
 !`python3 "${CLAUDE_PROJECT_DIR}/.ai-ops/bin/ai-ops" proposals 2>&1 | head -20 || true`
 
-Summarize the report above for the user in at most 15 lines:
+Summarize the report above briefly for the user:
 1. One line of totals (sessions, failures, estimated tokens).
 2. The top 5 recommended actions, most valuable first. For each: proposal or pattern id, what to do
    (`ai-ops promote <id>`, author the draft, `ai-ops reject <id> --reason ...`, or fix a root cause),
