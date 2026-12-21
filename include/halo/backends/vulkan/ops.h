@@ -73,6 +73,19 @@ struct BufferView {
     [[nodiscard]] bool empty() const noexcept { return buffer == nullptr; }
 };
 
+/// Mixture-of-experts gemv: W stacks n_expert matrices of `rows` rows of `cols` columns (a GGUF
+/// ffn_*_exps tensor). For token t < n_tokens and j < k, with e = routes[t*k + j].expert:
+///   y[t*k + j] = W[e] * x[t]        (x_per_expert false: n_tokens rows of x)
+///   y[t*k + j] = W[e] * x[t*k + j]  (x_per_expert true: n_tokens * k rows of x)
+/// Every y row is bit for bit Ops::gemv over that expert's matrix. Only the routed experts' weights are read.
+/// Q4_K, Q5_K and Q6_K; W must fit in one binding.
+struct ExpertGemvArgs {
+    DType wtype = DType::F32;
+    BufferView w{}, x{}, routes{}, y{};
+    std::uint32_t n_expert = 0, rows = 0, cols = 0, n_tokens = 1, k = 0;
+    bool x_per_expert = false;
+};
+
 struct OpsOptions {
     /// Workgroup size (power of two, 32..1024) of the reduction kernels (rms_norm,
     /// matvec_*, argmax). Passed as specialization constant 0.
@@ -685,6 +698,28 @@ public:
                                                         bool logits_in_workspace) const;
     /// [TOP_K] see TopKArgs; then check_status(read_status(...)).
     void top_k(Stream& stream, const TopKArgs& args);
+
+    // ---- Qwen4 (DECISIONS D-018); references in halo/backends/cpu/qwen4_ops.h ----
+    /// y[t][g] = rms_norm(x[t][g]) * w[g] for `groups` vectors of `cols` elements per row; y must not overlap x or w.
+    void grouped_rms_norm(Stream& stream, const BufferView& x, const BufferView& w, const BufferView& y,
+                          std::uint32_t rows, std::uint32_t groups, std::uint32_t cols, float eps);
+    /// cpu::hc_mix: xn, gate: rows of [streams * cols]; out: rows of [cols].
+    void hc_mix(Stream& stream, const BufferView& xn, const BufferView& gate, const BufferView& out, std::uint32_t rows,
+                std::uint32_t streams, std::uint32_t cols);
+    /// cpu::hc_combine, in place on res: rows of [streams * cols]; block: rows of [cols]; inject: rows of [streams].
+    void hc_combine(Stream& stream, const BufferView& res, const BufferView& block, const BufferView& inject,
+                    std::uint32_t rows, std::uint32_t streams, std::uint32_t cols);
+    /// cpu::moe_route per row of logits. routes: rows * k pairs {expert u32, weight f32}, dense.
+    /// n_expert may not exceed OpsOptions::reduce_workgroup.
+    void moe_route(Stream& stream, const BufferView& logits, const BufferView& routes, std::uint32_t rows,
+                   std::uint32_t n_expert, std::uint32_t k, float scale);
+    /// The routed experts' matrix products; see ExpertGemvArgs.
+    void gemv_experts(Stream& stream, const ExpertGemvArgs& args);
+    /// out[t] = sum_j weight[t*k + j] * y[t*k + j] + shared[t] * sigmoid(shared_gate[t]).
+    /// y: rows * k rows of [cols]; shared, out: rows of [cols]; shared_gate: rows of [1].
+    void moe_combine(Stream& stream, const BufferView& routes, const BufferView& y, const BufferView& shared,
+                     const BufferView& shared_gate, const BufferView& out, std::uint32_t rows, std::uint32_t k,
+                     std::uint32_t cols);
 
 private:
     void eltwise(Stream& stream, const EltwiseArgs& args, std::uint32_t op_code, std::string_view name);

@@ -65,7 +65,9 @@ TEST(VkShaders, AllExpectedShadersEmbeddedWithValidHashes) {
                                          "attention_q8", "attention_tree", "matvec_f32_gates", "matvec_q8_0_gates",
                                          "matvec_f32_swiglu", "matvec_q8_0_swiglu", "matvec_q4_k_swiglu",
                                          "matvec_q5_k_swiglu", "matvec_q6_k_swiglu", "matvec_iq4_xs_swiglu",
-                                         "matvec_iq4_nl_swiglu", "matvec_q3_k_swiglu", "matvec_iq3_s_swiglu"};
+                                         "matvec_iq4_nl_swiglu", "matvec_q3_k_swiglu", "matvec_iq3_s_swiglu",
+                                         "matvec_q4_k_experts", "matvec_q5_k_experts", "matvec_q6_k_experts",
+                                         "grouped_rms_norm", "moe_route", "moe_combine", "hc_mix", "hc_combine"};
     std::set<std::string> seen;
     for (const hv::EmbeddedShader* s : hv::embedded_shaders()) {
         ASSERT_NE(s, nullptr);

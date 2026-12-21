@@ -26,6 +26,19 @@ layout(push_constant) uniform Push {
     uint nw_off;    // element remainder of the norm-weight view
     float eps;
 #endif
+#ifdef HALO_EXPERTS
+    uint ex_rows;   // rows of one expert's matrix
+    uint ex_n;      // experts stacked in W
+    uint ex_x_div;  // slots sharing one x vector: k (one x per token) or 1 (one x per slot)
+    uint ex_off;    // word remainder of the route view
+#endif
 } pc;
+
+// Offset of W row `row` (the HALO_EXPERTS build maps it to the workgroup's expert).
+#ifdef HALO_EXPERTS
+#include "matvec_experts.glsl"
+#else
+#define HALO_ROW_OFF(row) (pc.w_off + (row) * pc.w_stride)
+#endif
 
 #endif  // HALO_MATVEC_IO_GLSL
