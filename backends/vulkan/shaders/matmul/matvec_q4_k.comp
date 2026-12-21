@@ -70,7 +70,7 @@ struct Q4KBlock {
 // One W row for every vector of the chunk (main() runs it once, the SWIGLU build twice: see
 // common/matvec_swiglu.glsl).
 void halo_mv_row(const uint row) {
-    const uint row_off = pc.w_off + row * pc.w_stride;
+    const uint row_off = HALO_ROW_OFF(row);
     // Uniform branch: 144-byte blocks keep every row at the same alignment as w_off.
     if ((row_off & 3u) == 0u)
         HALO_MV_ENTRY(q4k, fast)(row, row_off);
@@ -81,6 +81,9 @@ void halo_mv_row(const uint row) {
 void main() {
     const uint row = halo_group_id();
     if (row >= pc.rows) return;
+#ifdef HALO_EXPERTS
+    halo_expert_setup(row);
+#endif
 #ifdef HALO_FUSE_NORM
     norm_prologue();
 #endif

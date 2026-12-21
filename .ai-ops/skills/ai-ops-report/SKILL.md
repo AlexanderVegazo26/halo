@@ -15,7 +15,7 @@ Only when the user asks for it. From the repo root, run these and read their out
 3. `python3 .ai-ops/bin/ai-ops report --since 7d | head -150`
 4. `python3 .ai-ops/bin/ai-ops proposals | head -20`
 
-Summarize for the user in at most 15 lines:
+Summarize briefly for the user:
 1. One line of totals (sessions per agent, failures, estimated tokens where known).
 2. The top 5 recommended actions, most valuable first. For each: proposal or pattern id, what to do
    (`ai-ops promote <id>`, author the draft, `ai-ops reject <id> --reason ...`, or fix a root cause),

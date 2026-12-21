@@ -37,4 +37,4 @@ From the digest and the conversation, decide what is worth keeping. Most session
   `risk: high`.
 - Show a diff for any change to an already promoted skill or script.
 - Ask at most one question, and only if the procedure's intent is ambiguous.
-- Finish with a 5-line summary: what was captured, where, and what still needs the user.
+- Finish with a short summary: what was captured, where, and what still needs the user.

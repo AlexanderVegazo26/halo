@@ -6,7 +6,8 @@ add_library(halo_backend_cpu STATIC
   conv1d.cpp
   gated_delta_rule.cpp
   attention.cpp
-  matmul.cpp)
+  matmul.cpp
+  qwen4_ops.cpp)
 # backends/ does not use the halo_module() helper, so add the public include dir here.
 target_include_directories(halo_backend_cpu PUBLIC ${PROJECT_SOURCE_DIR}/include
                                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

@@ -200,7 +200,7 @@ demonstrate-fail record in the M2 report).
 
 ### Weight types of the canonical pack (M5)
 
-These are the types in the canonical pack, unsloth UD-Q4_K_XL (D-014).
+These are the types in the Qwen3.8 pack, unsloth UD-Q4_K_XL (D-014; the main target is now Qwen4, D-018).
 - **Source:** `/root/halo-ref/unsloth-ud-q4kxl.summary.json`, produced by
   `python/tools/fetch_gguf_headers.py` from the real GGUF header (866 tensors). It is
   consistent with D-007, and the byte total matches its 17.56 GB.

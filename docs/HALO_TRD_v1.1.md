@@ -19,7 +19,7 @@
 9. Reasoning-budget safety requirement added to API (§25).
 10. §69 north-star efficiency metric redefined against the *measured* roofline.
 **Primary target:** AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151) / 128 GB unified LPDDR5x
-**Reference model:** Qwen/Qwen3.8-27B (mandatory v1 validation target) — see §2
+**Reference model:** Qwen/Qwen3.8-27B (mandatory v1 validation target; main performance target since DECISIONS.md D-018: Qwen4-35B-A3B) — see §2
 **Primary implementation:** C++20/23 + Vulkan/RADV and HIP (co-primary backends)
 **Research tooling:** Python (never in the hot inference path)
 

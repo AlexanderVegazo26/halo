@@ -6,6 +6,8 @@
 // The sum of squares, the tree, inv and the scaled product come from common/rms_norm_tree.glsl, which
 // common/matvec_normed.glsl uses too: HALO_FUSE_NORM relies on the two being bit for bit equal
 // (VkHead.GemvFusedNorm*), and hand copies drifted apart once (1 ulp, 2026-11-14).
+// GROUPED variant grouped_rms_norm (built with -DHALO_GROUPED; cpu::grouped_rms_norm): each of the `rows` rows holds
+// `groups` vectors of `cols` elements, normalized one per workgroup, each with its own part of w ([groups * cols]).
 #include "halo_common.glsl"
 #include "rms_norm_tree.glsl"
 
@@ -25,21 +27,33 @@ layout(push_constant) uniform Push {
     uint w_off;
     uint y_off;
     uint y_stride;
+#ifdef HALO_GROUPED
+    uint groups;
+#endif
 } pc;
 
 shared float red[WG];
 
 void main() {
+#ifdef HALO_GROUPED
+    const uint id = halo_group_id();
+    if (id >= pc.rows * pc.groups) return;
+    const uint row = id / pc.groups;
+    const uint gb = (id - row * pc.groups) * pc.cols;  // first element of the group in x, y and w
+#define HALO_GROUP_AT(at) ((at) + gb)
+#else
     const uint row = halo_group_id();
     if (row >= pc.rows) return;
+#define HALO_GROUP_AT(at) (at)
+#endif
     const uint tid = gl_LocalInvocationID.x;
-    const uint xb = pc.x_off + row * pc.x_stride;
-    const uint yb = pc.y_off + row * pc.y_stride;
+    const uint xb = HALO_GROUP_AT(pc.x_off + row * pc.x_stride);
+    const uint yb = HALO_GROUP_AT(pc.y_off + row * pc.y_stride);
 
     HALO_RMS_LANE_SUM(red, tid, WG, pc.cols, i, x[xb + i])
     HALO_RMS_TREE_REDUCE_WG(red, tid, WG)
     const float inv = halo_rms_inv(red[0], pc.cols, pc.eps);
     for (uint i = tid; i < pc.cols; i += WG) {
-        y[yb + i] = halo_rms_scale(x[xb + i], inv, w[pc.w_off + i]);
+        y[yb + i] = halo_rms_scale(x[xb + i], inv, w[HALO_GROUP_AT(pc.w_off) + i]);
     }
 }

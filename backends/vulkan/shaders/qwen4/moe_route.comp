@@ -1,0 +1,54 @@
+#version 450
+// MOE_ROUTE (cpu::moe_route): the k most probable of n experts per token, ascending by expert, with their
+// probabilities renormalized to sum to `scale`. The full softmax's denominator cancels in that ratio, so only the
+// kept logits are exponentiated. Ties keep the lower expert.
+//   route[t * k + j] = {expert (uint), weight (f32 bits)}
+// One workgroup per token; n <= WG (host-validated): one invocation per expert.
+#include "halo_common.glsl"
+
+layout(constant_id = 0) const uint WG = 256;
+layout(local_size_x_id = 0) in;
+
+layout(std430, binding = 0) readonly buffer L { float l[]; };
+layout(std430, binding = 1) writeonly buffer R { uint route[]; };
+
+layout(push_constant) uniform Push {
+    uint rows, n, k;
+    float scale;
+    uint l_off, l_stride, r_off;
+} pc;
+
+shared float v[WG];
+shared uint kept[WG];
+
+void main() {
+    const uint row = halo_group_id();
+    if (row >= pc.rows) return;
+    const uint e = gl_LocalInvocationID.x;
+    if (e < pc.n) v[e] = l[pc.l_off + row * pc.l_stride + e];
+    barrier();
+    uint rank = 0u;
+    if (e < pc.n) {
+        for (uint j = 0u; j < pc.n; ++j)
+            if (v[j] > v[e] || (v[j] == v[e] && j < e)) ++rank;
+    }
+    kept[e] = (e < pc.n && rank < pc.k) ? 1u : 0u;
+    barrier();
+    if (kept[e] == 0u) return;
+    // Every kept invocation computes the same sum in the same order, relative to the largest logit.
+    float top = v[e];
+    uint at = 0u;
+    for (uint j = 0u; j < pc.n; ++j) {
+        if (kept[j] == 0u) continue;
+        top = max(top, v[j]);
+        if (j < e) ++at;
+    }
+    precise float sum = 0.0;
+    for (uint j = 0u; j < pc.n; ++j)
+        if (kept[j] != 0u) sum += exp(v[j] - top);
+    if (at >= pc.k) return;  // NaN logits compare false and can keep too many
+    precise float w = exp(v[e] - top) / sum * pc.scale;
+    const uint o = pc.r_off + 2u * (row * pc.k + at);
+    route[o] = e;
+    route[o + 1u] = floatBitsToUint(w);
+}

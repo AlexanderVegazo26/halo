@@ -87,6 +87,14 @@ set(HALO_VK_SHADERS
   get_rows/get_rows_q3_k
   get_rows/get_rows_iq3_s
   sample/topk
+  matmul/matvec_q4_k_experts=matmul/matvec_q4_k:HALO_EXPERTS  # Qwen4 experts: rows picked by moe_route (D-018)
+  matmul/matvec_q5_k_experts=matmul/matvec_q5_k:HALO_EXPERTS
+  matmul/matvec_q6_k_experts=matmul/matvec_q6_k:HALO_EXPERTS
+  norm/grouped_rms_norm=norm/rms_norm:HALO_GROUPED
+  qwen4/moe_route
+  qwen4/moe_combine
+  qwen4/hc_mix
+  qwen4/hc_combine
   attention/kv_write
   attention/attention
   attention/kv_write_f16
@@ -190,6 +198,7 @@ add_library(halo_backend_vulkan STATIC
   src/ops_layer.cpp
   src/ops_paged.cpp
   src/ops_head.cpp
+  src/ops_qwen4.cpp
   src/shaders.cpp
   src/sha256.cpp
   src/vk_util.cpp

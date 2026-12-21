@@ -232,6 +232,7 @@ aspirations, and reports against the review's §6 NFRs. GPU kernel work is prior
 UD-Q4_K_XL's types (the file on the target machine), starting with Q4_K, Q5_K, Q6_K and Q8_0.
 
 ## D-014 — RESOLVED by the owner (2026-09-24)
+(Item 2, the canonical pack, is superseded by D-018 for new work.)
 1. **Success is defined by efficiency NFRs** (review §6), not PR-004's absolute numbers:
    - decode bandwidth efficiency η ≥ 0.80 of measured bandwidth (S=1, n=0, 4K context);
    - MTP net speedup ≥ 1.5× at measured acceptance, auto-disabled below 1.05×;
@@ -297,3 +298,41 @@ passes both fields explicitly.
   fall back to CPU per op), Q7 (hip-emulation timings kept out of `hip` profiles). Pending
   answers, the ADR's proposals apply: copy at load, no graph replay yet, no Vulkan CPU
   fallback, a separate `hip-emulation` profile label.
+
+## D-018 — Qwen4-35B-A3B is the main performance target (owner, 2026-12-21)
+- **Target.** Qwen4-35B-A3B (GGUF architecture `qwen4exp`) replaces Qwen3.8-27B as the model HALO's
+  performance is judged on. This supersedes D-014 item 2 (the canonical pack) for new work. Qwen3.8-27B
+  keeps loading and stays tested; D-014 item 1's byte figures (0.157 GB of state, 22.7 tok/s at S=4) are
+  that model's and do not carry over.
+- **Scope.** HALO should improve every Qwen4 capability it can, not only load the model: plain and MTP
+  decode, prefill, long context (sparse attention), memory (the n-gram table), tokenizer and template.
+- **Where it runs.** On the GPU, through Vulkan. The CPU forward (`src/models/qwen4.cpp`,
+  `backends/cpu/qwen4_ops.cpp`) is the reference GPU kernels are accepted against (D-016), not a
+  serving path, and gets no speed work.
+- **Success** is beating the fastest published way to run this model on Strix Halo, not only stock
+  llama.cpp (owner, 2026-12-21). Batch 1:
+
+  | Capability | Number to beat | Held by | Stock llama.cpp Vulkan |
+  |---|---|---|---|
+  | Decode, no speculation | 63.8 tok/s | AMD HIP EP [1] | 42-50 [1][4] |
+  | Decode, MTP | 102.9 tok/s | patched llama.cpp, n-max 4 [2] | 57-78 [1][3] |
+  | Decode, any speculation | 109.5 tok/s | AMD HIP EP with DFlash2 [1] | - |
+  | Time to first token, 32K prompt | 14.54 s | AMD HIP EP [1] | 37.9-38.3 s [1][2] |
+  | Decode, MTP, 32K deep | 94.7 tok/s | patched llama.cpp, n-max 4 [2] | 77.4 [2] |
+  | Decode, MTP, 131K deep | 92.6 tok/s | patched llama.cpp, n-max 3 [2] | 64.5 [2] |
+  | Decode, MTP, 262K deep | 90.2 tok/s | patched llama.cpp, n-max 3 [2] | 52.6 [2] |
+
+  Beating stock llama.cpp is a milestone on the way, not the goal.
+  - **These are published figures, not measured by this project, and not like for like.** [2] ran unsloth
+    Q8_0 on a Framework Desktop; [1] ran AMD's own INT4 export; prompts differ. 109.5 is one prompt with
+    thinking on (101.3 with it off). HALO's working pack is UD-Q4_K_XL, which reads fewer bytes per token
+    than Q8_0, so passing 102.9 on it does not by itself show HALO is faster than the fork.
+  - **Before quoting a win:** run stock llama.cpp and the fork (branch `qwen4-strix-halo`) on the EVO-X2 with
+    HALO's file and prompts, and AMD's runtime with its own model on the same prompts. The measured
+    numbers then replace the ones above.
+  - Sources: [1] amd.com, "Day-0 Qwen4-35B-A3B on AMD Ryzen AI Max Processor" (2026-12-09);
+    [2] github.com/sudoingX/qwen4-35b-mtp, `strix-halo/`; [3] the same repository's README;
+    [4] github.com/hogeheer499-commits/strix-halo-guide.
+- **Pack.** Loader work was checked against unsloth UD-Q4_K_XL (two shards, embedded MTP). It is the
+  working pack, not yet an owner decision; new efficiency NFRs for this model are also still open.
+- **Status.** The serving engine, the Vulkan backend and the CLI do not run Qwen4 yet.

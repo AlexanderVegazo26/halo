@@ -1,5 +1,9 @@
 # HALO decode-speed plan: 16.8 → ~25+ tok/s
 
+> **Retargeted 2026-12-21 (D-018):** the main performance target is now Qwen4-35B-A3B. Everything below is the
+> Qwen3.8-27B plan and its measurements. Qwen4 numbers to beat: 63.8 tok/s plain, 102.9 with MTP, 109.5 with
+> any speculation, 14.54 s to first token at 32K (published, not yet re-measured; conditions in D-018).
+
 ## Context
 HALO is at **16.8 tok/s** (MTP k=2) and **11.0 tok/s** plain, measured today on the EVO-X2. The model is Qwen3.8-27B UD-Q4_K_XL on Vulkan/RADV. For comparison, llama.cpp gets 12.0 plain and 22 with MTP. The easy wins are already done: SWAR matvecs, a device-resident GDN ring, and a device-resident KV pool. The GPU is now busy most of the time, so the remaining speed has to come from three places:
 - getting more useful work out of each byte of weights read;
@@ -812,7 +816,7 @@ What exllamav2 does, and whether each idea transfers to HALO:
 ### 12. Owner decision: mixed-bitrate quant (the EXL2 idea)
 - UD-Q4_K_XL is ≈5.2 bpw (16.34 GiB for 27B params).
 - Decode is bandwidth-bound, so fewer bytes mean proportionally more tok/s. A measured per-layer mix averaging ~4.0 bpw would be ~+25%.
-- This conflicts with D-014 (the canonical pack) and needs a calibration and quality study. List it as an option, not as planned work.
+- For Qwen3.8 this conflicts with D-014 (the canonical pack) and needs a calibration and quality study. List it as an option, not as planned work.
 
 ## Expected result
 - Steps 1-4 take the tick from ~129 ms to ~85-90 ms at 2.1 tokens per tick, which is **~24 tok/s**.

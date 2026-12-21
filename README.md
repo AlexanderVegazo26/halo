@@ -1,5 +1,8 @@
 # HALO
 
+> **Direction (2026-12-21):** the main performance target is now **Qwen4-35B-A3B** on the GPU
+> (`docs/DECISIONS.md` D-018). It is in development: this version still serves Qwen3.8-27B only.
+
 HALO is a C++23 inference runtime built for one model on one machine: **Qwen3.8-27B**, a
 hybrid 48×Gated-DeltaNet + 16×GQA-attention model, running on the **GMKtec EVO-X2** (AMD
 Ryzen AI Max+ 395, Radeon 8060S / gfx1151, 128 GiB unified LPDDR5x). It is not a general

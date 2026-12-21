@@ -76,8 +76,8 @@ void embedding_row(const model::WeightRef& embd, std::int32_t token, std::span<f
 tokenizer::VocabSpec vocab_spec(const model::TokenizerMetadata& meta) {
     HALO_CHECK(meta.model == "gpt2", ErrorCode::Unsupported, "tokenizer.ggml.model '{}' is not supported (need gpt2)",
                meta.model);
-    HALO_CHECK(meta.pre == "qwen35", ErrorCode::Unsupported, "tokenizer.ggml.pre '{}' is not supported (need qwen35)",
-               meta.pre);
+    HALO_CHECK(meta.pre == "qwen35" || meta.pre == "qwen4", ErrorCode::Unsupported,
+               "tokenizer.ggml.pre '{}' is not supported (need qwen35 or qwen4)", meta.pre);
     HALO_CHECK(!meta.tokens.empty(), ErrorCode::Model, "GGUF has no tokenizer.ggml.tokens");
     HALO_CHECK(meta.tokens.size() <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()), ErrorCode::Model,
                "vocabulary of {} tokens exceeds int32 ids", meta.tokens.size());
@@ -101,7 +101,8 @@ tokenizer::VocabSpec vocab_spec(const model::TokenizerMetadata& meta) {
     spec.bos = id(meta.bos_id, "bos");
     spec.eos = id(meta.eos_id, "eos");
     spec.pad = id(meta.pad_id, "pad");
-    spec.pre_tokenizer = tokenizer::PreTokenizer::Qwen35;
+    spec.pre_tokenizer = tokenizer::PreTokenizer::Qwen35;  // qwen4 splits text the same way
+    spec.whole_piece_first = meta.pre == "qwen4";
     spec.normalizer = tokenizer::Normalizer::Nfc;  // D-015: match tokenizer.json
     return spec;
 }

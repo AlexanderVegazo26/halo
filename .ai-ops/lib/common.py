@@ -141,7 +141,7 @@ def git_toplevel(path):
         return None
     p = path if os.path.isdir(path) else os.path.dirname(path)
     seen, r = [], None
-    while p and p != "/":
+    while p and p != os.path.dirname(p):  # stops at "/" and at a Windows drive root
         if p in _top_cache:
             r = _top_cache[p]
             break

@@ -69,6 +69,9 @@ struct VocabSpec {
     std::optional<std::int32_t> eos;
     std::optional<std::int32_t> pad;
     PreTokenizer pre_tokenizer = PreTokenizer::Qwen35;
+    /// Emit a pre-tokenizer piece that is itself a Normal token as that token, without running
+    /// the merges (HF `ignore_merges`; Qwen4, whose vocabulary comes from tiktoken).
+    bool whole_piece_first = false;
     Normalizer normalizer = Normalizer::Nfc;
     TokenizerLimits limits{};
 };
@@ -96,7 +99,7 @@ public:
 
     /// Builds from HF `tokenizer.json` text; `tokenizer_config_json` (optional) supplies
     /// bos/eos/pad. Configs other than NFC + qwen35 Split + ByteLevel + BPE (no dropout,
-    /// no unk, no byte fallback, merges not ignored) are rejected with Unsupported.
+    /// no unk, no byte fallback) are rejected with Unsupported.
     /// Token ids must be dense: the largest id must be below the number of vocab plus
     /// added_tokens entries (Model otherwise; checked before any id-sized allocation, S-7).
     static Tokenizer from_hf_json(std::string_view tokenizer_json, std::string_view tokenizer_config_json = {});
