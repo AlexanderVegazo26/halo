@@ -3,7 +3,7 @@
 **Product:** HALO
 **Working name:** Hardware-Aware Local Optimization / Inference Engine
 **Target hardware:** GMKtec EVO-X2-class system with AMD Ryzen AI Max+ 395, Radeon 8060S, 128 GB unified LPDDR5x memory
-**Reference model:** Qwen/Qwen3.8-27B (mandatory v1 validation target)
+**Reference model:** Qwen/Qwen3.8-27B (mandatory v1 validation target; the main performance target is Qwen4-35B-A3B since DECISIONS.md D-018)
 **Primary platform:** Linux (native; Windows/WSL2 explicitly out of scope for v1)
 **Document status:** v1.1 — supersedes Draft v1.0
 **Date:** 2026-09-22
@@ -305,6 +305,9 @@ Every optimization reports: baseline, candidate, absolute/percentage improvement
 No claim from a single run. Minimum: 5 warm-up iterations; 20 measured iterations for microbenchmarks; 3 independent end-to-end repetitions; cold vs. steady-state distinguished; power mode pinned and recorded.
 
 ## PR-004 — SUPERSEDED by DECISIONS.md D-011/D-014 (owner-resolved 2026-09-24)
+
+**These figures are for Qwen3.8-27B.** The main performance target is Qwen4-35B-A3B since D-018,
+which lists the numbers to beat for it.
 
 **This section's original arithmetic was inverted** (the true naive figure is ≈ 66 ms/token ≈
 15 tok/s, not 15 ms/token ≈ 66 tok/s) and its absolute targets are physically unreachable on

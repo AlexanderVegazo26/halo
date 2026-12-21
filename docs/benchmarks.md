@@ -126,7 +126,8 @@ The autotuner reuses the same classifier.
 - invocation (binary, version, commit, argv, environment)
 - extra (suite-specific numbers)
 
-**Efficiency (D-011 / D-014).** `DecodeByteModel` implements
+**Efficiency (D-011 / D-014).** This model is Qwen3.8-27B's; it does not describe Qwen4 (D-018: experts, sparse
+attention). `DecodeByteModel` implements
 
     B_step = W_trunk + (n+1)·W_mtp + n·W_head + S·[(1+K)·0.157 GB + ctx·64 KiB]
     η = measured_tps · (B_step / (S·τ)) / BW

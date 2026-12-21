@@ -6,11 +6,11 @@ Resume the MVP build from this file. It is updated at every milestone commit; th
 **Last updated:** 2026-09-26, at commit `fea9181` (branch `halo-v0.2`). Session 324d2710: agents relaunched from `docs/dev/handoff/prompts/s3_*.txt` (map: `docs/dev/handoff/agents_s3.md`; live status in that session's scratchpad).
 
 ## 1. What HALO is and what "done" means
-- **What it is:** a C++23 inference runtime for Qwen3.8-27B on AMD Strix Halo (GMKtec EVO-X2, Radeon 8060S, gfx1151).
+- **What it is:** a C++23 inference runtime for AMD Strix Halo (GMKtec EVO-X2, Radeon 8060S, gfx1151). It serves Qwen3.8-27B today; the main performance target is Qwen4-35B-A3B since 2026-12-21 (D-018), which only the CPU reference runs so far.
 - **Specs:** `docs/HALO_PRD_v1.1.md` and `docs/HALO_TRD_v1.1.md`. `docs/DECISIONS.md` overrides both, and later amendments override earlier text.
 - **Target:** the TRD §66 MVP list (§3 below).
 - **Success criterion:** the owner's efficiency NFRs (D-014). They can only be measured on the EVO-X2 (D-001), because the dev host has no AMD GPU.
-- **Canonical model pack:** unsloth UD-Q4_K_XL (D-014). The ggml-org Q4_K_M pack with a separate MTP file must also load (D-006).
+- **Qwen3.8 model pack:** unsloth UD-Q4_K_XL (D-014; no longer the main target, D-018). The ggml-org Q4_K_M pack with a separate MTP file must also load (D-006).
 
 ## 2. How the work is run (read before resuming)
 - **Roles:** the main session is the orchestrator. It never writes feature code itself. Implementation agents (`sdlc-suite:software-engineer`) work in the **shared working tree**, each owning disjoint paths.
@@ -110,7 +110,7 @@ Finished workstreams: WS-A..F (phase 1), F2 (Vulkan review fixes), H (sampling),
 
 ## 6. Decisions and open questions
 - **Owner decisions:**
-  - D-014: success = efficiency NFRs; canonical pack UD-Q4_K_XL.
+  - D-014: success = efficiency NFRs; canonical pack UD-Q4_K_XL (Qwen3.8; the main target is Qwen4-35B-A3B since D-018).
   - D-016: one GDN q/k contract; ARGMAX raises on NaN. Amended with its defaults.
   - D-017: ADR-001 accepted; additive `cpu/ops.h` ring overloads allowed; a data error fails only its own sequence; the atomic state ring is the default; v0.2 serving is loopback-only.
 - **Open ADR-001 questions (Q3, Q5, Q6, Q7).** Until the owner answers, the ADR's proposals apply:
