@@ -104,7 +104,7 @@ TEST(Qwen4Load, ReadsHyperparametersAndBindsEveryTensor) {
     EXPECT_EQ(h.hc_dim, 16u);
     EXPECT_EQ(h.qsa_block, 4u);
     EXPECT_EQ(h.gdn_conv_channels, 16u);
-    ASSERT_TRUE(h.ple.has_value());
+    if (!h.ple) GTEST_FAIL() << "the tiny header should carry the qwen4exp.ple keys";
     EXPECT_EQ(h.ple->multipliers[0], (1ull << 44) + 1);  // above 2^32: must not be narrowed
     EXPECT_TRUE(m.layers()[0].ple.has_value());
     EXPECT_FALSE(m.layers()[1].ple.has_value());
@@ -118,7 +118,7 @@ TEST(Qwen4Load, RejectsEverySingleFault) {
         ErrorCode code;
         std::function<void(GgufSpec&)> edit;
     };
-    const auto set = [](const char* key, Bytes v) {
+    const auto set = [](const char* key, const Bytes& v) {
         return [key = std::string("qwen4exp.") + key, v](GgufSpec& s) { s.kv(key, v); };
     };
     const std::vector<Case> cases{
@@ -169,7 +169,7 @@ TEST(Qwen4Load, PublishedHeaders) {
     EXPECT_EQ(h.n_vocab, 248320);
     EXPECT_EQ(h.n_expert, 256u);
     EXPECT_EQ(h.hc_dim, 8192u);
-    ASSERT_TRUE(h.ple.has_value());
+    if (!h.ple) GTEST_FAIL() << "the real header should carry the qwen4exp.ple keys";
     EXPECT_EQ(h.ple->layer, 1u);
     EXPECT_EQ(h.ple->n_heads, 16u);
     EXPECT_EQ(&m.ple_table().file(), &m.shards()[1]);

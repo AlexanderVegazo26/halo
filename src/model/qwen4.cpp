@@ -368,6 +368,7 @@ Qwen4Model Qwen4Model::from_shards(std::vector<GgufFile> shards) {
     }
 
     std::vector<const GgufFile*> files;
+    files.reserve(m.shards_.size());
     for (const GgufFile& s : m.shards_) files.push_back(&s);
     std::set<std::string> consumed;
     TensorBinder b(files, consumed);
@@ -409,7 +410,7 @@ Qwen4Model Qwen4Model::from_shards(std::vector<GgufFile> shards) {
         mtp.enorm = b.bind(blk(il, "nextn.enorm.weight"), {h.n_embd}, Policy::Vector, true);
         mtp.hnorm = b.bind(blk(il, "nextn.hnorm.weight"), {h.hc_dim}, Policy::Vector, true);
         mtp.head = bind_hc_head(b, h, blk(il, "nextn.hc_head_"));
-        m.mtp_ = std::move(mtp);
+        m.mtp_ = mtp;
     }
     for (const GgufFile& s : m.shards_) {
         for (const GgufTensorInfo& t : s.tensors()) {

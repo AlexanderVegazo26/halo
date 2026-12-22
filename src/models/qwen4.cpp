@@ -121,8 +121,9 @@ struct Moe {
     Moe(const model::MoeWeights& w, std::size_t n_expert)
         : router(weight_matrix(w.router)), sh_router(weight_vector(w.sh_router)),
           shared{weight_matrix(w.sh_gate), weight_matrix(w.sh_up), weight_matrix(w.sh_down)} {
+        experts.reserve(n_expert);
         for (std::size_t e = 0; e < n_expert; ++e) {
-            experts.push_back({expert_matrix(w.gate, e), expert_matrix(w.up, e), expert_matrix(w.down, e)});
+            experts.emplace_back(expert_matrix(w.gate, e), expert_matrix(w.up, e), expert_matrix(w.down, e));
         }
     }
 };
@@ -401,8 +402,14 @@ struct Qwen4::Impl {
 
     // ---- PLE --------------------------------------------------------------------------------
 
+    /// The PLE hyperparameters; the loader binds a layer's PLE weights only when the header has them.
+    [[nodiscard]] const model::Qwen4PleHParams& ple_hparams() const {
+        HALO_CHECK(h.ple.has_value(), ErrorCode::Model, "a layer has PLE weights but the header has no qwen4exp.ple keys");
+        return *h.ple;
+    }
+
     [[nodiscard]] Tensor ple_embedding(std::span<const std::int32_t> recent, std::span<const std::int32_t> tokens) const {
-        const auto& p = *h.ple;
+        const auto& p = ple_hparams();
         std::vector<std::int32_t> history(recent.begin(), recent.end());
         history.insert(history.end(), tokens.begin(), tokens.end());
         Tensor emb(tokens.size(), h.n_embd);
@@ -426,9 +433,10 @@ struct Qwen4::Impl {
         Tensor normed(res.rows, h.hc_dim);
         cpu::grouped_rms_norm(gated.all(), h.hc, w.norm_conv, h.rms_eps, normed.all(), pool);
         Tensor conv(res.rows, h.hc_dim);
-        const std::size_t taps = h.ple->conv_kernel;
-        cpu::causal_conv1d_dilated(normed.all(), ConstRows(w.conv.data(), h.hc_dim, taps, taps), h.ple->ngram,
-                                   Rows(history.data(), (taps - 1) * h.ple->ngram, h.hc_dim, h.hc_dim), conv.all(), pool);
+        const auto& p = ple_hparams();
+        const std::size_t taps = p.conv_kernel;
+        cpu::causal_conv1d_dilated(normed.all(), ConstRows(w.conv.data(), h.hc_dim, taps, taps), p.ngram,
+                                   Rows(history.data(), (taps - 1) * p.ngram, h.hc_dim, h.hc_dim), conv.all(), pool);
         cpu::silu(conv.all(), conv.all(), pool);
         cpu::add(gated.all(), conv.all(), gated.all(), pool);
         cpu::add(res.all(), gated.all(), res.all(), pool);
@@ -500,9 +508,9 @@ Qwen4Output Qwen4::forward(Qwen4Sequence& seq, std::span<const std::int32_t> tok
     }
     Qwen4Output out = m.finish(m.head, std::move(res), all_logits);
     next.length += tokens.size();
-    if (m.h.ple) {
+    if (const auto& ple = m.h.ple) {
+        const std::size_t keep = ple->ngram - 1;
         next.recent.insert(next.recent.end(), tokens.begin(), tokens.end());
-        const std::size_t keep = m.h.ple->ngram - 1;
         if (next.recent.size() > keep) next.recent.erase(next.recent.begin(), next.recent.end() - static_cast<std::ptrdiff_t>(keep));
     }
     seq = std::move(next);

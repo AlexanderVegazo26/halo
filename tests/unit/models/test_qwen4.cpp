@@ -44,7 +44,9 @@ struct Golden {
 
 Golden load_golden() {
     Golden g;
-    g.json = halo::test::read_json(dir() / "golden.json").value();
+    auto json = halo::test::read_json(dir() / "golden.json");
+    if (!json) throw std::runtime_error("golden.json is missing next to the tiny model");
+    g.json = std::move(*json);
     g.vocab = g.json["n_vocab"];
     g.width = g.json["width"];
     const auto bytes = halo::test::read_bytes(dir() / "golden.bin");
@@ -184,10 +186,11 @@ TEST_F(Qwen4Tiny, SeparateAndSplitFilesGiveTheSameResult) {
 }
 
 TEST_F(Qwen4Tiny, TokenizerMatchesLlamaCpp) {
-    const auto json = halo::test::read_json(dir() / "golden.json").value();
+    const auto json = halo::test::read_json(dir() / "golden.json");
+    if (!json) GTEST_FAIL() << "golden.json is missing next to the tiny model";
     const Qwen4Model model = Qwen4Model::load(dir() / "tiny.gguf", halo::model::GgufMode::HeaderOnly);
     const auto tok = halo::tokenizer::Tokenizer::from_spec(halo::models::vocab_spec(model.tokenizer()));
-    for (const auto& c : json["text"]) {
+    for (const auto& c : (*json)["text"]) {
         EXPECT_EQ(tok.encode(c["text"].get<std::string>(), true), c["ids"].get<Tokens>()) << c["text"];
     }
 }
