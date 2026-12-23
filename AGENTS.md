@@ -6,3 +6,9 @@ Hit an error? `.ai-ops/bin/ai-ops errors find "<message>"` before debugging.
 After a hard task: the `harvest` skill saves what was learned (`/harvest` in Claude Code).
 No hooks in your agent? Run commands as `.ai-ops/bin/ai-ops exec --compact -- <cmd>`. Docs: `.ai-ops/README.md`.
 <!-- ai-ops:end -->
+
+## Read before changing behaviour
+
+- **What to build:** `docs/HALO_PRD_v1.1.md` and `docs/HALO_TRD_v1.1.md`. Where `docs/DECISIONS.md` disagrees, it wins.
+- **Security:** `docs/security-hardening.md` (model files are hostile input) and the security model in `docs/api.md`.
+- **Before calling it done:** the `verify` skill (`.claude/skills/verify/`).
