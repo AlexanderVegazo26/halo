@@ -985,6 +985,117 @@ TEST(VulkanBackend, StreamReplayWritesImportsBackAgain) {
     EXPECT_TRUE(bitwise(host, second, "replayed copy into the import: written back at the replay's wait()"));
 }
 
+// Two streams with writes in flight: a wait() mirrors its own stream's import writes only. It must not
+// take over the other's (the device may not have run them yet), or their own wait() mirrors nothing.
+TEST(VulkanBackend, AWaitLeavesAnotherStreamsImportWritesToItsOwnWait) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    Dev a(*be), b(*be);
+    const std::vector<float> first = randn(32, 126), second = randn(32, 127), before(32, 3.0f);
+    const hb::TensorRef in = b.put(first), in_a = a.put(second);
+    std::vector<float> host = before, host_a = before;
+    const hb::TensorRef rw = b.import_rw(std::as_writable_bytes(std::span(host)));
+    const hb::TensorRef rw_a = a.import_rw(std::as_writable_bytes(std::span(host_a)));
+    a.sync();
+    b.sync();
+    be->copy(*b.s, hb::CopyArgs{in, rw, 32 * 4, {}});
+    be->copy(*a.s, hb::CopyArgs{in_a, rw_a, 32 * 4, {}});
+    a.sync();
+    EXPECT_TRUE(bitwise(host_a, second, "stream a's import at a's wait()"));
+    EXPECT_TRUE(bitwise(host, before, "stream b's import at a's wait(): b's copy is not submitted yet"));
+    b.sync();
+    EXPECT_TRUE(bitwise(host, first, "stream b's import at b's own wait(), after a's wait()"));
+    // The same between a replay and its wait().
+    ASSERT_TRUE(b.s->replayable());
+    be->upload(*a.s, in, std::as_bytes(std::span(second)));
+    a.sync();
+    b.s->replay();
+    a.sync();
+    std::ranges::fill(host, -7.0f);
+    b.s->wait();
+    EXPECT_TRUE(bitwise(host, second, "stream b's import at its replay's wait(), after a's wait()"));
+}
+
+// The write-back covers exactly the bytes the ops wrote, wherever they start in the import, once
+// per stretch: two touching writes, one apart from them, and nothing in between.
+TEST(VulkanBackend, ImportWritesPastTheStartAreWrittenBackAndNothingElseIs) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    Dev d(*be);
+    const std::vector<float> src = randn(64, 128);
+    const hb::TensorRef in = d.put(src);
+    std::vector<float> host(64, 0.0f);
+    const hb::TensorRef rw = d.import_rw(std::as_writable_bytes(std::span(host)));
+    d.sync();
+    auto copy = [&](std::uint64_t at, std::uint64_t n) {
+        hb::TensorRef from = in, to = rw;
+        from.offset = to.offset = at * 4;
+        from.bytes = to.bytes = n * 4;
+        be->copy(*d.s, hb::CopyArgs{from, to, n * 4, {}});
+    };
+    copy(48, 8);
+    copy(24, 8);
+    copy(16, 8);
+    std::ranges::fill(host, -7.0f);  // shows which bytes the wait() stores
+    d.sync();
+    std::vector<float> want(64, -7.0f);
+    std::copy_n(src.begin() + 16, 16, want.begin() + 16);
+    std::copy_n(src.begin() + 48, 8, want.begin() + 48);
+    EXPECT_TRUE(bitwise(host, want, "floats [16, 32) and [48, 56) written, the rest left alone"));
+    // A write-only import stops at its write-back prefix, for a write that starts inside it too.
+    std::vector<float> slots(64, -7.0f);
+    const auto wo = be->import_host_writeonly(std::as_writable_bytes(std::span(slots)), 24 * 4);
+    hb::TensorRef from = in, to = hb::TensorRef::of(*wo);
+    from.offset = to.offset = 16 * 4;
+    from.bytes = to.bytes = 32 * 4;
+    be->copy(*d.s, hb::CopyArgs{from, to, 32 * 4, {}});
+    d.sync();
+    std::vector<float> want_slots(64, -7.0f);
+    std::copy_n(src.begin() + 16, 8, want_slots.begin() + 16);
+    EXPECT_TRUE(bitwise(slots, want_slots, "write-only import, prefix of 24 floats, floats [16, 48) written"));
+}
+
+// A run that raised a data error keeps the caller's bytes for good: a later wait() must not bring
+// its import writes back.
+TEST(VulkanBackend, AFailedRunsImportWritesNeverReachTheHost) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    Dev d(*be);
+    const std::vector<float> before(32, 3.0f);
+    std::vector<float> host = before;
+    const hb::TensorRef in = d.put(randn(32, 129));
+    const hb::TensorRef rw = d.import_rw(std::as_writable_bytes(std::span(host)));
+    const std::vector<std::int32_t> bad{3, 10};
+    const hb::TensorRef tb = d.put(randn(4 * 8, 130)), ids = d.import_ro(std::as_bytes(std::span(bad))), emb = d.zeros(2 * 8 * 4);
+    be->copy(*d.s, hb::CopyArgs{in, rw, 32 * 4, {}});
+    be->get_rows(*d.s, hb::GetRowsArgs{halo::DType::F32, tb, ids, emb, 4, 8, 2, {}, {}});
+    expect_code([&] { d.sync(); }, halo::ErrorCode::Kernel, "bad row id at wait");
+    EXPECT_TRUE(bitwise(host, before, "import after the failed run"));
+    d.sync();
+    EXPECT_TRUE(bitwise(host, before, "import after the next successful wait()"));
+}
+
+// An op refused at validation may already have marked its output. When the caller then releases that
+// import, wait() must not touch it, nor another import that got its address.
+TEST(VulkanBackend, AReleasedImportIsNotWrittenBack) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    auto be = hb::make_vulkan_backend(ctx);
+    Dev d(*be);
+    const std::vector<float> before(32, 5.0f);
+    std::vector<float> old_host(32, 1.0f), new_host = before;
+    auto old_import = be->import_host(std::as_writable_bytes(std::span(old_host)));
+    hb::TensorRef from = hb::TensorRef::of(*old_import), to = from;
+    from.bytes = to.bytes = 16 * 4;
+    to.offset = 8 * 4;
+    expect_code([&] { be->copy(*d.s, hb::CopyArgs{from, to, 16 * 4, {}}); }, halo::ErrorCode::Kernel, "overlapping copy");
+    std::ranges::fill(old_host, -7.0f);
+    old_import.reset();
+    const auto next = be->import_host_writeonly(std::as_writable_bytes(std::span(new_host)), 32 * 4);
+    d.sync();
+    EXPECT_TRUE(bitwise(old_host, std::vector<float>(32, -7.0f), "the released import's memory"));
+    EXPECT_TRUE(bitwise(new_host, before, "a new import no op wrote"));
+}
+
 // next.md step 4, slice 3's host-writable step inputs: a replayed forward reads its next ids and
 // positions from the same import_step_readonly buffers. The caller rewrites its host bytes in place
 // and calls refresh_step_input; the replay then gathers by the new ids and ropes by the new

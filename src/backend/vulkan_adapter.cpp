@@ -105,36 +105,11 @@ public:
     void make_step_input() { step_ = std::make_shared<StepMarks>(); }
     [[nodiscard]] const std::shared_ptr<StepMarks>& step_marks() const noexcept { return step_; }
 
-    /// Records a device-written byte range of a writable import (merged, sorted). Only the
-    /// union of these ranges, clamped to `wb_limit_`, is written back at Stream::wait().
-    void dirty_add(std::uint64_t lo, std::uint64_t hi) const {
-        if (rw_host_.empty()) return;
-        hi = std::min({hi, bytes_, wb_limit_});
-        if (hi <= lo) return;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
-        merged.reserve(dirty_.size() + 1);
-        bool placed = false;
-        for (const auto& [a, b] : dirty_) {
-            if (b < lo) {
-                merged.emplace_back(a, b);
-            } else if (hi < a) {
-                if (!placed) {
-                    merged.emplace_back(lo, hi);
-                    placed = true;
-                }
-                merged.emplace_back(a, b);
-            } else {  // overlaps or touches: absorb
-                lo = std::min(lo, a);
-                hi = std::max(hi, b);
-            }
-        }
-        if (!placed) merged.emplace_back(lo, hi);
-        dirty_ = std::move(merged);
-    }
-    /// The merged dirty ranges, resetting the tracker for the next wait interval.
-    [[nodiscard]] std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty_take() const {
-        return std::exchange(dirty_, {});
-    }
+    /// A writable import: expires with the buffer, so a stream that still holds a write to it can
+    /// tell it is gone (its address may be another buffer's by then).
+    [[nodiscard]] std::weak_ptr<const void> import_token() const noexcept { return import_token_; }
+    /// Where the write-back of a write ending at byte `hi` stops (import_host_writeonly's prefix).
+    [[nodiscard]] std::uint64_t writeback_end(std::uint64_t hi) const noexcept { return std::min({hi, bytes_, wb_limit_}); }
 
 private:
     VulkanBackend* owner_;
@@ -146,10 +121,24 @@ private:
     std::span<std::byte> rw_host_;
     /// Write-back ceiling for write-only imports (the untouched suffix stays caller-owned).
     std::uint64_t wb_limit_ = std::numeric_limits<std::uint64_t>::max();
-    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> dirty_;
+    std::shared_ptr<const void> import_token_;  // import_token(); set for writable imports only
     mutable bool needs_zero_ = false;
     std::shared_ptr<StepMarks> step_;  // make_step_input()
 };
+
+/// Byte ranges [first, second), sorted and disjoint.
+using ByteRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
+/// Adds [lo, hi) to `ranges`, merging the ranges it overlaps or touches.
+void add_range(ByteRanges& ranges, std::uint64_t lo, std::uint64_t hi) {
+    const auto first = std::ranges::find_if(ranges, [&](const auto& r) { return r.second >= lo; });
+    auto last = first;
+    for (; last != ranges.end() && last->first <= hi; ++last) {
+        lo = std::min(lo, last->first);
+        hi = std::max(hi, last->second);
+    }
+    ranges.emplace(ranges.erase(first, last), lo, hi);
+}
 
 // ---------------------------------------------------------------------------------------
 // Streams
@@ -220,10 +209,18 @@ public:
     void hold(const std::shared_ptr<const hv::Buffer>& b) {
         if (std::ranges::find(held_, b) == held_.end()) held_.push_back(b);
     }
-    /// A write of this recording to a writable import (VkBuf::dirty_add's arguments): a replay
-    /// marks it again, so that run's wait() mirrors it to the caller's memory too.
+    /// A write of this recording to a writable import: this stream's wait() mirrors the union of
+    /// these ranges to the caller's memory, and so does the wait() of each replay. Per stream, so a
+    /// wait() never takes over (and mirrors too early) what another stream has yet to complete.
     void note_import_write(const VkBuf& b, std::uint64_t lo, std::uint64_t hi) {
-        if (!b.rw_host().empty()) import_writes_.push_back(ImportWrite{&b, lo, hi});
+        if (b.rw_host().empty()) return;
+        hi = b.writeback_end(hi);
+        if (hi <= lo) return;
+        auto it = std::ranges::find_if(import_writes_, [&](const ImportWrites& w) { return w.buf == &b && !w.alive.expired(); });
+        if (it == import_writes_.end()) {
+            it = import_writes_.insert(import_writes_.end(), ImportWrites{.buf = &b, .alive = b.import_token(), .ranges = {}});
+        }
+        add_range(it->ranges, lo, hi);
     }
     /// This recording reads step input `b` (refresh_step_input refuses it until wait()/abort(); a
     /// replay of the recording marks it busy again).
@@ -255,10 +252,19 @@ private:
         hv::Buffer staging;
         std::span<std::byte> dst;
     };
-    struct ImportWrite {
-        const VkBuf* buf;
-        std::uint64_t lo, hi;
+    struct ImportWrites {
+        const VkBuf* buf;                 // dereferenced only while `alive`
+        std::weak_ptr<const void> alive;  // VkBuf::import_token()
+        ByteRanges ranges;
     };
+    /// The device's bytes of a completed run's import writes -> the caller's memory, skipping
+    /// imports the caller has released since.
+    static void write_back(const std::vector<ImportWrites>& writes) {
+        for (const ImportWrites& w : writes) {
+            if (w.alive.expired()) continue;
+            for (const auto& [lo, hi] : w.ranges) w.buf->dev().download(w.buf->rw_host().subspan(lo, hi - lo), lo);
+        }
+    }
     /// A completed replayable recording's per-recording state (replay()): what wait() needs to run it
     /// again (status words to check, downloads to copy) and the buffers it binds.
     struct Recorded {
@@ -268,7 +274,7 @@ private:
         std::vector<std::shared_ptr<const hv::Buffer>> held;
         std::vector<Pending> downloads;
         std::vector<std::string> status_ops;
-        std::vector<ImportWrite> import_writes;
+        std::vector<ImportWrites> import_writes;
         std::vector<std::shared_ptr<VkBuf::StepMarks>> step_inputs;  // not counted busy while kept
         std::vector<std::shared_ptr<VkBuf::StepMarks>> host_reads;   // counted pinned while kept
     };
@@ -314,7 +320,7 @@ private:
     std::deque<hv::Buffer> status_chunks_;  // reused across waits
     std::vector<std::string> status_ops_;
     std::vector<const VkBuf*> zeroed_;      // deferred zero-fills recorded in this recording
-    std::vector<ImportWrite> import_writes_;  // this recording's writes to writable imports (replay())
+    std::vector<ImportWrites> import_writes_;  // this recording's writes to writable imports (note_import_write)
     std::vector<std::shared_ptr<VkBuf::StepMarks>> step_uses_;   // step inputs it reads, each counted busy once
     std::vector<std::shared_ptr<VkBuf::StepMarks>> host_reads_;  // step inputs it baked in (note_host_read)
     bool submitted_ = false;                // the current recording was (at least once) submitted
@@ -374,10 +380,7 @@ public:
         // A step input this recording reads may not be refreshed until it completes.
         st_->note_step_input(*b);
         // Writable imports are mirrored to the caller's memory at wait(): track what ops write.
-        if (track && access == Access::Write) {
-            b->dirty_add(o.begin, o.extent);
-            st_->note_import_write(*b, o.begin, o.extent);
-        }
+        if (track && access == Access::Write) st_->note_import_write(*b, o.begin, o.begin + o.extent);
         return o;
     }
 
@@ -1260,19 +1263,6 @@ public:
 
     void register_import(VkBuf* b) { imports_.push_back(b); }
     void unregister_import(const VkBuf* b) noexcept { std::erase(imports_, b); }
-    /// VkStream::replay(): marks [lo, hi) of `b` for write-back again, if `b` is still a live import.
-    void dirty_again(const VkBuf* b, std::uint64_t lo, std::uint64_t hi) const {
-        if (std::ranges::find(imports_, b) != imports_.end()) b->dirty_add(lo, hi);
-    }
-    /// After a successful wait: the device-written (dirty) ranges of every live writable
-    /// import -> the caller's memory. Ranges are tracked per write operand resolution, so a
-    /// wait with no intervening import writes mirrors nothing.
-    void write_back_imports() const {
-        for (const VkBuf* b : imports_) {
-            if (b->rw_host().empty()) continue;
-            for (const auto& [lo, hi] : b->dirty_take()) b->dev().download(b->rw_host().subspan(lo, hi - lo), lo);
-        }
-    }
 
 private:
     VkStream& stream(Stream& s, const char* op) const {
@@ -1401,7 +1391,7 @@ private:
     std::shared_ptr<hv::Context> ctx_;
     VulkanBackendOptions options_;
     hv::Ops ops_;
-    std::vector<VkBuf*> imports_;  // live writable imports (write-back at wait)
+    std::vector<VkBuf*> imports_;  // live writable imports (import_host's overlap check)
     std::deque<RopeTable> rope_tables_;              // deque: references stay valid as it grows
     std::vector<std::shared_ptr<const hv::Buffer>> hung_held_;  // VkStream::release_held on a hung device
     std::vector<std::weak_ptr<const hv::Buffer>> retired_rope_tables_;  // outgrown; alive while a recording binds one
@@ -1413,7 +1403,10 @@ VkBuf::VkBuf(VulkanBackend* owner, hv::Buffer dev, std::uint64_t bytes, Tier tie
              std::span<std::byte> rw_host, std::uint64_t wb_limit)
     : owner_(owner), dev_(std::move(dev)), bytes_(bytes), tier_(tier), writable_(writable), ro_host_(ro_host),
       rw_host_(rw_host), wb_limit_(std::min(wb_limit, bytes)) {
-    if (!rw_host_.empty()) owner_->register_import(this);
+    if (!rw_host_.empty()) {
+        import_token_ = std::make_shared<char>();
+        owner_->register_import(this);
+    }
 }
 
 VkBuf::~VkBuf() {
@@ -1457,9 +1450,6 @@ void VkStream::replay() {
         }
     }
     host_reads_ = take_host_reads();
-    // Its writes to writable imports are mirrored back at wait() again (imports the caller has
-    // released since are skipped: owner_ no longer tracks them).
-    for (const ImportWrite& w : import_writes_) owner_->dirty_again(w.buf, w.lo, w.hi);
     replay_ = Recorded{};
     replay_.valid = true;
     replay_.recording_id = s_.recording_id();
@@ -1485,6 +1475,8 @@ void VkStream::wait() {
                               (w & kStatusPositiveG) != 0 ? " positive-g" : "", (w & kStatusNaN) != 0 ? " NaN" : "",
                               (w & (kStatusBadBlock | kStatusBadIndex)) != 0 ? " out-of-range id" : "");
     }
+    // Copied: the recording's own list may be kept for replay() below.
+    const std::vector<ImportWrites> writes = import_writes_;
     // Keep a completed replayable recording for replay(). Not one that zero-filled a fresh buffer
     // (a replay would zero it again) or flagged a data error. A second wait() with nothing recorded
     // in between keeps the one already kept.
@@ -1513,10 +1505,10 @@ void VkStream::wait() {
     }
     clear();
     if (!errors.empty()) {
-        // The host keeps its pre-step state: imports are not written back.
+        // The host keeps its pre-step state: this run's import writes are dropped, not left for a later wait().
         throw_error(ErrorCode::Kernel, "vulkan backend: device data error: {}", errors);
     }
-    owner_->write_back_imports();
+    write_back(writes);
 }
 
 }  // namespace

@@ -175,9 +175,10 @@ configuration, because `backends/` is configured after `src/`.
   CPU backend (see Known limits).
 - **Memory.** `allocate` returns zero-filled device memory. `import_host_readonly` makes a
   device copy at import time. `import_host` is a device mirror: the caller's bytes are copied
-  in at import time and written back after every successful `Stream::wait()`. `abort()` never
-  writes back. Uploads and downloads are staged copies recorded in stream order, and a download
-  captures the buffer at its position in the stream.
+  in at import time, and a successful `Stream::wait()` writes back what that stream's ops wrote.
+  Another stream's writes arrive at its own `wait()`. `abort()` never writes back. Uploads and
+  downloads are staged copies recorded in stream order, and a download captures the buffer at its
+  position in the stream.
 - **Device data errors.** A bad row id or block id, a positive g, or a NaN in TOP_K is written
   to stream-owned status words and raised as `Error(Kernel)` by `Stream::wait()`. In that case
   wait() skips the import write-back, so the host keeps its pre-step state. A NaN logit in the

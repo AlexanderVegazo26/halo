@@ -19,8 +19,9 @@
 ///    refresh_step_input copies the caller's rewritten bytes in again (a memcpy) for a replay,
 ///    refused while a recording that reads the buffer has not completed (wait()/abort()).
 ///  - import_host (writable): a device mirror of the caller's memory. The bytes are copied in
-///    at import time; after every successful Stream::wait() of this backend the device copy
-///    is written back to the caller's memory (for every live writable import). The caller
+///    at import time; a successful Stream::wait() copies what that stream's ops wrote back to
+///    the caller's memory. Another stream's writes arrive at its own wait(); writes of an
+///    aborted or failed run never do. The caller
 ///    must not modify the memory while the Buffer lives. Two live writable imports may not
 ///    overlap (Error(Kernel)).
 ///  - upload / download: staged copies recorded in stream order; a download's destination is
