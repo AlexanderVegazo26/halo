@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
@@ -1428,6 +1429,56 @@ TEST(VkHead, CoopmatOnlyReplacesSwarQuantGemvsOverEightVectors) {
                     EXPECT_TRUE(bitwise(a, b)) << what << ": not bitwise the per-vector matvec, so the GEMM (or "
                                                           "something else) replaced the matvec where it must not";
                 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- batch cost (micro-benchmark)
+
+// next.md step 1's target is R = 3 costing <= 1.1x R = 1. Disabled, so no gate or CI runs it: it asserts
+// no timing, it prints one line per type, reduction and batch size. Run it with nothing else on the GPU
+// (gpu_busy_percent <= 5), else the numbers are not measurements:
+//   test_vulkan_head --gtest_also_run_disabled_tests --gtest_filter=VkHead.DISABLED_GemvBatchCost
+// GB/s counts the weight bytes once per gemv, so a batch that reads them once shows the same GB/s as R = 1.
+TEST(VkHead, DISABLED_GemvBatchCost) {
+    HALO_VK_CONTEXT_OR_SKIP(ctx);
+    // ~14 MB of Q5_K weights per copy. One copy fits the last-level cache of a Strix Halo (32 MB), so the
+    // gemvs rotate over several copies: each one reads its weights from memory, as a trunk layer does.
+    constexpr std::uint32_t rows = 4096, cols = 5120, copies = 8, per_submit = 2 * copies, repeats = 7;
+    for (const ref::WType t : {ref::WType::Q4_K, ref::WType::Q5_K, ref::WType::Q6_K, ref::WType::IQ4_XS}) {
+        std::mt19937 rng(static_cast<unsigned>(t));
+        const ref::Weights w = ref::random_weights(t, rows, cols, rng, 14);
+        const auto xv = ref::random_vec(std::size_t{4} * cols, rng);
+        std::vector<hv::Buffer> bw;
+        bw.reserve(copies);
+        for (std::uint32_t i = 0; i < copies; ++i) bw.push_back(upload(ctx, std::span<const std::uint8_t>(w.bytes)));
+        hv::Buffer bx = upload(ctx, std::span<const float>(xv));
+        hv::Buffer by = hv::Buffer::create(ctx, std::uint64_t{4} * rows * 4, hv::MemoryUsage::DeviceLocal);
+        for (const bool sg : {false, true}) {
+            hv::Ops ops(ctx, hv::OpsOptions{.subgroup_reduce = sg});
+            if (sg && !ops.subgroup_reduce()) continue;
+            hv::Stream s(ctx);
+            double one = 0;
+            for (const std::uint32_t n_vec : {1u, 2u, 3u, 4u}) {
+                hv::GemvArgs g{ref::dtype(t), bw[0], hv::BufferView(bx, 0, 0, cols * 4),
+                               hv::BufferView(by, 0, 0, rows * 4), rows, cols, n_vec};
+                double best = std::numeric_limits<double>::infinity();
+                // Round 0 is the warm-up (pipeline creation, clocks) and is not counted.
+                for (std::uint32_t round = 0; round <= repeats; ++round) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (std::uint32_t i = 0; i < per_submit; ++i) {
+                        g.w = bw[i % copies];
+                        ops.gemv(s, g);
+                    }
+                    s.submit_and_wait();
+                    const std::chrono::duration<double> d = std::chrono::steady_clock::now() - t0;
+                    if (round > 0) best = std::min(best, d.count() / per_submit);
+                }
+                if (n_vec == 1) one = best;
+                std::cout << "[vk-head] batch cost " << tname(t) << (sg ? " sg  " : " tree") << " R " << n_vec
+                          << ": " << best * 1e3 << " ms per gemv, " << double(w.bytes.size()) / best / 1e9
+                          << " GB/s, " << best / one << "x R=1\n";
             }
         }
     }

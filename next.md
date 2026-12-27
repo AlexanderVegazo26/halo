@@ -891,6 +891,12 @@ User decision 2026-12-03: ticks code the steps now and record tok/s as "not meas
 with the GPU idle. Each entry below landed after (or was changed since) the 2026-11-17 sweep and still needs its number
 from `scripts/bench_decode.py` (`--repeat 3`, gpu_busy_percent <= 5 before every run):
 - Step 1, `HALO_SUBGROUP_REDUCE=1` over all SWAR types (2026-12-03: IQ4_NL / Q3_K / IQ3_S added): `--variants subgroup-reduce`.
+- Step 1's target, R=3 costing <= 1.1x R=1 (micro-benchmark added 2026-12-27; prints ms per gemv, GB/s and the
+  ratio for Q4_K / Q5_K / Q6_K / IQ4_XS, tree and subgroupAdd, R = 1..4):
+  `<build>/tests/unit/vulkan/test_vulkan_head --gtest_also_run_disabled_tests --gtest_filter=VkHead.DISABLED_GemvBatchCost`.
+  First numbers (RADV, gpu_busy_percent 0, two runs): R=3 over R=1 with subgroupAdd is 1.06-1.11x (Q4_K),
+  1.06-1.13x (Q5_K), 1.09x (Q6_K) and 1.32-1.33x (IQ4_XS); with the default tree reduction 1.25-1.40x. So the
+  target is near for the K types under `HALO_SUBGROUP_REDUCE=1` and missed by IQ4_XS and by the default path.
 - Step 4, one fence per Full-logits step (2026-11-18), `Step::import_ro` without transfer fences (2026-11-17), two
   command buffers per stream (2026-11-17): default path, so the baseline itself moves; compare with the 15.91 tok/s
   baseline of the 11-17 sweep and the fence / `# transfer` counts from `scripts/op_profile.py summary`.
