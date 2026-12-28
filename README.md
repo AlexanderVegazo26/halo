@@ -15,6 +15,9 @@ and autotuning.
 
 ## Download
 
+**No release has been published yet**, so there is nothing to download for now: build from source
+(see "Building"). This section describes what each release will carry.
+
 Prebuilt Linux x86-64 binaries are attached to each release on the
 [Releases page](https://github.com/AlexanderVegazo26/halo/releases). halo runs the model on
 the GPU only, so each release has one archive, the Vulkan build:
